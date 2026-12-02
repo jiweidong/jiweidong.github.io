@@ -1,0 +1,483 @@
+<!DOCTYPE html><html lang="zh-CN" data-theme="light"><head><meta charset="UTF-8"><meta http-equiv="X-UA-Compatible" content="IE=edge"><meta name="viewport" content="width=device-width, initial-scale=1.0,viewport-fit=cover"><title>【系统设计】在线状态（Presence）系统架构设计：百万长连接下的状态聚合、多端合并与弱网判定 | 东哥的技术博客</title><meta name="author" content="东哥"><meta name="copyright" content="东哥"><meta name="format-detection" content="telephone=no"><meta name="theme-color" content="#ffffff"><meta name="description" content="【系统设计】在线状态（Presence）系统架构设计面试官：IM 里的”在线&#x2F;离线”小绿点，你会怎么设计？很多人第一反应是”连上就写 Redis，断开就删掉”，然后面试官追问三句就崩了：  手机切后台、进电梯、地铁断网，TCP 连接没断但人已经不可达，你怎么判？ 用户有手机、PC、iPad 三端，一端下线了，他算在线吗？ 好友列表 3000 人，每个人上下线都要通知你，一次登录要扩散多少">
+<meta property="og:type" content="article">
+<meta property="og:title" content="【系统设计】在线状态（Presence）系统架构设计：百万长连接下的状态聚合、多端合并与弱网判定">
+<meta property="og:url" content="https://jiweidong.github.io/2026/12/02/presence-online-status-system-design/index.html">
+<meta property="og:site_name" content="东哥的技术博客">
+<meta property="og:description" content="【系统设计】在线状态（Presence）系统架构设计面试官：IM 里的”在线&#x2F;离线”小绿点，你会怎么设计？很多人第一反应是”连上就写 Redis，断开就删掉”，然后面试官追问三句就崩了：  手机切后台、进电梯、地铁断网，TCP 连接没断但人已经不可达，你怎么判？ 用户有手机、PC、iPad 三端，一端下线了，他算在线吗？ 好友列表 3000 人，每个人上下线都要通知你，一次登录要扩散多少">
+<meta property="og:locale" content="zh_CN">
+<meta property="og:image" content="https://jiweidong.github.io/img/butterfly-icon.png">
+<meta property="article:published_time" content="2026-12-02T00:20:00.000Z">
+<meta property="article:modified_time" content="2026-12-02T00:09:02.808Z">
+<meta property="article:author" content="东哥">
+<meta property="article:tag" content="IM">
+<meta property="article:tag" content="Java">
+<meta property="article:tag" content="Redis">
+<meta property="article:tag" content="系统设计">
+<meta property="article:tag" content="长连接">
+<meta name="twitter:card" content="summary">
+<meta name="twitter:image" content="https://jiweidong.github.io/img/butterfly-icon.png"><script type="application/ld+json">{
+  "@context": "https://schema.org",
+  "@type": "BlogPosting",
+  "headline": "【系统设计】在线状态（Presence）系统架构设计：百万长连接下的状态聚合、多端合并与弱网判定",
+  "url": "https://jiweidong.github.io/2026/12/02/presence-online-status-system-design/",
+  "image": "https://jiweidong.github.io/img/butterfly-icon.png",
+  "datePublished": "2026-12-02T00:20:00.000Z",
+  "dateModified": "2026-12-02T00:09:02.808Z",
+  "author": [
+    {
+      "@type": "Person",
+      "name": "东哥",
+      "url": "https://jiweidong.github.io"
+    }
+  ]
+}</script><link rel="shortcut icon" href="/img/favicon.png"><link rel="canonical" href="https://jiweidong.github.io/2026/12/02/presence-online-status-system-design/index.html"><link rel="preconnect" href="//cdn.jsdelivr.net"/><link rel="preconnect" href="//busuanzi.ibruce.info"/><link rel="stylesheet" href="/css/index.css?v=5.6.1"><link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/@fortawesome/fontawesome-free@7.3.1/css/all.min.css"><script>
+    (() => {
+      
+    const saveToLocal = {
+      set: (key, value, ttl) => {
+        const data = { value }
+
+        if (ttl != null) {
+          data.expiry = Date.now() + ttl * 86400000
+        }
+
+        localStorage.setItem(key, JSON.stringify(data))
+      },
+      get: key => {
+        const itemStr = localStorage.getItem(key)
+        if (!itemStr) return
+
+        try {
+          const data = JSON.parse(itemStr)
+
+          if (data.expiry && Date.now() > data.expiry) {
+            localStorage.removeItem(key)
+            return
+          }
+
+          return data.value
+        } catch {
+          localStorage.removeItem(key)
+        }
+      }
+    }
+
+    const scriptCache = new Map()
+    const cssCache = new Map()
+    window.btf = {
+      saveToLocal,
+      getScript: (url, attr = {}) => {
+        if (scriptCache.has(url)) {
+          return scriptCache.get(url)
+        }
+
+        const promise = new Promise((resolve, reject) => {
+          const script = document.createElement('script')
+
+          script.src = url
+          script.async = true
+
+          for (const key in attr) {
+            script.setAttribute(key, attr[key])
+          }
+
+          script.onload = resolve
+          script.onerror = reject
+
+          document.head.appendChild(script)
+        })
+
+        scriptCache.set(url, promise)
+
+        return promise
+      },
+      getCSS: (url, id) => {
+        if (cssCache.has(url)) {
+          return cssCache.get(url)
+        }
+
+        const promise = new Promise((resolve, reject) => {
+          const link = document.createElement('link')
+
+          link.rel = 'stylesheet'
+          link.href = url
+
+          if (id) {
+            link.id = id
+          }
+
+          link.onload = resolve
+          link.onerror = reject
+
+          document.head.appendChild(link)
+        })
+
+        cssCache.set(url, promise)
+
+        return promise
+      },
+      addGlobalFn: (key, fn, name = false, parent = window) => {
+        if (!false && key.startsWith('pjax')) return
+        const globalFn = parent.globalFn || {}
+        globalFn[key] = globalFn[key] || {}
+        globalFn[key][name || Object.keys(globalFn[key]).length] = fn
+        parent.globalFn = globalFn
+      }
+    }
+  
+      
+      const metaThemeColor = document.querySelector('meta[name="theme-color"]')
+      const activateDarkMode = () => {
+        document.documentElement.dataset.theme = 'dark'
+        if (metaThemeColor !== null) {
+          metaThemeColor.setAttribute('content', '#0d0d0d')
+        }
+      }
+      const activateLightMode = () => {
+        document.documentElement.dataset.theme = 'light'
+        if (metaThemeColor !== null) {
+          metaThemeColor.setAttribute('content', '#ffffff')
+        }
+      }
+
+      btf.activateDarkMode = activateDarkMode
+      btf.activateLightMode = activateLightMode
+
+      const theme = saveToLocal.get('theme')
+    
+          theme === 'dark' ? activateDarkMode() : theme === 'light' ? activateLightMode() : null
+        
+      
+      const asideStatus = saveToLocal.get('aside-status')
+      if (asideStatus !== undefined) {
+        document.documentElement.classList.toggle('hide-aside', asideStatus === 'hide')
+      }
+    
+      
+    const detectApple = () => {
+      if (/iPad|iPhone|iPod|Macintosh/.test(navigator.userAgent)) {
+        document.documentElement.classList.add('apple')
+      }
+    }
+    detectApple()
+  
+    })()
+  </script><script>const GLOBAL_CONFIG = {
+  root: '/',
+  algolia: undefined,
+  localSearch: undefined,
+  translate: undefined,
+  highlight: {"plugin":"highlight.js","highlightCopy":true,"highlightLang":true,"highlightHeightLimit":false,"highlightFullpage":false,"highlightMacStyle":false},
+  copy: {
+    success: '复制成功',
+    error: '复制失败',
+    noSupport: '浏览器不支持'
+  },
+  relativeDate: {
+    homepage: false,
+    post: false
+  },
+  runtime: '',
+  dateSuffix: {
+    just: '刚刚',
+    min: '分钟前',
+    hour: '小时前',
+    day: '天前',
+    month: '个月前'
+  },
+  copyright: undefined,
+  lightbox: 'null',
+  Snackbar: undefined,
+  infinitegrid: {
+    js: 'https://cdn.jsdelivr.net/npm/@egjs/infinitegrid@4.13.0/dist/infinitegrid.min.js',
+    buttonText: '加载更多'
+  },
+  isPhotoFigcaption: false,
+  islazyloadPlugin: false,
+  isAnchor: false,
+  percent: {
+    toc: true,
+    rightside: false,
+  },
+  autoDarkmode: false
+}</script><script id="config-diff">var GLOBAL_CONFIG_SITE = {
+  title: '【系统设计】在线状态（Presence）系统架构设计：百万长连接下的状态聚合、多端合并与弱网判定',
+  isHighlightShrink: false,
+  isToc: true,
+  pageType: 'post'
+}</script><link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/font-awesome/6.0.0-beta3/css/all.min.css"><meta name="generator" content="Hexo 8.1.2"></head><body><div id="sidebar"><div id="menu-mask"></div><div id="sidebar-menus"><div class="avatar-img text-center"><img src="/img/butterfly-icon.png" onerror="this.onerror=null;this.src='/img/friend_404.gif'" alt="avatar"/></div><div class="site-data text-center"><a href="/archives/"><div class="headline">文章</div><div class="length-num">1012</div></a><a href="/tags/"><div class="headline">标签</div><div class="length-num">1110</div></a><a href="/categories/"><div class="headline">分类</div><div class="length-num">255</div></a></div><div class="menus_items"><div class="menus_item"><a class="site-page" href="/"><i class="fa-fw fas fa-home"></i><span> 首页</span></a></div><div class="menus_item"><a class="site-page" href="/archives/"><i class="fa-fw fas fa-archive"></i><span> 归档</span></a></div><div class="menus_item"><a class="site-page" href="/categories/"><i class="fa-fw fas fa-folder-open"></i><span> 分类</span></a></div><div class="menus_item"><a class="site-page" href="/tags/"><i class="fa-fw fas fa-tags"></i><span> 标签</span></a></div><div class="menus_item"><a class="site-page" href="/about/"><i class="fa-fw fas fa-heart"></i><span> 关于</span></a></div></div></div></div><div class="post" id="body-wrap"><header class="post-bg" id="page-header"><nav id="nav"><span id="blog-info"><a class="nav-site-title" href="/"><span class="site-name">东哥的技术博客</span></a><a class="nav-page-title" href="/"><span class="site-name">【系统设计】在线状态（Presence）系统架构设计：百万长连接下的状态聚合、多端合并与弱网判定</span><span class="site-name"><i class="fa-solid fa-circle-arrow-left"></i><span>  返回首页</span></span></a></span><div id="menus"><div class="menus_items"><div class="menus_item"><a class="site-page" href="/"><i class="fa-fw fas fa-home"></i><span> 首页</span></a></div><div class="menus_item"><a class="site-page" href="/archives/"><i class="fa-fw fas fa-archive"></i><span> 归档</span></a></div><div class="menus_item"><a class="site-page" href="/categories/"><i class="fa-fw fas fa-folder-open"></i><span> 分类</span></a></div><div class="menus_item"><a class="site-page" href="/tags/"><i class="fa-fw fas fa-tags"></i><span> 标签</span></a></div><div class="menus_item"><a class="site-page" href="/about/"><i class="fa-fw fas fa-heart"></i><span> 关于</span></a></div></div><div id="toggle-menu"><span class="site-page"><i class="fas fa-bars fa-fw"></i></span></div></div></nav><div id="post-info"><h1 class="post-title">【系统设计】在线状态（Presence）系统架构设计：百万长连接下的状态聚合、多端合并与弱网判定</h1><div id="post-meta"><div class="meta-firstline"><span class="post-meta-date"><i class="far fa-calendar-alt fa-fw post-meta-icon"></i><span class="post-meta-label">发表于</span><time class="post-meta-date-created" datetime="2026-12-02T00:20:00.000Z" title="发表于 2026-12-02 08:20:00">2026-12-02</time><span class="post-meta-separator">|</span><i class="fas fa-history fa-fw post-meta-icon"></i><span class="post-meta-label">更新于</span><time class="post-meta-date-updated" datetime="2026-12-02T00:09:02.808Z" title="更新于 2026-12-02 08:09:02">2026-12-02</time></span><span class="post-meta-categories"><span class="post-meta-separator">|</span><i class="fas fa-inbox fa-fw post-meta-icon"></i><a class="post-meta-categories" href="/categories/%E7%B3%BB%E7%BB%9F%E8%AE%BE%E8%AE%A1/">系统设计</a></span></div><div class="meta-secondline"><span class="post-meta-separator">|</span><span class="post-meta-pv-cv" id="" data-flag-title=""><i class="far fa-eye fa-fw post-meta-icon"></i><span class="post-meta-label">浏览量:</span><span id="busuanzi_value_page_pv"><i class="fa-solid fa-spinner fa-spin"></i></span></span></div></div></div></header><main class="layout" id="content-inner"><div id="post"><article class="container post-content" id="article-container"><h1 id="【系统设计】在线状态（Presence）系统架构设计"><a href="#【系统设计】在线状态（Presence）系统架构设计" class="headerlink" title="【系统设计】在线状态（Presence）系统架构设计"></a>【系统设计】在线状态（Presence）系统架构设计</h1><h2 id="面试官：IM-里的”在线-离线”小绿点，你会怎么设计？"><a href="#面试官：IM-里的”在线-离线”小绿点，你会怎么设计？" class="headerlink" title="面试官：IM 里的”在线&#x2F;离线”小绿点，你会怎么设计？"></a>面试官：IM 里的”在线&#x2F;离线”小绿点，你会怎么设计？</h2><p>很多人第一反应是”连上就写 Redis，断开就删掉”，然后面试官追问三句就崩了：</p>
+<ul>
+<li>手机切后台、进电梯、地铁断网，TCP 连接没断但人已经不可达，你怎么判？</li>
+<li>用户有手机、PC、iPad 三端，一端下线了，他算在线吗？</li>
+<li>好友列表 3000 人，每个人上下线都要通知你，一次登录要扩散多少条消息？</li>
+</ul>
+<p>“在线状态”看起来是个布尔值，实际上是<strong>分布式系统里最典型的”弱一致 + 高写入 + 读扩散”问题</strong>。这篇文章把它当成一个独立子系统来设计。</p>
+<blockquote>
+<p>与站内 <code>im-system-architecture-design</code> 的分工：那篇讲消息链路（长连接网关、路由、消息可靠性、群聊扩散）；本文只钻 <strong>Presence 状态本身</strong>——怎么写、怎么判、怎么读、怎么扩散。</p>
+</blockquote>
+<hr>
+<h2 id="一、需求拆解：先把”在线”定义清楚"><a href="#一、需求拆解：先把”在线”定义清楚" class="headerlink" title="一、需求拆解：先把”在线”定义清楚"></a>一、需求拆解：先把”在线”定义清楚</h2><h3 id="1-1-四种状态，而不是两种"><a href="#1-1-四种状态，而不是两种" class="headerlink" title="1.1 四种状态，而不是两种"></a>1.1 四种状态，而不是两种</h3><table>
+<thead>
+<tr>
+<th>状态</th>
+<th>判定依据</th>
+<th>语义</th>
+</tr>
+</thead>
+<tbody><tr>
+<td><code>ONLINE</code></td>
+<td>有心跳且前台活跃</td>
+<td>可即时送达</td>
+</tr>
+<tr>
+<td><code>AWAY</code></td>
+<td>心跳正常但用户无操作超过 N 分钟</td>
+<td>能收推送，但不保证即时看</td>
+</tr>
+<tr>
+<td><code>BACKGROUND</code></td>
+<td>移动端进程在后台（连接可能保活）</td>
+<td>只能走系统推送</td>
+</tr>
+<tr>
+<td><code>OFFLINE</code></td>
+<td>心跳超时 &#x2F; 主动断开</td>
+<td>存离线消息</td>
+</tr>
+</tbody></table>
+<p>只有 <code>ONLINE</code> 才适合做”实时音视频邀请””正在输入”这类强实时功能。把 <code>BACKGROUND</code> 当在线，是很多”消息已读但人没看到”投诉的根源。</p>
+<h3 id="1-2-三个必须写进设计文档的约束"><a href="#1-2-三个必须写进设计文档的约束" class="headerlink" title="1.2 三个必须写进设计文档的约束"></a>1.2 三个必须写进设计文档的约束</h3><ol>
+<li><strong>可接受的判定延迟</strong>：下线感知允许 30~60s 的滞后（换取心跳成本下降），但上线必须秒级。</li>
+<li><strong>多端语义</strong>：任一设备在线即”人可能在线”，但业务需要知道”哪端在线”以决定推送策略。</li>
+<li><strong>可见性</strong>：状态是隐私数据。”隐身”不是把状态改成离线，而是<strong>对特定观察者呈现不同视图</strong>。</li>
+</ol>
+<p>第 3 点最容易被忽略，也最容易在实现时推倒重来。</p>
+<h3 id="1-3-规模假设"><a href="#1-3-规模假设" class="headerlink" title="1.3 规模假设"></a>1.3 规模假设</h3><ul>
+<li>100 万 DAU，峰值 60 万同时在线；</li>
+<li>人均 1.8 台设备 → 约 108 万条设备级状态；</li>
+<li>心跳周期 30s → 平均 <strong>36k QPS</strong> 心跳；</li>
+<li>好友关系平均 200 人，峰值用户 5000 人。</li>
+</ul>
+<p>后面所有设计都围绕这组数字。</p>
+<hr>
+<h2 id="二、状态模型：设备级写入，用户级读取"><a href="#二、状态模型：设备级写入，用户级读取" class="headerlink" title="二、状态模型：设备级写入，用户级读取"></a>二、状态模型：设备级写入，用户级读取</h2><p>核心原则：<strong>写入按设备，读取按用户</strong>。</p>
+<figure class="highlight plaintext"><table><tr><td class="gutter"><pre><span class="line">1</span><br><span class="line">2</span><br></pre></td><td class="code"><pre><span class="line">设备级（真实）:  (uid, deviceId) → &#123; gwId, state, lastSeen, sessionEpoch &#125;</span><br><span class="line">用户级（派生）:  uid → merge(所有设备状态)</span><br></pre></td></tr></table></figure>
+
+<h3 id="2-1-为什么不能直接存用户级"><a href="#2-1-为什么不能直接存用户级" class="headerlink" title="2.1 为什么不能直接存用户级"></a>2.1 为什么不能直接存用户级</h3><p>如果只有 <code>uid → online</code>，那么”手机关了但 PC 还开着”就无法表达；一端下线时你也不知道该不该把整体置为离线。多端合并必须保留设备维度。</p>
+<h3 id="2-2-合并规则"><a href="#2-2-合并规则" class="headerlink" title="2.2 合并规则"></a>2.2 合并规则</h3><figure class="highlight java"><table><tr><td class="gutter"><pre><span class="line">1</span><br><span class="line">2</span><br><span class="line">3</span><br><span class="line">4</span><br><span class="line">5</span><br><span class="line">6</span><br><span class="line">7</span><br><span class="line">8</span><br><span class="line">9</span><br><span class="line">10</span><br><span class="line">11</span><br><span class="line">12</span><br><span class="line">13</span><br><span class="line">14</span><br></pre></td><td class="code"><pre><span class="line"><span class="keyword">public</span> <span class="keyword">enum</span> <span class="title class_">PresenceState</span> &#123; ONLINE, AWAY, BACKGROUND, OFFLINE &#125;</span><br><span class="line"></span><br><span class="line"><span class="comment">// 设备优先级：桌面端 &gt; 移动前台 &gt; 移动后台</span></span><br><span class="line"><span class="keyword">static</span> <span class="keyword">final</span> Map&lt;String, Integer&gt; DEVICE_RANK =</span><br><span class="line">        Map.of(<span class="string">&quot;desktop&quot;</span>, <span class="number">3</span>, <span class="string">&quot;web&quot;</span>, <span class="number">2</span>, <span class="string">&quot;mobile&quot;</span>, <span class="number">1</span>, <span class="string">&quot;tablet&quot;</span>, <span class="number">1</span>);</span><br><span class="line"></span><br><span class="line"><span class="keyword">public</span> <span class="keyword">static</span> PresenceState <span class="title function_">merge</span><span class="params">(Collection&lt;DevicePresence&gt; devices, <span class="type">long</span> now)</span> &#123;</span><br><span class="line">    <span class="type">PresenceState</span> <span class="variable">best</span> <span class="operator">=</span> PresenceState.OFFLINE;</span><br><span class="line">    <span class="keyword">for</span> (DevicePresence d : devices) &#123;</span><br><span class="line">        <span class="keyword">if</span> (now - d.lastSeen() &gt; OFFLINE_GRACE_MS) <span class="keyword">continue</span>;   <span class="comment">// 过期设备不参与</span></span><br><span class="line">        <span class="keyword">if</span> (d.state().ordinal() &lt; best.ordinal()) best = d.state();  <span class="comment">// 枚举按&quot;越活跃越靠前&quot;定义</span></span><br><span class="line">    &#125;</span><br><span class="line">    <span class="keyword">return</span> best;</span><br><span class="line">&#125;</span><br></pre></td></tr></table></figure>
+
+<p>注意”离线宽限”（<code>OFFLINE_GRACE_MS</code>，建议 60s）：设备最后心跳后 60s 内仍按原状态算，避免网络抖动导致状态闪烁。</p>
+<hr>
+<h2 id="三、存储选型：三种方案与一条现实结论"><a href="#三、存储选型：三种方案与一条现实结论" class="headerlink" title="三、存储选型：三种方案与一条现实结论"></a>三、存储选型：三种方案与一条现实结论</h2><table>
+<thead>
+<tr>
+<th>方案</th>
+<th>结构</th>
+<th>优点</th>
+<th>致命问题</th>
+</tr>
+</thead>
+<tbody><tr>
+<td>A. 每用户一个 String + TTL</td>
+<td><code>SET p:{uid} json EX 60</code></td>
+<td>简单，自动过期</td>
+<td>多端互相覆盖；无法按设备下线</td>
+</tr>
+<tr>
+<td>B. 每用户一个 Hash</td>
+<td><code>HSET p:{uid} {deviceId} json</code></td>
+<td>保留设备维度，可局部更新</td>
+<td>单设备下线要等整 key 过期或主动删字段</td>
+</tr>
+<tr>
+<td>C. 设备级 ZSET + Hash</td>
+<td><code>ZADD beat ts uid:device</code> + <code>HSET p:{uid}</code></td>
+<td>可批量清扫，能按时间窗口判定</td>
+<td>内存开销大（2M 成员约 200~300MB）</td>
+</tr>
+</tbody></table>
+<p><strong>现实结论：B + C 的组合。</strong></p>
+<ul>
+<li><strong>Hash 存状态</strong>（读路径快，一次 <code>HMGET</code>&#x2F;<code>HGETALL</code> 拿全设备）；</li>
+<li><strong>ZSET 存心跳时间</strong>（清扫路径可按分数范围批量取，避免全量 <code>SCAN</code>）。</li>
+</ul>
+<p>不要用 Redis 的 keyspace notification 做过期回调——它是”至少一次”且<strong>不保证不丢</strong>，集群模式下还有额外的 pub&#x2F;sub 开销。线上用它做核心状态机，迟早出事故。</p>
+<h3 id="3-1-Key-设计"><a href="#3-1-Key-设计" class="headerlink" title="3.1 Key 设计"></a>3.1 Key 设计</h3><figure class="highlight plaintext"><table><tr><td class="gutter"><pre><span class="line">1</span><br><span class="line">2</span><br><span class="line">3</span><br><span class="line">4</span><br></pre></td><td class="code"><pre><span class="line">p:&#123;uid&#125;          Hash   field=deviceId  value=gwId|state|lastSeen|sessionEpoch</span><br><span class="line">beat             ZSET   member=uid:deviceId  score=lastSeenMillis</span><br><span class="line">rt:&#123;uid&#125;         String value=gwId|epoch  EX 90        # 路由租约</span><br><span class="line">view:&#123;uid&#125;       Set    member=observerUid  EX 300     # 谁在关注我（兴趣集）</span><br></pre></td></tr></table></figure>
+
+<p><code>sessionEpoch</code> 是防”旧连接覆盖新状态”的关键，下一节展开。</p>
+<hr>
+<h2 id="四、写路径：一次连接的生命周期"><a href="#四、写路径：一次连接的生命周期" class="headerlink" title="四、写路径：一次连接的生命周期"></a>四、写路径：一次连接的生命周期</h2><figure class="highlight plaintext"><table><tr><td class="gutter"><pre><span class="line">1</span><br><span class="line">2</span><br><span class="line">3</span><br><span class="line">4</span><br><span class="line">5</span><br><span class="line">6</span><br><span class="line">7</span><br><span class="line">8</span><br></pre></td><td class="code"><pre><span class="line">1. TCP/WS 建连</span><br><span class="line">2. 鉴权（token → uid）</span><br><span class="line">3. 网关分配 sessionEpoch = 单调递增（Redis INCR 或雪花号）</span><br><span class="line">4. 写路由租约 rt:&#123;uid&#125; = gwId|epoch (EX 90)</span><br><span class="line">5. 写状态 p:&#123;uid&#125;[deviceId] = gwId|ONLINE|now|epoch</span><br><span class="line">6. ZADD beat now uid:deviceId</span><br><span class="line">7. 心跳：每 30s 刷新 lastSeen（本地聚合，见 4.2）</span><br><span class="line">8. 断开：立即写 OFFLINE（延迟 grace 生效），删路由</span><br></pre></td></tr></table></figure>
+
+<h3 id="4-1-防旧写覆盖：epoch-Lua-CAS"><a href="#4-1-防旧写覆盖：epoch-Lua-CAS" class="headerlink" title="4.1 防旧写覆盖：epoch + Lua CAS"></a>4.1 防旧写覆盖：epoch + Lua CAS</h3><p>想象这个场景：用户从地铁 WiFi 切到 4G。新连接在网关 B 建立并写入 ONLINE，旧连接在网关 A 上因为 TCP 超时晚 5 秒才被判定断开，然后 A 写入 OFFLINE。用户在线的，但状态变成了离线。</p>
+<p>解法是<strong>每次写入都带 epoch，只允许更大的 epoch 覆盖</strong>：</p>
+<figure class="highlight lua"><table><tr><td class="gutter"><pre><span class="line">1</span><br><span class="line">2</span><br><span class="line">3</span><br><span class="line">4</span><br><span class="line">5</span><br><span class="line">6</span><br><span class="line">7</span><br><span class="line">8</span><br><span class="line">9</span><br><span class="line">10</span><br><span class="line">11</span><br><span class="line">12</span><br><span class="line">13</span><br><span class="line">14</span><br><span class="line">15</span><br><span class="line">16</span><br><span class="line">17</span><br><span class="line">18</span><br><span class="line">19</span><br><span class="line">20</span><br><span class="line">21</span><br><span class="line">22</span><br><span class="line">23</span><br></pre></td><td class="code"><pre><span class="line"><span class="comment">-- presence_cas.lua</span></span><br><span class="line"><span class="comment">-- KEYS[1] = p:&#123;uid&#125;   KEYS[2] = beat</span></span><br><span class="line"><span class="comment">-- ARGV[1] = deviceId  ARGV[2] = gwId  ARGV[3] = state</span></span><br><span class="line"><span class="comment">-- ARGV[4] = lastSeen  ARGV[5] = epoch  ARGV[6] = ttlSeconds</span></span><br><span class="line"><span class="keyword">local</span> key   = KEYS[<span class="number">1</span>]</span><br><span class="line"><span class="keyword">local</span> field = ARGV[<span class="number">1</span>]</span><br><span class="line"><span class="keyword">local</span> cur   = redis.call(<span class="string">&#x27;HGET&#x27;</span>, key, field)</span><br><span class="line"></span><br><span class="line"><span class="keyword">if</span> cur <span class="keyword">then</span></span><br><span class="line">  <span class="keyword">local</span> sep = <span class="built_in">string</span>.<span class="built_in">find</span>(cur, <span class="string">&#x27;|&#x27;</span>, <span class="number">1</span>, <span class="literal">true</span>)</span><br><span class="line">  <span class="keyword">local</span> sep2 = <span class="built_in">string</span>.<span class="built_in">find</span>(cur, <span class="string">&#x27;|&#x27;</span>, sep + <span class="number">1</span>, <span class="literal">true</span>)</span><br><span class="line">  <span class="keyword">local</span> sep3 = <span class="built_in">string</span>.<span class="built_in">find</span>(cur, <span class="string">&#x27;|&#x27;</span>, sep2 + <span class="number">1</span>, <span class="literal">true</span>)</span><br><span class="line">  <span class="keyword">local</span> curEpoch = <span class="built_in">tonumber</span>(<span class="built_in">string</span>.<span class="built_in">sub</span>(cur, sep3 + <span class="number">1</span>))</span><br><span class="line">  <span class="keyword">if</span> curEpoch <span class="keyword">and</span> curEpoch &gt; <span class="built_in">tonumber</span>(ARGV[<span class="number">5</span>]) <span class="keyword">then</span></span><br><span class="line">    <span class="keyword">return</span> <span class="number">0</span>                      <span class="comment">-- 旧连接，拒绝写入</span></span><br><span class="line">  <span class="keyword">end</span></span><br><span class="line"><span class="keyword">end</span></span><br><span class="line"></span><br><span class="line">redis.call(<span class="string">&#x27;HSET&#x27;</span>, key, field,</span><br><span class="line">    ARGV[<span class="number">2</span>] .. <span class="string">&#x27;|&#x27;</span> .. ARGV[<span class="number">3</span>] .. <span class="string">&#x27;|&#x27;</span> .. ARGV[<span class="number">4</span>] .. <span class="string">&#x27;|&#x27;</span> .. ARGV[<span class="number">5</span>])</span><br><span class="line">redis.call(<span class="string">&#x27;EXPIRE&#x27;</span>, key, <span class="built_in">tonumber</span>(ARGV[<span class="number">6</span>]))</span><br><span class="line">redis.call(<span class="string">&#x27;ZADD&#x27;</span>, KEYS[<span class="number">2</span>], <span class="built_in">tonumber</span>(ARGV[<span class="number">4</span>]), ARGV[<span class="number">1</span>] .. <span class="string">&#x27;:&#x27;</span> .. field)</span><br><span class="line"><span class="keyword">return</span> <span class="number">1</span></span><br></pre></td></tr></table></figure>
+
+<p>Java 侧：</p>
+<figure class="highlight java"><table><tr><td class="gutter"><pre><span class="line">1</span><br><span class="line">2</span><br><span class="line">3</span><br><span class="line">4</span><br><span class="line">5</span><br><span class="line">6</span><br><span class="line">7</span><br><span class="line">8</span><br><span class="line">9</span><br></pre></td><td class="code"><pre><span class="line"><span class="keyword">public</span> <span class="type">boolean</span> <span class="title function_">writeDeviceState</span><span class="params">(String uid, String deviceId, String gwId,</span></span><br><span class="line"><span class="params">                                PresenceState state, <span class="type">long</span> epoch)</span> &#123;</span><br><span class="line">    <span class="type">long</span> <span class="variable">now</span> <span class="operator">=</span> System.currentTimeMillis();</span><br><span class="line">    <span class="type">Long</span> <span class="variable">r</span> <span class="operator">=</span> redis.execute(PRESENCE_CAS,</span><br><span class="line">            List.of(<span class="string">&quot;p:&quot;</span> + uid, <span class="string">&quot;beat&quot;</span>),</span><br><span class="line">            List.of(deviceId, gwId, state.name(), String.valueOf(now),</span><br><span class="line">                    String.valueOf(epoch), <span class="string">&quot;180&quot;</span>));</span><br><span class="line">    <span class="keyword">return</span> r != <span class="literal">null</span> &amp;&amp; r == <span class="number">1L</span>;</span><br><span class="line">&#125;</span><br></pre></td></tr></table></figure>
+
+<p>TTL 设 180s 而不是 60s，是给”清扫兜底”留时间：真正判定离线靠 <code>lastSeen</code> + grace，而不是靠 key 过期。</p>
+<h3 id="4-2-心跳降频：本地聚合，异步落-Redis"><a href="#4-2-心跳降频：本地聚合，异步落-Redis" class="headerlink" title="4.2 心跳降频：本地聚合，异步落 Redis"></a>4.2 心跳降频：本地聚合，异步落 Redis</h3><p>36k QPS 心跳如果每次都写 Redis，等于给 Redis 打 36k 写 + 36k ZADD。两个优化：</p>
+<ol>
+<li><strong>网关本地内存维护心跳</strong>，每 30s 收 1 次，但<strong>每 60~90s 才同步一次 Redis</strong>；</li>
+<li><strong>批量 pipeline</strong>：单次 flush 把本网关所有活跃设备的更新合并成一条 pipeline。</li>
+</ol>
+<figure class="highlight java"><table><tr><td class="gutter"><pre><span class="line">1</span><br><span class="line">2</span><br><span class="line">3</span><br><span class="line">4</span><br><span class="line">5</span><br><span class="line">6</span><br><span class="line">7</span><br><span class="line">8</span><br><span class="line">9</span><br><span class="line">10</span><br><span class="line">11</span><br><span class="line">12</span><br><span class="line">13</span><br><span class="line">14</span><br><span class="line">15</span><br><span class="line">16</span><br><span class="line">17</span><br><span class="line">18</span><br></pre></td><td class="code"><pre><span class="line"><span class="comment">// 网关侧：每个设备的心跳只更新本地 map，定时批量刷</span></span><br><span class="line"><span class="keyword">public</span> <span class="keyword">class</span> <span class="title class_">HeartbeatAggregator</span> &#123;</span><br><span class="line"></span><br><span class="line">    <span class="keyword">private</span> <span class="keyword">final</span> Map&lt;String, Long&gt; dirty = <span class="keyword">new</span> <span class="title class_">ConcurrentHashMap</span>&lt;&gt;();  <span class="comment">// uid:device -&gt; lastSeen</span></span><br><span class="line">    <span class="keyword">private</span> <span class="keyword">final</span> PresenceStore store;</span><br><span class="line"></span><br><span class="line">    <span class="keyword">public</span> <span class="keyword">void</span> <span class="title function_">onHeartbeat</span><span class="params">(String uid, String deviceId)</span> &#123;</span><br><span class="line">        dirty.put(uid + <span class="string">&quot;:&quot;</span> + deviceId, System.currentTimeMillis());</span><br><span class="line">    &#125;</span><br><span class="line"></span><br><span class="line">    <span class="meta">@Scheduled(fixedDelay = 60_000)</span></span><br><span class="line">    <span class="keyword">public</span> <span class="keyword">void</span> <span class="title function_">flush</span><span class="params">()</span> &#123;</span><br><span class="line">        <span class="keyword">if</span> (dirty.isEmpty()) <span class="keyword">return</span>;</span><br><span class="line">        Map&lt;String, Long&gt; batch = <span class="keyword">new</span> <span class="title class_">HashMap</span>&lt;&gt;(dirty);</span><br><span class="line">        dirty.keySet().removeAll(batch.keySet());     <span class="comment">// 先摘走，避免丢更新</span></span><br><span class="line">        store.batchTouch(batch);                      <span class="comment">// pipeline: HSET + ZADD</span></span><br><span class="line">    &#125;</span><br><span class="line">&#125;</span><br></pre></td></tr></table></figure>
+
+<p>代价：Redis 里的 <code>lastSeen</code> 有最多 60s 滞后，所以离线判定必须把这个滞后算进 grace（60s 同步 + 60s grace &#x3D; 最坏 120s 感知）。<strong>这就是”判定延迟”与”写入成本”的兑换率</strong>，必须在设计文档里写死。</p>
+<hr>
+<h2 id="五、离线判定：三种信号，一个决策"><a href="#五、离线判定：三种信号，一个决策" class="headerlink" title="五、离线判定：三种信号，一个决策"></a>五、离线判定：三种信号，一个决策</h2><h3 id="5-1-信号来源"><a href="#5-1-信号来源" class="headerlink" title="5.1 信号来源"></a>5.1 信号来源</h3><table>
+<thead>
+<tr>
+<th>信号</th>
+<th>延迟</th>
+<th>可靠性</th>
+<th>说明</th>
+</tr>
+</thead>
+<tbody><tr>
+<td>TCP FIN&#x2F;RST（正常断开）</td>
+<td>立即</td>
+<td>高</td>
+<td>客户端主动关闭</td>
+</tr>
+<tr>
+<td>心跳超时（服务端）</td>
+<td>30~90s</td>
+<td>高</td>
+<td>唯一能覆盖”半开连接”的手段</td>
+</tr>
+<tr>
+<td>系统推送回执 &#x2F; 客户端上报</td>
+<td>秒级</td>
+<td>低</td>
+<td>移动端可作辅助，不可作主判据</td>
+</tr>
+</tbody></table>
+<p><strong>半开连接</strong>是核心难点：手机进电梯，TCP 没有 FIN，服务端 socket 仍然 <code>ESTABLISHED</code>。只有心跳超时能发现。</p>
+<h3 id="5-2-去抖：不要一次失败就判离线"><a href="#5-2-去抖：不要一次失败就判离线" class="headerlink" title="5.2 去抖：不要一次失败就判离线"></a>5.2 去抖：不要一次失败就判离线</h3><figure class="highlight java"><table><tr><td class="gutter"><pre><span class="line">1</span><br><span class="line">2</span><br><span class="line">3</span><br><span class="line">4</span><br><span class="line">5</span><br><span class="line">6</span><br><span class="line">7</span><br><span class="line">8</span><br><span class="line">9</span><br><span class="line">10</span><br><span class="line">11</span><br><span class="line">12</span><br></pre></td><td class="code"><pre><span class="line"><span class="keyword">public</span> <span class="keyword">final</span> <span class="keyword">class</span> <span class="title class_">OfflineDecider</span> &#123;</span><br><span class="line">    <span class="keyword">private</span> <span class="keyword">static</span> <span class="keyword">final</span> <span class="type">int</span> <span class="variable">MISS_THRESHOLD</span> <span class="operator">=</span> <span class="number">2</span>;        <span class="comment">// 连续 2 次心跳缺失</span></span><br><span class="line">    <span class="keyword">private</span> <span class="keyword">static</span> <span class="keyword">final</span> <span class="type">long</span> <span class="variable">GRACE_MS</span> <span class="operator">=</span> <span class="number">60_000</span>;</span><br><span class="line"></span><br><span class="line">    <span class="comment">// 由清扫任务调用：扫描 ZSET 中 lastSeen 过期的成员</span></span><br><span class="line">    <span class="keyword">public</span> PresenceState <span class="title function_">decide</span><span class="params">(<span class="type">long</span> lastSeen, <span class="type">long</span> now, <span class="type">int</span> missCount)</span> &#123;</span><br><span class="line">        <span class="type">long</span> <span class="variable">age</span> <span class="operator">=</span> now - lastSeen;</span><br><span class="line">        <span class="keyword">if</span> (age &lt;= GRACE_MS) <span class="keyword">return</span> PresenceState.ONLINE;        <span class="comment">// 宽限期内不动</span></span><br><span class="line">        <span class="keyword">if</span> (missCount &gt;= MISS_THRESHOLD) <span class="keyword">return</span> PresenceState.OFFLINE;</span><br><span class="line">        <span class="keyword">return</span> PresenceState.AWAY;                                <span class="comment">// 疑似异常，先降级</span></span><br><span class="line">    &#125;</span><br><span class="line">&#125;</span><br></pre></td></tr></table></figure>
+
+<p>先降到 <code>AWAY</code> 再判 <code>OFFLINE</code>，比直接翻转体验好得多：列表上显示”离开”，比”在线→离线→在线”的闪烁更可接受。</p>
+<h3 id="5-3-清扫任务：ZSET-分片扫描"><a href="#5-3-清扫任务：ZSET-分片扫描" class="headerlink" title="5.3 清扫任务：ZSET 分片扫描"></a>5.3 清扫任务：ZSET 分片扫描</h3><figure class="highlight java"><table><tr><td class="gutter"><pre><span class="line">1</span><br><span class="line">2</span><br><span class="line">3</span><br><span class="line">4</span><br><span class="line">5</span><br><span class="line">6</span><br><span class="line">7</span><br><span class="line">8</span><br><span class="line">9</span><br><span class="line">10</span><br><span class="line">11</span><br><span class="line">12</span><br><span class="line">13</span><br><span class="line">14</span><br><span class="line">15</span><br><span class="line">16</span><br></pre></td><td class="code"><pre><span class="line"><span class="meta">@Scheduled(fixedDelay = 30_000)</span></span><br><span class="line"><span class="keyword">public</span> <span class="keyword">void</span> <span class="title function_">sweep</span><span class="params">()</span> &#123;</span><br><span class="line">    <span class="type">long</span> <span class="variable">deadline</span> <span class="operator">=</span> System.currentTimeMillis() - GRACE_MS;</span><br><span class="line">    <span class="keyword">while</span> (<span class="literal">true</span>) &#123;</span><br><span class="line">        <span class="comment">// 每次最多 500 个过期成员，避免单次阻塞</span></span><br><span class="line">        List&lt;String&gt; stale = redis.zrangeByScore(<span class="string">&quot;beat&quot;</span>, <span class="number">0</span>, deadline, <span class="number">0</span>, <span class="number">500</span>);</span><br><span class="line">        <span class="keyword">if</span> (stale.isEmpty()) <span class="keyword">break</span>;</span><br><span class="line">        <span class="keyword">for</span> (String member : stale) &#123;</span><br><span class="line">            <span class="type">int</span> <span class="variable">idx</span> <span class="operator">=</span> member.lastIndexOf(<span class="string">&#x27;:&#x27;</span>);</span><br><span class="line">            <span class="type">String</span> <span class="variable">uid</span> <span class="operator">=</span> member.substring(<span class="number">0</span>, idx);</span><br><span class="line">            <span class="type">String</span> <span class="variable">device</span> <span class="operator">=</span> member.substring(idx + <span class="number">1</span>);</span><br><span class="line">            presenceStore.markOfflineIfStale(uid, device, deadline);  <span class="comment">// Lua: 再校验一次 lastSeen</span></span><br><span class="line">            redis.zrem(<span class="string">&quot;beat&quot;</span>, member);</span><br><span class="line">        &#125;</span><br><span class="line">    &#125;</span><br><span class="line">&#125;</span><br></pre></td></tr></table></figure>
+
+<p>注意 <code>markOfflineIfStale</code> 内部要再校验一次 <code>lastSeen</code>——清扫是异步的，期间可能刚有心跳写入，不能盲删。</p>
+<hr>
+<h2 id="六、读路径：推拉结合，别做全量扩散"><a href="#六、读路径：推拉结合，别做全量扩散" class="headerlink" title="六、读路径：推拉结合，别做全量扩散"></a>六、读路径：推拉结合，别做全量扩散</h2><h3 id="6-1-问题的量级"><a href="#6-1-问题的量级" class="headerlink" title="6.1 问题的量级"></a>6.1 问题的量级</h3><p>用户 A 有 3000 个好友。A 上线，如果按”通知所有好友”设计，单次上线 &#x3D; 3000 条推送。60 万在线用户每天上下线各 3 次 → 数十亿条通知。这不是”优化一下”能解决的，是架构错了。</p>
+<h3 id="6-2-三档策略"><a href="#6-2-三档策略" class="headerlink" title="6.2 三档策略"></a>6.2 三档策略</h3><table>
+<thead>
+<tr>
+<th>策略</th>
+<th>适用</th>
+<th>成本</th>
+<th>实时性</th>
+</tr>
+</thead>
+<tbody><tr>
+<td>全量推</td>
+<td>好友 &lt; 50 的小圈子</td>
+<td>高</td>
+<td>最好</td>
+</tr>
+<tr>
+<td>会话内推</td>
+<td><strong>当前正在聊天&#x2F;正在看的会话</strong></td>
+<td>低</td>
+<td>好</td>
+</tr>
+<tr>
+<td>列表页拉</td>
+<td>好友列表、群成员列表</td>
+<td>最低</td>
+<td>秒级延迟可接受</td>
+</tr>
+</tbody></table>
+<p><strong>主力方案：会话内推 + 列表页拉。</strong></p>
+<ul>
+<li>当 A 打开与 B 的会话，客户端调 <code>subscribe(presence, [B])</code>，服务端把 A 加入 B 的 <code>view:{B}</code> 集合（TTL 300s）；</li>
+<li>B 的状态变化时，只推给 <code>view:{B}</code> 里的观察者；</li>
+<li>好友列表页的状态用<strong>批量拉 + 本地缓存 30s</strong>，用户感知不到差异。</li>
+</ul>
+<figure class="highlight java"><table><tr><td class="gutter"><pre><span class="line">1</span><br><span class="line">2</span><br><span class="line">3</span><br><span class="line">4</span><br><span class="line">5</span><br><span class="line">6</span><br><span class="line">7</span><br><span class="line">8</span><br><span class="line">9</span><br><span class="line">10</span><br><span class="line">11</span><br></pre></td><td class="code"><pre><span class="line"><span class="keyword">public</span> List&lt;UserPresence&gt; <span class="title function_">batchQuery</span><span class="params">(List&lt;String&gt; uids, String viewerUid)</span> &#123;</span><br><span class="line">    <span class="comment">// 1. 本地缓存（Caffeine，30s，key 带 viewer 以支持隐私视图）</span></span><br><span class="line">    <span class="comment">// 2. 未命中走 pipeline HMGET</span></span><br><span class="line">    List&lt;Object&gt; pipe = redis.pipeline(conn -&gt; &#123;</span><br><span class="line">        <span class="keyword">for</span> (String uid : uids) conn.hgetAll(<span class="string">&quot;p:&quot;</span> + uid);</span><br><span class="line">    &#125;);</span><br><span class="line">    <span class="comment">// 3. 合并设备状态 + 应用隐私规则</span></span><br><span class="line">    <span class="keyword">return</span> uids.stream()</span><br><span class="line">            .map(uid -&gt; Projection.project(uid, viewerUid, devicesOf(uid)))</span><br><span class="line">            .toList();</span><br><span class="line">&#125;</span><br></pre></td></tr></table></figure>
+
+<h3 id="6-3-隐私视图：状态是”算”出来的，不是”存”出来的"><a href="#6-3-隐私视图：状态是”算”出来的，不是”存”出来的" class="headerlink" title="6.3 隐私视图：状态是”算”出来的，不是”存”出来的"></a>6.3 隐私视图：状态是”算”出来的，不是”存”出来的</h3><p>存储层只保存<strong>事实</strong>（哪些设备在线、lastSeen）。对外的状态是<strong>投影</strong>：</p>
+<figure class="highlight java"><table><tr><td class="gutter"><pre><span class="line">1</span><br><span class="line">2</span><br><span class="line">3</span><br><span class="line">4</span><br><span class="line">5</span><br><span class="line">6</span><br><span class="line">7</span><br><span class="line">8</span><br><span class="line">9</span><br><span class="line">10</span><br><span class="line">11</span><br><span class="line">12</span><br><span class="line">13</span><br></pre></td><td class="code"><pre><span class="line"><span class="keyword">public</span> <span class="keyword">final</span> <span class="keyword">class</span> <span class="title class_">Projection</span> &#123;</span><br><span class="line">    <span class="keyword">public</span> <span class="keyword">static</span> UserPresence <span class="title function_">project</span><span class="params">(String uid, String viewer, List&lt;DevicePresence&gt; devices)</span> &#123;</span><br><span class="line">        <span class="type">PrivacyRule</span> <span class="variable">rule</span> <span class="operator">=</span> PrivacyRules.of(uid);          <span class="comment">// 本地缓存，变更走事件刷新</span></span><br><span class="line">        <span class="keyword">if</span> (rule.isInvisibleTo(viewer)) &#123;</span><br><span class="line">            <span class="keyword">return</span> UserPresence.offline(uid);             <span class="comment">// 对特定人呈现离线</span></span><br><span class="line">        &#125;</span><br><span class="line">        <span class="keyword">if</span> (rule.isInvisibleToAll() &amp;&amp; !rule.isException(viewer)) &#123;</span><br><span class="line">            <span class="keyword">return</span> UserPresence.offline(uid);</span><br><span class="line">        &#125;</span><br><span class="line">        <span class="type">PresenceState</span> <span class="variable">state</span> <span class="operator">=</span> Merger.merge(devices, System.currentTimeMillis());</span><br><span class="line">        <span class="keyword">return</span> <span class="keyword">new</span> <span class="title class_">UserPresence</span>(uid, state, rule.showLastSeenTo(viewer));</span><br><span class="line">    &#125;</span><br><span class="line">&#125;</span><br></pre></td></tr></table></figure>
+
+<p><strong>关键认知：隐身用户不能”不写状态”。</strong> 他仍然在线、仍然要收消息，只是对外投影为离线。如果把隐身实现成”删除状态”，消息路由就断了。</p>
+<hr>
+<h2 id="七、容量与成本估算"><a href="#七、容量与成本估算" class="headerlink" title="七、容量与成本估算"></a>七、容量与成本估算</h2><p>按 60 万在线、108 万设备：</p>
+<table>
+<thead>
+<tr>
+<th>项</th>
+<th>估算</th>
+<th>说明</th>
+</tr>
+</thead>
+<tbody><tr>
+<td>Redis Hash 内存</td>
+<td>108 万 × ~120B ≈ 130MB</td>
+<td>含 key 开销（用 hash tag 分片）</td>
+</tr>
+<tr>
+<td>ZSET 内存</td>
+<td>108 万 × ~100B ≈ 110MB</td>
+<td>可换时间桶降低</td>
+</tr>
+<tr>
+<td>心跳 QPS（Redis 侧）</td>
+<td>约 12k（本地聚合后）</td>
+<td>原始 36k，聚合降 3 倍</td>
+</tr>
+<tr>
+<td>状态读 QPS</td>
+<td>峰值 8k（批量后）</td>
+<td>单次批量 50 人</td>
+</tr>
+<tr>
+<td>推送量</td>
+<td>峰值 3k&#x2F;s</td>
+<td>仅活跃会话</td>
+</tr>
+<tr>
+<td>清扫</td>
+<td>每 30s 扫 500 条</td>
+<td>分片并行</td>
+</tr>
+</tbody></table>
+<p>优化点：</p>
+<ul>
+<li><strong>Hash 分片</strong>：<code>p:{uid%64}:{uid}</code> 避免集群单 slot 热点（注意 hash tag 用 <code>{...}</code> 保证同用户同 slot）；</li>
+<li><strong>ZSET 换时间桶</strong>：<code>beat:{minute}</code> 只存当前分钟的成员，清扫扫过去 3 个桶，天然分片且能整体删除；</li>
+<li><strong>网关本地缓存</strong>：单网关 10 万连接，状态变更先本地生效，异步广播，减少 Redis 往返。</li>
+</ul>
+<hr>
+<h2 id="八、六个生产踩坑"><a href="#八、六个生产踩坑" class="headerlink" title="八、六个生产踩坑"></a>八、六个生产踩坑</h2><p><strong>坑 1：用连接数当在线数。</strong><br>网关重启、LB 优雅摘除时，连接会瞬间归零，监控上”在线人数断崖”。要区分”连接断开”和”用户离线”（走 grace）。</p>
+<p><strong>坑 2：心跳周期设 10s。</strong><br>100 万在线 &#x3D; 10 万 QPS 心跳，Redis 直接被打满。30s 是移动端与成本的良好平衡点，配合系统推送通道做兜底。</p>
+<p><strong>坑 3：Redis 集群跨 slot 批量操作。</strong><br><code>HMGET</code> 多个 uid 的 key 时，pipeline 里的 key 落在不同 slot，集群模式会报 <code>CROSSSLOT</code>。必须逐 key pipeline（不是 MGET 多 key），或用 hash tag 把同一用户的多设备 key 收到同 slot。</p>
+<p><strong>坑 4：多机房双写。</strong><br>两地同时写同一用户的 presence，last-writer-wins 会让状态来回跳。正确做法是<strong>按用户归属机房单写</strong>，另一机房只读+订阅变更。</p>
+<p><strong>坑 5：隐身用户被”优化”掉。</strong><br>为了省内存，把隐身用户的状态直接从 Redis 删除，结果消息路由查不到 gatewayId，消息全进离线库。隐身必须是投影层的事。</p>
+<p><strong>坑 6：状态变更事件丢了就不一致。</strong><br>推送走 MQ 时，消费者漏消费会导致列表状态长期不更新。必须有”拉模式兜底”——客户端每次打开列表都主动拉一次。</p>
+<p><strong>坑 7：<code>EXPIRE</code> 刷新导致 key 永不过期。</strong><br>每次心跳都 <code>EXPIRE</code>，但某个设备已经死了，其他设备还在刷，key 永远不过期。所以清理必须按 <strong>field 级 lastSeen</strong>，不能依赖 key TTL。</p>
+<hr>
+<h2 id="九、面试高频追问"><a href="#九、面试高频追问" class="headerlink" title="九、面试高频追问"></a>九、面试高频追问</h2><p><strong>Q1：为什么不用 WebSocket 的 ping&#x2F;pong 就够了？</strong><br>协议层 ping 只证明”TCP 链路通”，不证明”客户端进程活着”。手机锁屏后连接可能由系统代持，pong 仍会回。业务心跳要带<strong>客户端状态</strong>（前台&#x2F;后台），才能区分 <code>ONLINE</code> 与 <code>BACKGROUND</code>。</p>
+<p><strong>Q2：60 万在线，网关怎么分配？</strong><br>一致性哈希 + 动态权重。每台网关承载 8~10 万连接，注册到路由表 <code>rt:{uid}</code>，带 90s 租约。网关宕机时租约过期，客户端重连到新网关，路由自然修正。</p>
+<p><strong>Q3：用户状态能不能只存本地内存？</strong><br>单机可以，跨网关不行：A 在网关 1，B 在网关 2，B 要查 A 的状态必须跨进程。本地内存只能做<strong>缓存</strong>，真相源仍是共享存储（Redis）。</p>
+<p><strong>Q4：Mixed 状态（一端前台一端后台）对外显示什么？</strong><br>按设备优先级合并：桌面端在线 &gt; 移动前台 &gt; 移动后台。业务上”人在电脑前”比”手机在后台”更有意义。</p>
+<p><strong>Q5：怎么做到上线秒级、下线分钟级？</strong><br>上线是主动写入，天然快；下线依赖心跳超时，天然慢。这是<strong>成本与实时性的物理约束</strong>，不是实现问题。要更快下线只能缩短心跳周期，代价是 QPS 线性上升。</p>
+<p><strong>Q6：Presence 需要强一致吗？</strong><br>不需要。它是”观测性数据”，允许秒级最终一致。真正需要强一致的是<strong>消息路由</strong>（消息不能投错网关），所以路由表用租约 + 版本号，状态表用最终一致。</p>
+<p><strong>Q7：如何评估这套系统的健康度？</strong><br>四个指标：状态写入 P99、心跳丢失率、<code>OFFLINE</code> 判定延迟分布、推送放大比（推送条数 &#x2F; 状态变更次数）。最后一个指标能直接暴露”全量扩散”的回潮。</p>
+<hr>
+<h2 id="总结"><a href="#总结" class="headerlink" title="总结"></a>总结</h2><p>Presence 系统的设计可以浓缩成四句话：</p>
+<ol>
+<li><strong>写入按设备，读取按用户</strong>——多端合并必须有设备维度；</li>
+<li><strong>状态是投影，不是字段</strong>——隐身、勿扰、仅好友可见，都在读路径算；</li>
+<li><strong>上线靠写，下线靠超时</strong>——判定延迟是心跳成本换来的，要显式定义 grace；</li>
+<li><strong>推送只给感兴趣的人</strong>——全量扩散在百万在线规模下必然崩，推拉结合是唯一出路。</li>
+</ol>
+<p>把”在线状态”当成一个小功能做，它会在半年后变成最难改的模块；当成一个独立子系统设计，它其实只有四个组件：连接网关、状态存储、清扫任务、投影服务。</p>
+</article><div class="post-copyright"><div class="post-copyright__author"><span class="post-copyright-meta"><i class="fas fa-circle-user fa-fw"></i>文章作者: </span><span class="post-copyright-info"><a href="https://jiweidong.github.io">东哥</a></span></div><div class="post-copyright__type"><span class="post-copyright-meta"><i class="fas fa-square-arrow-up-right fa-fw"></i>文章链接: </span><span class="post-copyright-info"><a href="https://jiweidong.github.io/2026/12/02/presence-online-status-system-design/">https://jiweidong.github.io/2026/12/02/presence-online-status-system-design/</a></span></div><div class="post-copyright__notice"><span class="post-copyright-meta"><i class="fas fa-circle-exclamation fa-fw"></i>版权声明: </span><span class="post-copyright-info">本博客所有文章除特别声明外，均采用 <a href="https://creativecommons.org/licenses/by-nc-sa/4.0/" target="_blank">CC BY-NC-SA 4.0</a> 许可协议。转载请注明来源 <a href="https://jiweidong.github.io" target="_blank">东哥的技术博客</a>！</span></div></div><div class="tag_share"><div class="post-meta__tag-list"><a class="post-meta__tags" href="/tags/Java/">Java</a><a class="post-meta__tags" href="/tags/%E7%B3%BB%E7%BB%9F%E8%AE%BE%E8%AE%A1/">系统设计</a><a class="post-meta__tags" href="/tags/Redis/">Redis</a><a class="post-meta__tags" href="/tags/%E9%95%BF%E8%BF%9E%E6%8E%A5/">长连接</a><a class="post-meta__tags" href="/tags/IM/">IM</a></div><div class="post-share"><div class="social-share" data-image="/img/butterfly-icon.png" data-sites="facebook,x,wechat,weibo,qq"></div><link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/butterfly-extsrc@1.1.6/sharejs/dist/css/share.min.css" media="print" onload="this.media='all'"><script src="https://cdn.jsdelivr.net/npm/butterfly-extsrc@1.1.6/sharejs/dist/js/social-share.min.js" defer></script></div></div><nav class="pagination-post" id="pagination"><a class="pagination-related" href="/2026/12/02/java-embedding-model-migration-dual-index-deep-practice/" title="【Java AI】Embedding 模型升级与向量迁移深度实战：双索引、影子检索与不停机换模型"><div class="cover" style="background: var(--default-bg-color)"></div><div class="info"><div class="info-1"><div class="info-item-1">上一篇</div><div class="info-item-2">【Java AI】Embedding 模型升级与向量迁移深度实战：双索引、影子检索与不停机换模型</div></div><div class="info-2"><div class="info-item-1">【Java AI】Embedding 模型升级与向量迁移深度实战面试官：线上跑了 500 万条向量，现在要换 Embedding 模型，你怎么做？这是 RAG 系统上线一年后必然遇到的问题：老模型效果不够了、新模型便宜一半、或者供应商要下线旧版本。 很多人回答”改个配置重新灌一遍”，然后面试官追问：  重灌期间线上查询怎么办？ 新旧向量混在一个索引里会怎样？ 怎么证明新模型真的更好，而不是”感觉更好”？ 切过去之后发现效果变差，怎么在 5 分钟内回滚？  这道题的本质不是”调 API”，而是一次带状态的数据迁移，和数据库换引擎、搜索换分词器是同一类问题：存量数据要重算、读写要兼容、切换要可回滚、效果要可验证。  与站内 java-embedding-search-deep-practice 的分工：那篇讲 Embedding 的基本原理、相似度度量、HNSW 参数与增量更新；本文只讲模型版本迁移这一件事。   一、为什么 Embedding 迁移比”改配置”难十倍1.1 向量空间不可比Embedding 模型输出的不是”文本的某种客观表示”，而是该模型训练目标下的一个坐标。两个模...</div></div></div></a><a class="pagination-related" href="/2026/12/02/jvm-g1-ihop-mixed-gc-pause-prediction-deep-dive/" title="【JVM 底层】G1 自适应 IHOP、混合回收与停顿预测模型深度解析：一次 Mixed GC 到底怎么被&quot;算&quot;出来"><div class="cover" style="background: var(--default-bg-color)"></div><div class="info text-right"><div class="info-1"><div class="info-item-1">下一篇</div><div class="info-item-2">【JVM 底层】G1 自适应 IHOP、混合回收与停顿预测模型深度解析：一次 Mixed GC 到底怎么被"算"出来</div></div><div class="info-2"><div class="info-item-1">【JVM 底层】G1 自适应 IHOP、混合回收与停顿预测模型深度解析面试官：G1 什么时候开始并发标记？Mixed GC 回收哪些 Region？大多数人能答出”堆占用超过 IHOP 就触发”和”回收老年代 Region”，但再往下问三层就卡住了：  IHOP 的默认值 45% 是相对谁的 45%？ 自适应 IHOP 到底在”自适应”什么？它凭什么敢把阈值调高或调低？ Mixed GC 一次回收几个老年代 Region？谁决定收哪几个？ MaxGCPauseMillis=200 是怎么变成”这次 Young 区开几个 Region”的？  这四个问题其实共用一套底层机制：G1 的成本模型与预测器（G1Analytics + G1Predictions）。这篇文章把这条链路从”标记启动时机”一路讲到”停顿预测”，并给出可复现的日志与调优路径。  与站内既有文章的分工：java-gc-g1-zgc-shenandoah-deep-dive 讲三种收集器的横向对比与选型；jvm-g1-humongous-object-allocation-deep-dive 专讲大对象与 TLAB&...</div></div></div></a></nav><div class="relatedPosts"><div class="headline"><i class="fas fa-thumbs-up fa-fw"></i><span>相关推荐</span></div><div class="relatedPosts-list"><a class="pagination-related" href="/2026/09/28/high-concurrency-like-counter-system-design/" title="【系统设计】高并发点赞系统架构设计：Redis 计数、去重、热点与异步落库全解析"><div class="cover" style="background: var(--default-bg-color)"></div><div class="info text-center"><div class="info-1"><div class="info-item-1"><i class="far fa-calendar-alt fa-fw"></i> 2026-09-28</div><div class="info-item-2">【系统设计】高并发点赞系统架构设计：Redis 计数、去重、热点与异步落库全解析</div></div><div class="info-2"><div class="info-item-1">【系统设计】高并发点赞系统架构设计：Redis 计数、去重、热点与异步落库全解析面试官：设计一个点赞系统，10 万 QPS，要求点赞数实时准确、不重复、不能丢看起来是个”小而美”的功能，实际上它把高并发系统的经典难点全踩了一遍：写放大（大量高并发写）、唯一性约束（去重）、计数一致性（并发加减）、热点（大 V 爆款）、持久化（不能丢）、以及”读多写更多”的混合负载。 很多人第一反应是”一张表 insert into likes(...) unique key(user_id, post_id) 完事”。这个方案在小流量下能用，一问”10 万 QPS 怎么办”就崩了。本文从需求拆解一路讲到可落地的分片架构。  一、需求与约束拆解先把模糊需求变成可设计的约束：    需求 隐含技术问题    10 万 QPS 点赞 单机 MySQL 写不动，必须前置缓存&#x2F;异步   不能重复点赞 需要 (userId, postId) 唯一性判断，且要原子   点赞数实时准确 计数必须强一致或准实时，不能等对账   不能丢 缓存是易失的，必须有持久化 + 补偿   取消点赞 计数可减，且需处理...</div></div></div></a><a class="pagination-related" href="/2026/10/06/red-packet-system-architecture-design/" title="【系统设计】高并发红包系统架构设计：拆分算法、并发扣减与资金一致性"><div class="cover" style="background: var(--default-bg-color)"></div><div class="info text-center"><div class="info-1"><div class="info-item-1"><i class="far fa-calendar-alt fa-fw"></i> 2026-10-06</div><div class="info-item-2">【系统设计】高并发红包系统架构设计：拆分算法、并发扣减与资金一致性</div></div><div class="info-2"><div class="info-item-1">【系统设计】高并发红包系统架构设计：拆分算法、并发扣减与资金一致性面试官：设计一个抢红包系统，要求不超发、不重复领、金额精确红包是面试里的”小而深”经典题。它看上去比秒杀简单，但把”拆分算法 + 并发扣减 + 资金一致性 + 超时退回”揉在一起，能问出十几层。 先把需求钉死：  一个群红包总金额 M 元，个数 N，每人只能领一次； 抢的瞬间会瞬时高并发（群里有人发消息，几百人同时点）； 金额精确到分，所有人领取之和必须恰好等于 M，不能多不能少； 未领完的红包 24 小时后自动退回。   一、先算容量，再谈方案假设峰值 QPS &#x3D; 10 万&#x2F;s（红包瞬时爆发完全可能）。  写操作：每个用户抢红包一次，即 10 万次扣减&#x2F;s； 读操作：查询红包剩余数量（列表页再引流过来更多）； 金额精度：必须用整数（分），禁用 double&#x2F;float。  结论：MySQL 扛不住这个写峰值，必须用 Redis 做前置扣减，MySQL 做最终账务落库。  二、核心难点：红包金额怎么拆这是红包题最独特的考点。总金额和个数确定后，怎么随机分配？ 1. 二倍均值法...</div></div></div></a><a class="pagination-related" href="/2026/10/19/inventory-center-system-architecture-design/" title="【系统设计】库存中心架构设计：多仓库存、预占释放、超卖防护与热点扣减"><div class="cover" style="background: var(--default-bg-color)"></div><div class="info text-center"><div class="info-1"><div class="info-item-1"><i class="far fa-calendar-alt fa-fw"></i> 2026-10-19</div><div class="info-item-2">【系统设计】库存中心架构设计：多仓库存、预占释放、超卖防护与热点扣减</div></div><div class="info-2"><div class="info-item-1">【系统设计】库存中心架构设计：多仓库存、预占释放、超卖防护与热点扣减前言在电商、票务、SaaS 资源配额这些系统里，库存是最容易出现”看起来很简单、上线就出事”的模块。 很多人对库存的理解停留在一条 SQL： 1update stock set quantity = quantity - 1 where sku_id = ? and quantity &gt; 0;  这条 SQL 在单库单表、几百 QPS 的场景下没问题。但只要出现下面任意一种情况，它就会崩：  单个爆款 SKU 每秒几千次扣减（热点行） 一次下单要锁多个 SKU，部分成功部分失败（事务边界） 下单后 30 分钟未支付要归还库存（延时释放） 多仓发货，需要按收货地址选仓（多仓库存） 大促期间要临时把库存按渠道切分（渠道库存）  本文从领域模型出发，把库存中心拆成「模型 → 一致性语义 → 核心链路 → 热点治理 → 对账补偿」五层，给出可以直接落地的设计，以及 Java 侧的关键代码。  一、先建模：库存不是一个数字，而是一组状态初学者最容易犯的错误是把库存设计成 stock 单表的一个 quantity 字段...</div></div></div></a><a class="pagination-related" href="/2026/10/22/ai-coding-assistant-system-design/" title="【系统设计】AI 编程助手架构设计：代码检索、上下文组装与补全链路"><div class="cover" style="background: var(--default-bg-color)"></div><div class="info text-center"><div class="info-1"><div class="info-item-1"><i class="far fa-calendar-alt fa-fw"></i> 2026-10-22</div><div class="info-item-2">【系统设计】AI 编程助手架构设计：代码检索、上下文组装与补全链路</div></div><div class="info-2"><div class="info-item-1">【系统设计】AI 编程助手架构设计：代码检索、上下文组装与补全链路前言AI 编程助手是过去两年最成功的 AI 应用形态，没有之一。但”能跑 Demo”和”能用在 IDE 里”之间隔着一条鸿沟：  Demo 里调用一次 GPT-4 要 2 秒，你能忍；IDE 里光标停下 2 秒才出补全，用户会直接关掉插件。 Demo 里把整个文件塞进 prompt 就行；真实仓库有几万个文件、单文件上万行，窗口根本装不下。 Demo 里模型答错无所谓；IDE 里补全出一个不存在的 API，用户会骂”这玩意儿在乱写”。  本文从系统设计视角拆解 AI 编程助手：补全链路、代码检索、上下文组装、成本与延迟预算、质量评估。这是”AI 系统设计”面试里非常容易考、但很少有人能讲全的题目。  一、先分清两类产品很多人把”代码补全”和”代码 Agent”混为一谈，但它们的架构完全不同：    维度 行内补全（Tab Completion） 对话式改码（Chat &#x2F; Agent）    触发 打字停顿时自动 用户显式提问&#x2F;下指令   延迟要求 P95 &lt; 300ms（体验生死线） 1~...</div></div></div></a><a class="pagination-related" href="/2026/08/03/redis-db-cache-consistency-deep-dive/" title="【Redis 实战】Redis 缓存与数据库一致性：双写、延迟双删与 Canal 终极方案"><div class="cover" style="background: var(--default-bg-color)"></div><div class="info text-center"><div class="info-1"><div class="info-item-1"><i class="far fa-calendar-alt fa-fw"></i> 2026-08-03</div><div class="info-item-2">【Redis 实战】Redis 缓存与数据库一致性：双写、延迟双删与 Canal 终极方案</div></div><div class="info-2"><div class="info-item-1">【Redis 实战】Redis 缓存与数据库一致性：双写、延迟双删与 Canal 终极方案面试官：数据更新时，你是怎么保证 Redis 缓存和 MySQL 数据一致性的？这是 Redis 面试的”必考题”，也是生产环境最容易踩坑的地方。很多同学背了”先更新数据库，再删缓存”的口诀，但被追问一句”那并发情况下还有问题吗”就卡住了。今天我们把缓存一致性这个问题从方案到原理到代码彻底讲透。 一、先搞清楚：为什么会有缓存不一致？缓存不一致的根源只有一个：对同一份数据，MySQL 和 Redis 各存了一份，而更新操作不是原子的。  更新 MySQL 成功、更新 Redis 失败 → 不一致； 更新 Redis 成功、更新 MySQL 失败 → 不一致； 两个都成功，但执行顺序不同 → 中间态不一致； 并发读写交叉 → 旧数据覆盖新数据。  要理解各种方案，先看业界标准的四种缓存读写模式：    模式 读 写 特点    Cache Aside（旁路缓存） 读 Miss 后回源 DB 先更新 DB，再删缓存 最常用，简单可控   Read Through 缓存组件负责回源 同 Cache ...</div></div></div></a><a class="pagination-related" href="/2026/08/20/jedis-vs-lettuce-redis-client-comparison/" title="【Redis 客户端】Jedis vs Lettuce 深度对比：线程安全、连接池、源码与选型实战"><div class="cover" style="background: var(--default-bg-color)"></div><div class="info text-center"><div class="info-1"><div class="info-item-1"><i class="far fa-calendar-alt fa-fw"></i> 2026-08-20</div><div class="info-item-2">【Redis 客户端】Jedis vs Lettuce 深度对比：线程安全、连接池、源码与选型实战</div></div><div class="info-2"><div class="info-item-1">【Redis 客户端】Jedis vs Lettuce 深度对比：线程安全、连接池、源码与选型实战面试官：你们项目里用的是 Jedis 还是 Lettuce？为什么？这是 Spring Boot 项目里最常被问到的问题之一。Spring Boot 2.x 默认集成 Lettuce，Spring Boot 1.x 默认 Jedis；Spring Data Redis 把两者都做了封装，很多人只是跟着默认走，却说不清两者的本质区别。 本文从线程模型、连接管理、源码实现、性能表现四个维度，把 Jedis 和 Lettuce 彻底讲透，最后给出生产环境选型建议。 一、先看本质：一个线程安全，一个线程不安全这是两者最核心、最根本的区别，其余所有差异几乎都由它衍生出来。 1.1 Jedis：非线程安全，必须配连接池Jedis 实例内部持有 Socket 连接，直接复用同一个 Jedis 实例执行并发命令，会出现响应错乱、数据交叉污染的问题。看源码： 1234567// Jedis 底层本质是对 redis.clients.jedis.Connection 的封装public class Co...</div></div></div></a></div></div></div><div class="aside-content" id="aside-content"><div class="card-widget card-info text-center"><div class="avatar-img"><img src="/img/butterfly-icon.png" onerror="this.onerror=null;this.src='/img/friend_404.gif'" alt="avatar"/></div><div class="author-info-name">东哥</div><div class="author-info-description">Java、SpringBoot、后端技术分享</div><div class="site-data"><a href="/archives/"><div class="headline">文章</div><div class="length-num">1012</div></a><a href="/tags/"><div class="headline">标签</div><div class="length-num">1110</div></a><a href="/categories/"><div class="headline">分类</div><div class="length-num">255</div></a></div><a id="card-info-btn" target="_blank" rel="noopener" href="https://github.com/jiweidong"><i class="fab fa-github"></i><span>关注我</span></a><div class="card-info-social-icons"><a class="social-icon" href="https://github.com/jiweidong" target="_blank" title="GitHub"><i class="fab fa-github" style="color: #24292e;"></i></a></div></div><div class="card-widget card-announcement"><div class="item-headline"><i class="fas fa-bullhorn fa-shake"></i><span>公告</span></div><div class="announcement_content">欢迎来到我的博客！分享技术和生活。</div></div><div class="sticky_layout"><div class="card-widget" id="card-toc"><div class="item-headline"><i class="fas fa-stream"></i><span>目录</span><span class="toc-percentage"></span></div><div class="toc-content"><ol class="toc"><li class="toc-item toc-level-1"><a class="toc-link" href="#%E3%80%90%E7%B3%BB%E7%BB%9F%E8%AE%BE%E8%AE%A1%E3%80%91%E5%9C%A8%E7%BA%BF%E7%8A%B6%E6%80%81%EF%BC%88Presence%EF%BC%89%E7%B3%BB%E7%BB%9F%E6%9E%B6%E6%9E%84%E8%AE%BE%E8%AE%A1"><span class="toc-number">1.</span> <span class="toc-text">【系统设计】在线状态（Presence）系统架构设计</span></a><ol class="toc-child"><li class="toc-item toc-level-2"><a class="toc-link" href="#%E9%9D%A2%E8%AF%95%E5%AE%98%EF%BC%9AIM-%E9%87%8C%E7%9A%84%E2%80%9D%E5%9C%A8%E7%BA%BF-%E7%A6%BB%E7%BA%BF%E2%80%9D%E5%B0%8F%E7%BB%BF%E7%82%B9%EF%BC%8C%E4%BD%A0%E4%BC%9A%E6%80%8E%E4%B9%88%E8%AE%BE%E8%AE%A1%EF%BC%9F"><span class="toc-number">1.1.</span> <span class="toc-text">面试官：IM 里的”在线&#x2F;离线”小绿点，你会怎么设计？</span></a></li><li class="toc-item toc-level-2"><a class="toc-link" href="#%E4%B8%80%E3%80%81%E9%9C%80%E6%B1%82%E6%8B%86%E8%A7%A3%EF%BC%9A%E5%85%88%E6%8A%8A%E2%80%9D%E5%9C%A8%E7%BA%BF%E2%80%9D%E5%AE%9A%E4%B9%89%E6%B8%85%E6%A5%9A"><span class="toc-number">1.2.</span> <span class="toc-text">一、需求拆解：先把”在线”定义清楚</span></a><ol class="toc-child"><li class="toc-item toc-level-3"><a class="toc-link" href="#1-1-%E5%9B%9B%E7%A7%8D%E7%8A%B6%E6%80%81%EF%BC%8C%E8%80%8C%E4%B8%8D%E6%98%AF%E4%B8%A4%E7%A7%8D"><span class="toc-number">1.2.1.</span> <span class="toc-text">1.1 四种状态，而不是两种</span></a></li><li class="toc-item toc-level-3"><a class="toc-link" href="#1-2-%E4%B8%89%E4%B8%AA%E5%BF%85%E9%A1%BB%E5%86%99%E8%BF%9B%E8%AE%BE%E8%AE%A1%E6%96%87%E6%A1%A3%E7%9A%84%E7%BA%A6%E6%9D%9F"><span class="toc-number">1.2.2.</span> <span class="toc-text">1.2 三个必须写进设计文档的约束</span></a></li><li class="toc-item toc-level-3"><a class="toc-link" href="#1-3-%E8%A7%84%E6%A8%A1%E5%81%87%E8%AE%BE"><span class="toc-number">1.2.3.</span> <span class="toc-text">1.3 规模假设</span></a></li></ol></li><li class="toc-item toc-level-2"><a class="toc-link" href="#%E4%BA%8C%E3%80%81%E7%8A%B6%E6%80%81%E6%A8%A1%E5%9E%8B%EF%BC%9A%E8%AE%BE%E5%A4%87%E7%BA%A7%E5%86%99%E5%85%A5%EF%BC%8C%E7%94%A8%E6%88%B7%E7%BA%A7%E8%AF%BB%E5%8F%96"><span class="toc-number">1.3.</span> <span class="toc-text">二、状态模型：设备级写入，用户级读取</span></a><ol class="toc-child"><li class="toc-item toc-level-3"><a class="toc-link" href="#2-1-%E4%B8%BA%E4%BB%80%E4%B9%88%E4%B8%8D%E8%83%BD%E7%9B%B4%E6%8E%A5%E5%AD%98%E7%94%A8%E6%88%B7%E7%BA%A7"><span class="toc-number">1.3.1.</span> <span class="toc-text">2.1 为什么不能直接存用户级</span></a></li><li class="toc-item toc-level-3"><a class="toc-link" href="#2-2-%E5%90%88%E5%B9%B6%E8%A7%84%E5%88%99"><span class="toc-number">1.3.2.</span> <span class="toc-text">2.2 合并规则</span></a></li></ol></li><li class="toc-item toc-level-2"><a class="toc-link" href="#%E4%B8%89%E3%80%81%E5%AD%98%E5%82%A8%E9%80%89%E5%9E%8B%EF%BC%9A%E4%B8%89%E7%A7%8D%E6%96%B9%E6%A1%88%E4%B8%8E%E4%B8%80%E6%9D%A1%E7%8E%B0%E5%AE%9E%E7%BB%93%E8%AE%BA"><span class="toc-number">1.4.</span> <span class="toc-text">三、存储选型：三种方案与一条现实结论</span></a><ol class="toc-child"><li class="toc-item toc-level-3"><a class="toc-link" href="#3-1-Key-%E8%AE%BE%E8%AE%A1"><span class="toc-number">1.4.1.</span> <span class="toc-text">3.1 Key 设计</span></a></li></ol></li><li class="toc-item toc-level-2"><a class="toc-link" href="#%E5%9B%9B%E3%80%81%E5%86%99%E8%B7%AF%E5%BE%84%EF%BC%9A%E4%B8%80%E6%AC%A1%E8%BF%9E%E6%8E%A5%E7%9A%84%E7%94%9F%E5%91%BD%E5%91%A8%E6%9C%9F"><span class="toc-number">1.5.</span> <span class="toc-text">四、写路径：一次连接的生命周期</span></a><ol class="toc-child"><li class="toc-item toc-level-3"><a class="toc-link" href="#4-1-%E9%98%B2%E6%97%A7%E5%86%99%E8%A6%86%E7%9B%96%EF%BC%9Aepoch-Lua-CAS"><span class="toc-number">1.5.1.</span> <span class="toc-text">4.1 防旧写覆盖：epoch + Lua CAS</span></a></li><li class="toc-item toc-level-3"><a class="toc-link" href="#4-2-%E5%BF%83%E8%B7%B3%E9%99%8D%E9%A2%91%EF%BC%9A%E6%9C%AC%E5%9C%B0%E8%81%9A%E5%90%88%EF%BC%8C%E5%BC%82%E6%AD%A5%E8%90%BD-Redis"><span class="toc-number">1.5.2.</span> <span class="toc-text">4.2 心跳降频：本地聚合，异步落 Redis</span></a></li></ol></li><li class="toc-item toc-level-2"><a class="toc-link" href="#%E4%BA%94%E3%80%81%E7%A6%BB%E7%BA%BF%E5%88%A4%E5%AE%9A%EF%BC%9A%E4%B8%89%E7%A7%8D%E4%BF%A1%E5%8F%B7%EF%BC%8C%E4%B8%80%E4%B8%AA%E5%86%B3%E7%AD%96"><span class="toc-number">1.6.</span> <span class="toc-text">五、离线判定：三种信号，一个决策</span></a><ol class="toc-child"><li class="toc-item toc-level-3"><a class="toc-link" href="#5-1-%E4%BF%A1%E5%8F%B7%E6%9D%A5%E6%BA%90"><span class="toc-number">1.6.1.</span> <span class="toc-text">5.1 信号来源</span></a></li><li class="toc-item toc-level-3"><a class="toc-link" href="#5-2-%E5%8E%BB%E6%8A%96%EF%BC%9A%E4%B8%8D%E8%A6%81%E4%B8%80%E6%AC%A1%E5%A4%B1%E8%B4%A5%E5%B0%B1%E5%88%A4%E7%A6%BB%E7%BA%BF"><span class="toc-number">1.6.2.</span> <span class="toc-text">5.2 去抖：不要一次失败就判离线</span></a></li><li class="toc-item toc-level-3"><a class="toc-link" href="#5-3-%E6%B8%85%E6%89%AB%E4%BB%BB%E5%8A%A1%EF%BC%9AZSET-%E5%88%86%E7%89%87%E6%89%AB%E6%8F%8F"><span class="toc-number">1.6.3.</span> <span class="toc-text">5.3 清扫任务：ZSET 分片扫描</span></a></li></ol></li><li class="toc-item toc-level-2"><a class="toc-link" href="#%E5%85%AD%E3%80%81%E8%AF%BB%E8%B7%AF%E5%BE%84%EF%BC%9A%E6%8E%A8%E6%8B%89%E7%BB%93%E5%90%88%EF%BC%8C%E5%88%AB%E5%81%9A%E5%85%A8%E9%87%8F%E6%89%A9%E6%95%A3"><span class="toc-number">1.7.</span> <span class="toc-text">六、读路径：推拉结合，别做全量扩散</span></a><ol class="toc-child"><li class="toc-item toc-level-3"><a class="toc-link" href="#6-1-%E9%97%AE%E9%A2%98%E7%9A%84%E9%87%8F%E7%BA%A7"><span class="toc-number">1.7.1.</span> <span class="toc-text">6.1 问题的量级</span></a></li><li class="toc-item toc-level-3"><a class="toc-link" href="#6-2-%E4%B8%89%E6%A1%A3%E7%AD%96%E7%95%A5"><span class="toc-number">1.7.2.</span> <span class="toc-text">6.2 三档策略</span></a></li><li class="toc-item toc-level-3"><a class="toc-link" href="#6-3-%E9%9A%90%E7%A7%81%E8%A7%86%E5%9B%BE%EF%BC%9A%E7%8A%B6%E6%80%81%E6%98%AF%E2%80%9D%E7%AE%97%E2%80%9D%E5%87%BA%E6%9D%A5%E7%9A%84%EF%BC%8C%E4%B8%8D%E6%98%AF%E2%80%9D%E5%AD%98%E2%80%9D%E5%87%BA%E6%9D%A5%E7%9A%84"><span class="toc-number">1.7.3.</span> <span class="toc-text">6.3 隐私视图：状态是”算”出来的，不是”存”出来的</span></a></li></ol></li><li class="toc-item toc-level-2"><a class="toc-link" href="#%E4%B8%83%E3%80%81%E5%AE%B9%E9%87%8F%E4%B8%8E%E6%88%90%E6%9C%AC%E4%BC%B0%E7%AE%97"><span class="toc-number">1.8.</span> <span class="toc-text">七、容量与成本估算</span></a></li><li class="toc-item toc-level-2"><a class="toc-link" href="#%E5%85%AB%E3%80%81%E5%85%AD%E4%B8%AA%E7%94%9F%E4%BA%A7%E8%B8%A9%E5%9D%91"><span class="toc-number">1.9.</span> <span class="toc-text">八、六个生产踩坑</span></a></li><li class="toc-item toc-level-2"><a class="toc-link" href="#%E4%B9%9D%E3%80%81%E9%9D%A2%E8%AF%95%E9%AB%98%E9%A2%91%E8%BF%BD%E9%97%AE"><span class="toc-number">1.10.</span> <span class="toc-text">九、面试高频追问</span></a></li><li class="toc-item toc-level-2"><a class="toc-link" href="#%E6%80%BB%E7%BB%93"><span class="toc-number">1.11.</span> <span class="toc-text">总结</span></a></li></ol></li></ol></div></div><div class="card-widget card-recent-post"><div class="item-headline"><i class="fas fa-history"></i><span>最新文章</span></div><div class="aside-list"><div class="aside-list-item no-cover"><div class="content"><a class="title" href="/2026/12/02/llm-model-selection-evaluation-methodology-deep-dive/" title="【AI 体系】大模型选型评测方法论：golden set、统计显著性与成本-延迟帕累托">【AI 体系】大模型选型评测方法论：golden set、统计显著性与成本-延迟帕累托</a><time datetime="2026-12-02T00:40:00.000Z" title="发表于 2026-12-02 08:40:00">2026-12-02</time></div></div><div class="aside-list-item no-cover"><div class="content"><a class="title" href="/2026/12/02/java-embedding-model-migration-dual-index-deep-practice/" title="【Java AI】Embedding 模型升级与向量迁移深度实战：双索引、影子检索与不停机换模型">【Java AI】Embedding 模型升级与向量迁移深度实战：双索引、影子检索与不停机换模型</a><time datetime="2026-12-02T00:30:00.000Z" title="发表于 2026-12-02 08:30:00">2026-12-02</time></div></div><div class="aside-list-item no-cover"><div class="content"><a class="title" href="/2026/12/02/presence-online-status-system-design/" title="【系统设计】在线状态（Presence）系统架构设计：百万长连接下的状态聚合、多端合并与弱网判定">【系统设计】在线状态（Presence）系统架构设计：百万长连接下的状态聚合、多端合并与弱网判定</a><time datetime="2026-12-02T00:20:00.000Z" title="发表于 2026-12-02 08:20:00">2026-12-02</time></div></div><div class="aside-list-item no-cover"><div class="content"><a class="title" href="/2026/12/02/jvm-g1-ihop-mixed-gc-pause-prediction-deep-dive/" title="【JVM 底层】G1 自适应 IHOP、混合回收与停顿预测模型深度解析：一次 Mixed GC 到底怎么被&quot;算&quot;出来">【JVM 底层】G1 自适应 IHOP、混合回收与停顿预测模型深度解析：一次 Mixed GC 到底怎么被&quot;算&quot;出来</a><time datetime="2026-12-02T00:10:00.000Z" title="发表于 2026-12-02 08:10:00">2026-12-02</time></div></div><div class="aside-list-item no-cover"><div class="content"><a class="title" href="/2026/12/02/cgroup-v2-cpu-quota-jvm-throttling-deep-dive/" title="【性能调优】cgroup v2 CPU 配额与 JVM 抖动深度解析：为什么 CPU 只用了 40% 却被限流">【性能调优】cgroup v2 CPU 配额与 JVM 抖动深度解析：为什么 CPU 只用了 40% 却被限流</a><time datetime="2026-12-02T00:00:00.000Z" title="发表于 2026-12-02 08:00:00">2026-12-02</time></div></div></div></div></div></div></main><footer id="footer"><div class="footer-other"><div class="footer-copyright"><span class="copyright">&copy;&nbsp;2025 - 2026 By 东哥</span></div><div class="footer_custom_text"><div style="line-height: 1.8;">
+  <span>❤️ 分享Java、SpringBoot、后端技术</span><br>
+  <span><a href="https://github.com/jiweidong/" target="_blank" rel="noopener">京ICP备2026000001号</a></span><br>
+  <span><a href="https://github.com/jiweidong" target="_blank" rel="noopener">GitHub</a> | 
+  <a href="/sitemap.xml" target="_blank">站点地图</a></span>
+</div>
+</div></div></footer></div><div id="rightside"><div id="rightside-config-hide"><button id="readmode" type="button" title="阅读模式"><i class="fas fa-book-open"></i></button><button id="darkmode" type="button" title="日间和夜间模式切换"><i class="fas fa-adjust"></i></button><button id="hide-aside-btn" type="button" title="单栏和双栏切换"><i class="fas fa-arrows-alt-h"></i></button></div><div id="rightside-config-show"><button id="rightside-config" type="button" title="设置"><i class="fas fa-cog fa-spin"></i></button><button class="close" id="mobile-toc-button" type="button" title="目录"><i class="fas fa-list-ul"></i></button><button id="go-up" type="button" title="回到顶部"><span class="scroll-percent"></span><i class="fas fa-arrow-up"></i></button></div></div><div><script src="/js/utils.js?v=5.6.1"></script><script src="/js/main.js?v=5.6.1"></script><div class="js-pjax"></div><script async data-pjax src="//busuanzi.ibruce.info/busuanzi/2.3/busuanzi.pure.mini.js"></script></div></body></html>
