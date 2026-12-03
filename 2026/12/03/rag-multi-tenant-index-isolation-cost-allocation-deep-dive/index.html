@@ -1,0 +1,557 @@
+<!DOCTYPE html><html lang="zh-CN" data-theme="light"><head><meta charset="UTF-8"><meta http-equiv="X-UA-Compatible" content="IE=edge"><meta name="viewport" content="width=device-width, initial-scale=1.0,viewport-fit=cover"><title>【系统设计】RAG 多租户索引隔离与成本分摊深度解析：共享索引、独立索引与分桶策略的取舍 | 东哥的技术博客</title><meta name="author" content="东哥"><meta name="copyright" content="东哥"><meta name="format-detection" content="telephone=no"><meta name="theme-color" content="#ffffff"><meta name="description" content="【系统设计】RAG 多租户索引隔离与成本分摊深度解析前言做企业知识库问答，第一版通常是「一个索引 + tenant_id 过滤」，跑得很好。等到第 200 个租户、单租户 500 万文档时，问题开始出现：  小租户搜出来的东西越来越差，因为 topK 被大租户的文档挤占； 某个租户批量导入，整个集群的 P99 从 80ms 涨到 900ms； 财务问「每个租户到底花了多少」，你只能摊手。  这篇文">
+<meta property="og:type" content="article">
+<meta property="og:title" content="【系统设计】RAG 多租户索引隔离与成本分摊深度解析：共享索引、独立索引与分桶策略的取舍">
+<meta property="og:url" content="https://jiweidong.github.io/2026/12/03/rag-multi-tenant-index-isolation-cost-allocation-deep-dive/index.html">
+<meta property="og:site_name" content="东哥的技术博客">
+<meta property="og:description" content="【系统设计】RAG 多租户索引隔离与成本分摊深度解析前言做企业知识库问答，第一版通常是「一个索引 + tenant_id 过滤」，跑得很好。等到第 200 个租户、单租户 500 万文档时，问题开始出现：  小租户搜出来的东西越来越差，因为 topK 被大租户的文档挤占； 某个租户批量导入，整个集群的 P99 从 80ms 涨到 900ms； 财务问「每个租户到底花了多少」，你只能摊手。  这篇文">
+<meta property="og:locale" content="zh_CN">
+<meta property="og:image" content="https://jiweidong.github.io/img/butterfly-icon.png">
+<meta property="article:published_time" content="2026-12-03T00:40:00.000Z">
+<meta property="article:modified_time" content="2026-12-03T00:05:12.560Z">
+<meta property="article:author" content="东哥">
+<meta property="article:tag" content="AI">
+<meta property="article:tag" content="RAG">
+<meta property="article:tag" content="向量数据库">
+<meta property="article:tag" content="多租户">
+<meta property="article:tag" content="系统设计">
+<meta name="twitter:card" content="summary">
+<meta name="twitter:image" content="https://jiweidong.github.io/img/butterfly-icon.png"><script type="application/ld+json">{
+  "@context": "https://schema.org",
+  "@type": "BlogPosting",
+  "headline": "【系统设计】RAG 多租户索引隔离与成本分摊深度解析：共享索引、独立索引与分桶策略的取舍",
+  "url": "https://jiweidong.github.io/2026/12/03/rag-multi-tenant-index-isolation-cost-allocation-deep-dive/",
+  "image": "https://jiweidong.github.io/img/butterfly-icon.png",
+  "datePublished": "2026-12-03T00:40:00.000Z",
+  "dateModified": "2026-12-03T00:05:12.560Z",
+  "author": [
+    {
+      "@type": "Person",
+      "name": "东哥",
+      "url": "https://jiweidong.github.io"
+    }
+  ]
+}</script><link rel="shortcut icon" href="/img/favicon.png"><link rel="canonical" href="https://jiweidong.github.io/2026/12/03/rag-multi-tenant-index-isolation-cost-allocation-deep-dive/index.html"><link rel="preconnect" href="//cdn.jsdelivr.net"/><link rel="preconnect" href="//busuanzi.ibruce.info"/><link rel="stylesheet" href="/css/index.css?v=5.6.1"><link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/@fortawesome/fontawesome-free@7.3.1/css/all.min.css"><script>
+    (() => {
+      
+    const saveToLocal = {
+      set: (key, value, ttl) => {
+        const data = { value }
+
+        if (ttl != null) {
+          data.expiry = Date.now() + ttl * 86400000
+        }
+
+        localStorage.setItem(key, JSON.stringify(data))
+      },
+      get: key => {
+        const itemStr = localStorage.getItem(key)
+        if (!itemStr) return
+
+        try {
+          const data = JSON.parse(itemStr)
+
+          if (data.expiry && Date.now() > data.expiry) {
+            localStorage.removeItem(key)
+            return
+          }
+
+          return data.value
+        } catch {
+          localStorage.removeItem(key)
+        }
+      }
+    }
+
+    const scriptCache = new Map()
+    const cssCache = new Map()
+    window.btf = {
+      saveToLocal,
+      getScript: (url, attr = {}) => {
+        if (scriptCache.has(url)) {
+          return scriptCache.get(url)
+        }
+
+        const promise = new Promise((resolve, reject) => {
+          const script = document.createElement('script')
+
+          script.src = url
+          script.async = true
+
+          for (const key in attr) {
+            script.setAttribute(key, attr[key])
+          }
+
+          script.onload = resolve
+          script.onerror = reject
+
+          document.head.appendChild(script)
+        })
+
+        scriptCache.set(url, promise)
+
+        return promise
+      },
+      getCSS: (url, id) => {
+        if (cssCache.has(url)) {
+          return cssCache.get(url)
+        }
+
+        const promise = new Promise((resolve, reject) => {
+          const link = document.createElement('link')
+
+          link.rel = 'stylesheet'
+          link.href = url
+
+          if (id) {
+            link.id = id
+          }
+
+          link.onload = resolve
+          link.onerror = reject
+
+          document.head.appendChild(link)
+        })
+
+        cssCache.set(url, promise)
+
+        return promise
+      },
+      addGlobalFn: (key, fn, name = false, parent = window) => {
+        if (!false && key.startsWith('pjax')) return
+        const globalFn = parent.globalFn || {}
+        globalFn[key] = globalFn[key] || {}
+        globalFn[key][name || Object.keys(globalFn[key]).length] = fn
+        parent.globalFn = globalFn
+      }
+    }
+  
+      
+      const metaThemeColor = document.querySelector('meta[name="theme-color"]')
+      const activateDarkMode = () => {
+        document.documentElement.dataset.theme = 'dark'
+        if (metaThemeColor !== null) {
+          metaThemeColor.setAttribute('content', '#0d0d0d')
+        }
+      }
+      const activateLightMode = () => {
+        document.documentElement.dataset.theme = 'light'
+        if (metaThemeColor !== null) {
+          metaThemeColor.setAttribute('content', '#ffffff')
+        }
+      }
+
+      btf.activateDarkMode = activateDarkMode
+      btf.activateLightMode = activateLightMode
+
+      const theme = saveToLocal.get('theme')
+    
+          theme === 'dark' ? activateDarkMode() : theme === 'light' ? activateLightMode() : null
+        
+      
+      const asideStatus = saveToLocal.get('aside-status')
+      if (asideStatus !== undefined) {
+        document.documentElement.classList.toggle('hide-aside', asideStatus === 'hide')
+      }
+    
+      
+    const detectApple = () => {
+      if (/iPad|iPhone|iPod|Macintosh/.test(navigator.userAgent)) {
+        document.documentElement.classList.add('apple')
+      }
+    }
+    detectApple()
+  
+    })()
+  </script><script>const GLOBAL_CONFIG = {
+  root: '/',
+  algolia: undefined,
+  localSearch: undefined,
+  translate: undefined,
+  highlight: {"plugin":"highlight.js","highlightCopy":true,"highlightLang":true,"highlightHeightLimit":false,"highlightFullpage":false,"highlightMacStyle":false},
+  copy: {
+    success: '复制成功',
+    error: '复制失败',
+    noSupport: '浏览器不支持'
+  },
+  relativeDate: {
+    homepage: false,
+    post: false
+  },
+  runtime: '',
+  dateSuffix: {
+    just: '刚刚',
+    min: '分钟前',
+    hour: '小时前',
+    day: '天前',
+    month: '个月前'
+  },
+  copyright: undefined,
+  lightbox: 'null',
+  Snackbar: undefined,
+  infinitegrid: {
+    js: 'https://cdn.jsdelivr.net/npm/@egjs/infinitegrid@4.13.0/dist/infinitegrid.min.js',
+    buttonText: '加载更多'
+  },
+  isPhotoFigcaption: false,
+  islazyloadPlugin: false,
+  isAnchor: false,
+  percent: {
+    toc: true,
+    rightside: false,
+  },
+  autoDarkmode: false
+}</script><script id="config-diff">var GLOBAL_CONFIG_SITE = {
+  title: '【系统设计】RAG 多租户索引隔离与成本分摊深度解析：共享索引、独立索引与分桶策略的取舍',
+  isHighlightShrink: false,
+  isToc: true,
+  pageType: 'post'
+}</script><link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/font-awesome/6.0.0-beta3/css/all.min.css"><meta name="generator" content="Hexo 8.1.2"></head><body><div id="sidebar"><div id="menu-mask"></div><div id="sidebar-menus"><div class="avatar-img text-center"><img src="/img/butterfly-icon.png" onerror="this.onerror=null;this.src='/img/friend_404.gif'" alt="avatar"/></div><div class="site-data text-center"><a href="/archives/"><div class="headline">文章</div><div class="length-num">1017</div></a><a href="/tags/"><div class="headline">标签</div><div class="length-num">1110</div></a><a href="/categories/"><div class="headline">分类</div><div class="length-num">257</div></a></div><div class="menus_items"><div class="menus_item"><a class="site-page" href="/"><i class="fa-fw fas fa-home"></i><span> 首页</span></a></div><div class="menus_item"><a class="site-page" href="/archives/"><i class="fa-fw fas fa-archive"></i><span> 归档</span></a></div><div class="menus_item"><a class="site-page" href="/categories/"><i class="fa-fw fas fa-folder-open"></i><span> 分类</span></a></div><div class="menus_item"><a class="site-page" href="/tags/"><i class="fa-fw fas fa-tags"></i><span> 标签</span></a></div><div class="menus_item"><a class="site-page" href="/about/"><i class="fa-fw fas fa-heart"></i><span> 关于</span></a></div></div></div></div><div class="post" id="body-wrap"><header class="post-bg" id="page-header"><nav id="nav"><span id="blog-info"><a class="nav-site-title" href="/"><span class="site-name">东哥的技术博客</span></a><a class="nav-page-title" href="/"><span class="site-name">【系统设计】RAG 多租户索引隔离与成本分摊深度解析：共享索引、独立索引与分桶策略的取舍</span><span class="site-name"><i class="fa-solid fa-circle-arrow-left"></i><span>  返回首页</span></span></a></span><div id="menus"><div class="menus_items"><div class="menus_item"><a class="site-page" href="/"><i class="fa-fw fas fa-home"></i><span> 首页</span></a></div><div class="menus_item"><a class="site-page" href="/archives/"><i class="fa-fw fas fa-archive"></i><span> 归档</span></a></div><div class="menus_item"><a class="site-page" href="/categories/"><i class="fa-fw fas fa-folder-open"></i><span> 分类</span></a></div><div class="menus_item"><a class="site-page" href="/tags/"><i class="fa-fw fas fa-tags"></i><span> 标签</span></a></div><div class="menus_item"><a class="site-page" href="/about/"><i class="fa-fw fas fa-heart"></i><span> 关于</span></a></div></div><div id="toggle-menu"><span class="site-page"><i class="fas fa-bars fa-fw"></i></span></div></div></nav><div id="post-info"><h1 class="post-title">【系统设计】RAG 多租户索引隔离与成本分摊深度解析：共享索引、独立索引与分桶策略的取舍</h1><div id="post-meta"><div class="meta-firstline"><span class="post-meta-date"><i class="far fa-calendar-alt fa-fw post-meta-icon"></i><span class="post-meta-label">发表于</span><time class="post-meta-date-created" datetime="2026-12-03T00:40:00.000Z" title="发表于 2026-12-03 08:40:00">2026-12-03</time><span class="post-meta-separator">|</span><i class="fas fa-history fa-fw post-meta-icon"></i><span class="post-meta-label">更新于</span><time class="post-meta-date-updated" datetime="2026-12-03T00:05:12.560Z" title="更新于 2026-12-03 08:05:12">2026-12-03</time></span><span class="post-meta-categories"><span class="post-meta-separator">|</span><i class="fas fa-inbox fa-fw post-meta-icon"></i><a class="post-meta-categories" href="/categories/AI-%E5%B7%A5%E7%A8%8B/">AI 工程</a></span></div><div class="meta-secondline"><span class="post-meta-separator">|</span><span class="post-meta-pv-cv" id="" data-flag-title=""><i class="far fa-eye fa-fw post-meta-icon"></i><span class="post-meta-label">浏览量:</span><span id="busuanzi_value_page_pv"><i class="fa-solid fa-spinner fa-spin"></i></span></span></div></div></div></header><main class="layout" id="content-inner"><div id="post"><article class="container post-content" id="article-container"><h1 id="【系统设计】RAG-多租户索引隔离与成本分摊深度解析"><a href="#【系统设计】RAG-多租户索引隔离与成本分摊深度解析" class="headerlink" title="【系统设计】RAG 多租户索引隔离与成本分摊深度解析"></a>【系统设计】RAG 多租户索引隔离与成本分摊深度解析</h1><h2 id="前言"><a href="#前言" class="headerlink" title="前言"></a>前言</h2><p>做企业知识库问答，第一版通常是「一个索引 + <code>tenant_id</code> 过滤」，跑得很好。等到第 200 个租户、单租户 500 万文档时，问题开始出现：</p>
+<ul>
+<li>小租户搜出来的东西越来越差，因为 topK 被大租户的文档挤占；</li>
+<li>某个租户批量导入，整个集群的 P99 从 80ms 涨到 900ms；</li>
+<li>财务问「每个租户到底花了多少」，你只能摊手。</li>
+</ul>
+<p>这篇文章讲 RAG 多租户在<strong>索引层</strong>的隔离拓扑与成本分摊。站内已有 <code>java-rag-acl-permission-filter-deep-practice</code>（逻辑权限过滤）、<code>enterprise-ai-copilot-platform-system-design</code>（平台分层与租户模型），本文专攻<strong>物理隔离选型、召回保护、索引生命周期与计费</strong>。</p>
+<h2 id="一、四种隔离拓扑"><a href="#一、四种隔离拓扑" class="headerlink" title="一、四种隔离拓扑"></a>一、四种隔离拓扑</h2><table>
+<thead>
+<tr>
+<th>拓扑</th>
+<th>数据隔离</th>
+<th>召回质量</th>
+<th>单租户成本</th>
+<th>运维复杂度</th>
+<th>适用规模</th>
+</tr>
+</thead>
+<tbody><tr>
+<td>T1 共享索引 + 字段过滤</td>
+<td>逻辑</td>
+<td>差（互相干扰）</td>
+<td>极低</td>
+<td>低</td>
+<td>长尾小租户</td>
+</tr>
+<tr>
+<td>T2 共享集群 + 独立 collection&#x2F;index</td>
+<td>物理（索引级）</td>
+<td>好</td>
+<td>中</td>
+<td>中</td>
+<td>中型租户</td>
+</tr>
+<tr>
+<td>T3 共享集群 + 分桶（bucket）</td>
+<td>逻辑+桶内隔离</td>
+<td>中</td>
+<td>低</td>
+<td>中</td>
+<td>大量小租户</td>
+</tr>
+<tr>
+<td>T4 独立集群 &#x2F; 独立实例</td>
+<td>物理（实例级）</td>
+<td>最好</td>
+<td>高</td>
+<td>高</td>
+<td>头部&#x2F;合规租户</td>
+</tr>
+</tbody></table>
+<p>真实系统很少只用一种，通常是<strong>分层混合</strong>：</p>
+<figure class="highlight plaintext"><table><tr><td class="gutter"><pre><span class="line">1</span><br><span class="line">2</span><br><span class="line">3</span><br><span class="line">4</span><br></pre></td><td class="code"><pre><span class="line">S 级（头部/金融/合规）→ T4 独立集群</span><br><span class="line">A 级（中大客户）      → T2 独立 index</span><br><span class="line">B 级（成长客户）      → T3 分桶（hash % N）</span><br><span class="line">C 级（长尾/试用）     → T1 共享索引 + 严格过滤</span><br></pre></td></tr></table></figure>
+
+<p>分层的依据不是「感觉」，而是三个可量化指标：文档数、查询 QPS、合规要求。</p>
+<h2 id="二、T1-共享索引的隐性代价"><a href="#二、T1-共享索引的隐性代价" class="headerlink" title="二、T1 共享索引的隐性代价"></a>二、T1 共享索引的隐性代价</h2><h3 id="2-1-topK-被大租户淹没"><a href="#2-1-topK-被大租户淹没" class="headerlink" title="2.1 topK 被大租户淹没"></a>2.1 topK 被大租户淹没</h3><p>向量检索的流程是「先找全局 topK，再按 tenant 过滤」。如果大租户占了 90% 的文档，<code>topK=10</code> 里可能 9 条都是它的，过滤后只剩 1 条给小租户。</p>
+<p>解决办法不是简单调大 topK（成本线性上涨），而是让<strong>过滤下推到检索内部</strong>：</p>
+<table>
+<thead>
+<tr>
+<th>引擎</th>
+<th>过滤方式</th>
+<th>注意点</th>
+</tr>
+</thead>
+<tbody><tr>
+<td>Elasticsearch kNN</td>
+<td><code>knn.filter</code> 参与检索</td>
+<td><code>num_candidates</code> 要放大（≥ 10×k），否则召回不足</td>
+</tr>
+<tr>
+<td>Qdrant</td>
+<td><code>filter</code> 前置过滤</td>
+<td>给 <code>tenant_id</code> 建 payload index；官方有 <code>is_tenant</code> 优化</td>
+</tr>
+<tr>
+<td>pgvector</td>
+<td><code>WHERE</code> 后过滤</td>
+<td><strong>全局 HNSW + 后过滤会导致召回塌陷</strong>，要按租户分区</td>
+</tr>
+<tr>
+<td>Milvus</td>
+<td>partition key</td>
+<td>分区数上限 1024，超出要分桶</td>
+</tr>
+</tbody></table>
+<p>pgvector 的坑最典型：HNSW 索引是全局的，<code>WHERE tenant_id = ?</code> 是在索引返回之后再过滤。如果该租户只占 1% 数据，<code>ef_search=40</code> 返回的 40 条里可能一条都不属于它。正确做法是按租户（或租户桶）做<strong>分区表 + 每分区独立 HNSW 索引</strong>。</p>
+<h3 id="2-2-写入互相影响"><a href="#2-2-写入互相影响" class="headerlink" title="2.2 写入互相影响"></a>2.2 写入互相影响</h3><p>共享索引下，大租户一次 reindex 会：</p>
+<ul>
+<li>占满 indexing 线程池；</li>
+<li>触发大量 segment merge；</li>
+<li>让其他租户的查询命中率下降（page cache 被冲掉）。</li>
+</ul>
+<p>这是典型的 noisy neighbor。缓解手段：</p>
+<ul>
+<li>按租户限速写入（令牌桶）；</li>
+<li>大租户的批量任务放到独立索引&#x2F;集群；</li>
+<li>设置 <code>refresh_interval</code> 与副本策略的租户级差异。</li>
+</ul>
+<h2 id="三、T2-独立索引：成本到底高在哪"><a href="#三、T2-独立索引：成本到底高在哪" class="headerlink" title="三、T2 独立索引：成本到底高在哪"></a>三、T2 独立索引：成本到底高在哪</h2><p>很多人以为「一个租户一个 index」很贵是因为存储，其实<strong>固定开销</strong>才是大头：</p>
+<table>
+<thead>
+<tr>
+<th>开销项</th>
+<th>量级</th>
+<th>说明</th>
+</tr>
+</thead>
+<tbody><tr>
+<td>每 shard 堆开销</td>
+<td>20~50MB</td>
+<td>segment、doc values、filter cache</td>
+</tr>
+<tr>
+<td>每 index 的 mapping&#x2F;cluster state</td>
+<td>KB~MB</td>
+<td>字段多时显著</td>
+</tr>
+<tr>
+<td>每 collection 的 HNSW 图</td>
+<td>与向量数成正比</td>
+<td>小 collection 也有最低内存占用</td>
+</tr>
+<tr>
+<td>副本</td>
+<td>×N</td>
+<td>3 副本就是 3 倍</td>
+</tr>
+</tbody></table>
+<p>算一笔账：1000 个租户，每租户 2 个 shard、每 shard 30MB 堆开销 → 60GB 堆，还没算数据。<strong>这就是为什么大量小租户必须走分桶，而不是独立索引。</strong></p>
+<p>经验阈值：</p>
+<ul>
+<li>单租户文档 &lt; 10 万 → 不值得独立索引；</li>
+<li>10 万 ~ 500 万 → 独立 index 合理；</li>
+<li><blockquote>
+<p>500 万 或 合规要求 → 独立集群。</p>
+</blockquote>
+</li>
+</ul>
+<h2 id="四、T3-分桶：小租户的性价比方案"><a href="#四、T3-分桶：小租户的性价比方案" class="headerlink" title="四、T3 分桶：小租户的性价比方案"></a>四、T3 分桶：小租户的性价比方案</h2><p>分桶的核心是：<code>bucket = hash(tenantId) % N</code>，同一桶内多个租户共享索引，查询时 <code>bucket + tenant_id</code> 双过滤。</p>
+<figure class="highlight java"><table><tr><td class="gutter"><pre><span class="line">1</span><br><span class="line">2</span><br><span class="line">3</span><br><span class="line">4</span><br><span class="line">5</span><br><span class="line">6</span><br><span class="line">7</span><br><span class="line">8</span><br><span class="line">9</span><br><span class="line">10</span><br><span class="line">11</span><br><span class="line">12</span><br><span class="line">13</span><br><span class="line">14</span><br><span class="line">15</span><br></pre></td><td class="code"><pre><span class="line"><span class="keyword">public</span> <span class="keyword">record</span> <span class="title class_">TenantRoute</span><span class="params">(<span class="type">long</span> tenantId, String indexName, String filterField)</span> &#123;&#125;</span><br><span class="line"></span><br><span class="line"><span class="keyword">public</span> <span class="keyword">final</span> <span class="keyword">class</span> <span class="title class_">TenantIndexResolver</span> &#123;</span><br><span class="line"></span><br><span class="line">    <span class="keyword">private</span> <span class="keyword">final</span> <span class="type">int</span> bucketCount;</span><br><span class="line">    <span class="keyword">private</span> <span class="keyword">final</span> Set&lt;Long&gt; dedicatedTenants;</span><br><span class="line"></span><br><span class="line">    <span class="keyword">public</span> TenantRoute <span class="title function_">resolve</span><span class="params">(<span class="type">long</span> tenantId)</span> &#123;</span><br><span class="line">        <span class="keyword">if</span> (dedicatedTenants.contains(tenantId)) &#123;</span><br><span class="line">            <span class="keyword">return</span> <span class="keyword">new</span> <span class="title class_">TenantRoute</span>(tenantId, <span class="string">&quot;rag_tenant_&quot;</span> + tenantId, <span class="string">&quot;tenant_id&quot;</span>);</span><br><span class="line">        &#125;</span><br><span class="line">        <span class="type">int</span> <span class="variable">bucket</span> <span class="operator">=</span> Math.floorMod(Long.hashCode(tenantId), bucketCount);</span><br><span class="line">        <span class="keyword">return</span> <span class="keyword">new</span> <span class="title class_">TenantRoute</span>(tenantId, <span class="string">&quot;rag_bucket_&quot;</span> + bucket, <span class="string">&quot;tenant_id&quot;</span>);</span><br><span class="line">    &#125;</span><br><span class="line">&#125;</span><br></pre></td></tr></table></figure>
+
+<p>分桶的三个关键决策：</p>
+<ol>
+<li><strong>桶数量</strong>：按「单桶文档数 ≤ 200 万」估算，且预留 2~4 倍扩容空间；扩容需要 reindex，代价高。</li>
+<li><strong>哈希函数</strong>：必须稳定（不要用 <code>String.hashCode</code> 之外的随机盐），否则扩容后路由错乱。</li>
+<li><strong>桶内隔离</strong>：查询必须带 <code>tenant_id</code> 过滤，且<strong>过滤要下推</strong>，不能查完再滤。</li>
+</ol>
+<p>分桶的缺点是「桶内仍有 noisy neighbor」，但比全局共享好一个数量级，成本又远低于独立索引。</p>
+<h2 id="五、成本分摊模型"><a href="#五、成本分摊模型" class="headerlink" title="五、成本分摊模型"></a>五、成本分摊模型</h2><p>多租户 RAG 的成本有四个来源：</p>
+<table>
+<thead>
+<tr>
+<th>成本项</th>
+<th>计算方式</th>
+<th>分摊维度</th>
+</tr>
+</thead>
+<tbody><tr>
+<td>存储</td>
+<td>向量数 × 维度 × 4B × (1 + HNSW 开销) × 副本数</td>
+<td>文档数 &#x2F; 向量数</td>
+</tr>
+<tr>
+<td>检索计算</td>
+<td>QPS × 单次 CPU&#x2F;内存占用</td>
+<td>查询次数</td>
+</tr>
+<tr>
+<td>Embedding</td>
+<td>摄入 token 数 × 单价</td>
+<td>新增&#x2F;更新文档 token</td>
+</tr>
+<tr>
+<td>LLM 生成</td>
+<td>输入+输出 token × 单价</td>
+<td>问答 token</td>
+</tr>
+</tbody></table>
+<p>一个可直接落地的分摊公式：</p>
+<figure class="highlight plaintext"><table><tr><td class="gutter"><pre><span class="line">1</span><br><span class="line">2</span><br><span class="line">3</span><br><span class="line">4</span><br><span class="line">5</span><br><span class="line">6</span><br></pre></td><td class="code"><pre><span class="line">租户月成本 =</span><br><span class="line">    存储成本 × (租户向量数 / 总向量数)</span><br><span class="line">  + 检索成本 × (租户查询次数 / 总查询次数)</span><br><span class="line">  + 摄入成本 × (租户 embedding token / 总 token)</span><br><span class="line">  + 生成成本 × (租户 LLM token / 总 token)</span><br><span class="line">  + 固定平台费（按 tier）</span><br></pre></td></tr></table></figure>
+
+<p>但纯按量分摊会让小租户「白嫖」固定开销（空闲 shard、副本、控制面）。所以通常加一层<strong>阶梯保底</strong>：</p>
+<table>
+<thead>
+<tr>
+<th>Tier</th>
+<th>保底费</th>
+<th>包含额度</th>
+<th>超出单价</th>
+</tr>
+</thead>
+<tbody><tr>
+<td>C</td>
+<td>¥199&#x2F;月</td>
+<td>5 万向量、1 万查询</td>
+<td>按量</td>
+</tr>
+<tr>
+<td>B</td>
+<td>¥1,999&#x2F;月</td>
+<td>100 万向量、20 万查询</td>
+<td>按量</td>
+</tr>
+<tr>
+<td>A</td>
+<td>¥19,999&#x2F;月</td>
+<td>独立索引、1000 万向量</td>
+<td>按量</td>
+</tr>
+<tr>
+<td>S</td>
+<td>定制</td>
+<td>独立集群</td>
+<td>合同</td>
+</tr>
+</tbody></table>
+<h3 id="5-1-成本账本的数据结构"><a href="#5-1-成本账本的数据结构" class="headerlink" title="5.1 成本账本的数据结构"></a>5.1 成本账本的数据结构</h3><figure class="highlight java"><table><tr><td class="gutter"><pre><span class="line">1</span><br><span class="line">2</span><br><span class="line">3</span><br><span class="line">4</span><br><span class="line">5</span><br><span class="line">6</span><br><span class="line">7</span><br><span class="line">8</span><br><span class="line">9</span><br></pre></td><td class="code"><pre><span class="line"><span class="keyword">public</span> <span class="keyword">record</span> <span class="title class_">UsageEvent</span><span class="params">(</span></span><br><span class="line"><span class="params">        <span class="type">long</span> tenantId,</span></span><br><span class="line"><span class="params">        String type,          // INGEST / QUERY / GENERATE</span></span><br><span class="line"><span class="params">        <span class="type">long</span> tokens,</span></span><br><span class="line"><span class="params">        <span class="type">long</span> vectors,</span></span><br><span class="line"><span class="params">        <span class="type">long</span> bytes,</span></span><br><span class="line"><span class="params">        Instant occurredAt,</span></span><br><span class="line"><span class="params">        String traceId</span></span><br><span class="line"><span class="params">)</span> &#123;&#125;</span><br></pre></td></tr></table></figure>
+
+<p>写入用异步批量（Kafka → 聚合表），<strong>不要在主链路上同步写账本</strong>。聚合按小时&#x2F;天两级，保留原始事件 90 天用于对账。</p>
+<h3 id="5-2-单位成本指标"><a href="#5-2-单位成本指标" class="headerlink" title="5.2 单位成本指标"></a>5.2 单位成本指标</h3><table>
+<thead>
+<tr>
+<th>指标</th>
+<th>公式</th>
+<th>用途</th>
+</tr>
+</thead>
+<tbody><tr>
+<td>每万向量月成本</td>
+<td>存储成本 &#x2F; (向量数&#x2F;10000)</td>
+<td>定价参考</td>
+</tr>
+<tr>
+<td>每次查询成本</td>
+<td>(检索+生成) &#x2F; 查询数</td>
+<td>发现异常租户</td>
+</tr>
+<tr>
+<td>每答案成本</td>
+<td>总成本 &#x2F; 成功答案数</td>
+<td>业务价值对齐</td>
+</tr>
+<tr>
+<td>索引利用率</td>
+<td>有查询的租户数 &#x2F; 总租户数</td>
+<td>发现僵尸索引</td>
+</tr>
+</tbody></table>
+<h2 id="六、索引生命周期"><a href="#六、索引生命周期" class="headerlink" title="六、索引生命周期"></a>六、索引生命周期</h2><p>多租户下，索引的创建、扩容、迁移、删除都要<strong>按租户维度</strong>编排。</p>
+<h3 id="6-1-开通"><a href="#6-1-开通" class="headerlink" title="6.1 开通"></a>6.1 开通</h3><figure class="highlight plaintext"><table><tr><td class="gutter"><pre><span class="line">1</span><br></pre></td><td class="code"><pre><span class="line">创建租户 → 分配 tier → 解析路由 → 建索引/加桶 → 初始化 mapping → 写元数据</span><br></pre></td></tr></table></figure>
+
+<p>建索引要幂等：用 <code>tenant_id + version</code> 做幂等键，失败可重试。</p>
+<h3 id="6-2-扩容与迁移"><a href="#6-2-扩容与迁移" class="headerlink" title="6.2 扩容与迁移"></a>6.2 扩容与迁移</h3><p>租户从 B 升 A 时，需要把数据从桶迁到独立索引：</p>
+<ol>
+<li>建新索引（目标 mapping）；</li>
+<li>双写（新文档写两边）；</li>
+<li>历史数据回填（按 id 分页，带 checkpoint）；</li>
+<li>影子读对比（overlap@10）；</li>
+<li>alias 切换；</li>
+<li>观察 7 天后删旧数据。</li>
+</ol>
+<p><strong>alias 是关键</strong>：应用只认 alias，不认物理索引名，切换才能原子。</p>
+<h3 id="6-3-注销与合规删除"><a href="#6-3-注销与合规删除" class="headerlink" title="6.3 注销与合规删除"></a>6.3 注销与合规删除</h3><p>租户注销不是 <code>DELETE BY tenant_id</code> 就完事：</p>
+<ul>
+<li>向量索引、原文、缓存、备份、日志、评测样本都要删；</li>
+<li>软删除 + tombstone，防止回填任务把数据复活；</li>
+<li>备份里的数据要能按租户定位删除（这要求备份按租户分片，或者接受「备份保留期内不删」的合规约定）。</li>
+</ul>
+<h2 id="七、Java-落地：装饰-VectorStore"><a href="#七、Java-落地：装饰-VectorStore" class="headerlink" title="七、Java 落地：装饰 VectorStore"></a>七、Java 落地：装饰 VectorStore</h2><p>Spring AI 的 <code>VectorStore</code> 是统一抽象，可以在外面包一层做租户路由与配额：</p>
+<figure class="highlight java"><table><tr><td class="gutter"><pre><span class="line">1</span><br><span class="line">2</span><br><span class="line">3</span><br><span class="line">4</span><br><span class="line">5</span><br><span class="line">6</span><br><span class="line">7</span><br><span class="line">8</span><br><span class="line">9</span><br><span class="line">10</span><br><span class="line">11</span><br><span class="line">12</span><br><span class="line">13</span><br><span class="line">14</span><br><span class="line">15</span><br><span class="line">16</span><br><span class="line">17</span><br><span class="line">18</span><br><span class="line">19</span><br><span class="line">20</span><br><span class="line">21</span><br><span class="line">22</span><br><span class="line">23</span><br><span class="line">24</span><br><span class="line">25</span><br><span class="line">26</span><br><span class="line">27</span><br><span class="line">28</span><br><span class="line">29</span><br><span class="line">30</span><br><span class="line">31</span><br></pre></td><td class="code"><pre><span class="line"><span class="keyword">public</span> <span class="keyword">class</span> <span class="title class_">TenantAwareVectorStore</span> <span class="keyword">implements</span> <span class="title class_">VectorStore</span> &#123;</span><br><span class="line"></span><br><span class="line">    <span class="keyword">private</span> <span class="keyword">final</span> Map&lt;String, VectorStore&gt; stores;   <span class="comment">// indexName -&gt; store</span></span><br><span class="line">    <span class="keyword">private</span> <span class="keyword">final</span> TenantIndexResolver resolver;</span><br><span class="line">    <span class="keyword">private</span> <span class="keyword">final</span> TenantQuota quota;</span><br><span class="line"></span><br><span class="line">    <span class="meta">@Override</span></span><br><span class="line">    <span class="keyword">public</span> <span class="keyword">void</span> <span class="title function_">add</span><span class="params">(List&lt;Document&gt; documents)</span> &#123;</span><br><span class="line">        <span class="comment">// 按租户分组，分别写入</span></span><br><span class="line">        documents.stream()</span><br><span class="line">                .collect(Collectors.groupingBy(d -&gt; d.getMetadata().get(<span class="string">&quot;tenant_id&quot;</span>)))</span><br><span class="line">                .forEach((tenant, docs) -&gt; &#123;</span><br><span class="line">                    <span class="type">TenantRoute</span> <span class="variable">route</span> <span class="operator">=</span> resolver.resolve(Long.parseLong(tenant.toString()));</span><br><span class="line">                    quota.checkIngest(route.tenantId(), docs.size());</span><br><span class="line">                    stores.get(route.indexName()).add(docs);</span><br><span class="line">                &#125;);</span><br><span class="line">    &#125;</span><br><span class="line"></span><br><span class="line">    <span class="meta">@Override</span></span><br><span class="line">    <span class="keyword">public</span> List&lt;Document&gt; <span class="title function_">similaritySearch</span><span class="params">(SearchRequest request)</span> &#123;</span><br><span class="line">        <span class="type">long</span> <span class="variable">tenantId</span> <span class="operator">=</span> TenantContext.required();</span><br><span class="line">        quota.checkQuery(tenantId);</span><br><span class="line"></span><br><span class="line">        <span class="type">TenantRoute</span> <span class="variable">route</span> <span class="operator">=</span> resolver.resolve(tenantId);</span><br><span class="line">        <span class="type">SearchRequest</span> <span class="variable">scoped</span> <span class="operator">=</span> SearchRequest.from(request)</span><br><span class="line">                .withFilterExpression(<span class="string">&quot;tenant_id == &quot;</span> + tenantId)</span><br><span class="line">                .withTopK(request.getTopK());</span><br><span class="line"></span><br><span class="line">        <span class="keyword">return</span> stores.get(route.indexName()).similaritySearch(scoped);</span><br><span class="line">    &#125;</span><br><span class="line">&#125;</span><br></pre></td></tr></table></figure>
+
+<p>三个必须注意的点：</p>
+<ol>
+<li><strong>过滤表达式不能拼接用户输入</strong>，tenantId 必须是服务端解析出来的 long；</li>
+<li><strong>配额检查要在检索前</strong>，否则大租户把集群打挂后再拒绝没意义；</li>
+<li><strong>缓存 key 必须带 tenantId + indexName</strong>，否则跨租户串数据。</li>
+</ol>
+<h2 id="八、观测指标"><a href="#八、观测指标" class="headerlink" title="八、观测指标"></a>八、观测指标</h2><table>
+<thead>
+<tr>
+<th>指标</th>
+<th>说明</th>
+<th>告警</th>
+</tr>
+</thead>
+<tbody><tr>
+<td>每租户 Recall@10</td>
+<td>抽样黄金集</td>
+<td>&lt; 0.8</td>
+</tr>
+<tr>
+<td>空结果率</td>
+<td>查询无结果占比</td>
+<td>突增 3 倍</td>
+</tr>
+<tr>
+<td>查询 P99</td>
+<td>按租户分桶</td>
+<td>&gt; 500ms</td>
+</tr>
+<tr>
+<td>索引大小</td>
+<td>每租户&#x2F;桶</td>
+<td>突增 50%</td>
+</tr>
+<tr>
+<td>单位查询成本</td>
+<td>成本&#x2F;查询数</td>
+<td>环比 +30%</td>
+</tr>
+<tr>
+<td>隔离度</td>
+<td>大租户压测时小租户 P99 抖动</td>
+<td>&gt; 2 倍</td>
+</tr>
+</tbody></table>
+<p>隔离度这个指标最容易被忽略，但它直接决定小租户的体验。做法：压测时只打大租户，观察小租户的 P99 变化。</p>
+<h2 id="九、决策树"><a href="#九、决策树" class="headerlink" title="九、决策树"></a>九、决策树</h2><figure class="highlight plaintext"><table><tr><td class="gutter"><pre><span class="line">1</span><br><span class="line">2</span><br><span class="line">3</span><br><span class="line">4</span><br><span class="line">5</span><br><span class="line">6</span><br><span class="line">7</span><br><span class="line">8</span><br><span class="line">9</span><br><span class="line">10</span><br></pre></td><td class="code"><pre><span class="line">租户文档数 &lt; 10 万？</span><br><span class="line">├─ 是 → 共享索引 + 严格过滤（T1），配租户级限流</span><br><span class="line">└─ 否</span><br><span class="line">   ├─ 合规要求物理隔离？</span><br><span class="line">   │  ├─ 是 → 独立集群（T4）</span><br><span class="line">   │  └─ 否</span><br><span class="line">   ├─ 文档数 &gt; 500 万 或 QPS &gt; 50？</span><br><span class="line">   │  ├─ 是 → 独立 index（T2）</span><br><span class="line">   │  └─ 否 → 分桶（T3），桶内过滤下推</span><br><span class="line">   └─ 每季度复核，按增长升级 tier</span><br></pre></td></tr></table></figure>
+
+<h2 id="十、七个踩坑"><a href="#十、七个踩坑" class="headerlink" title="十、七个踩坑"></a>十、七个踩坑</h2><ol>
+<li><strong>pgvector 全局 HNSW + 后过滤</strong>：小租户召回塌陷，必须分区；</li>
+<li><strong>Qdrant 没建 payload index</strong>：过滤变成全量扫描，P99 爆炸；</li>
+<li><strong>分桶数按当前租户数定</strong>：半年后每桶 500 万文档，扩容要全量 reindex；</li>
+<li><strong>alias 直接指向物理索引</strong>：迁移时改配置重启，做不到原子切换；</li>
+<li><strong>缓存 key 漏了 tenantId</strong>：A 租户的答案被 B 租户看到，安全事故；</li>
+<li><strong>删除只删向量不删原文</strong>：合规审计过不了；</li>
+<li><strong>成本只算 LLM 不算存储</strong>：向量存储往往才是长期大头。</li>
+</ol>
+<h2 id="十一、面试追问"><a href="#十一、面试追问" class="headerlink" title="十一、面试追问"></a>十一、面试追问</h2><p><strong>Q1：为什么不能所有租户共用一个索引 + 过滤？</strong><br>召回质量与隔离性都不可控。topK 被大租户挤占，写入互相影响，且无法给单租户做独立的参数调优。</p>
+<p><strong>Q2：独立索引的最大成本是什么？</strong><br>固定开销：每个 shard 的堆、segment、mapping、副本。数据量小时，固定开销占比极高。</p>
+<p><strong>Q3：分桶扩容为什么麻烦？</strong><br>因为 <code>hash % N</code> 变了，大部分租户的路由会变，必须迁移数据。解决方法是「逻辑桶 → 物理索引」的映射表，或者一次性规划足够的桶数。</p>
+<p><strong>Q4：成本分摊按查询次数公平吗？</strong><br>不完全公平。一次复杂查询可能召回 50 个 chunk、生成 4K token，成本是简单查询的几十倍。更合理的是按「检索次数 + token 数」混合计费。</p>
+<p><strong>Q5：如何验证隔离有效？</strong><br>做隔离度压测：只打大租户，观察小租户的 P99、错误率、召回率。如果小租户指标明显劣化，说明隔离不够。</p>
+<h2 id="十二、总结"><a href="#十二、总结" class="headerlink" title="十二、总结"></a>十二、总结</h2><ul>
+<li>四种拓扑：共享索引、独立索引、分桶、独立集群，按租户分层混合；</li>
+<li>共享索引的核心问题是 topK 挤占与 noisy neighbor，过滤必须下推；</li>
+<li>独立索引贵在固定开销，小租户不划算；</li>
+<li>分桶是小租户的性价比解，但要提前规划桶数与稳定哈希；</li>
+<li>成本分摊按「存储 + 检索 + 摄入 + 生成」四维，加阶梯保底；</li>
+<li>Java 侧用 <code>VectorStore</code> 装饰器做路由与配额，缓存 key 必须带租户。</li>
+</ul>
+<p>多租户 RAG 的难点从来不是「能不能查出来」，而是「在成本可控的前提下，让每个租户都觉得索引是给他一个人建的」。</p>
+</article><div class="post-copyright"><div class="post-copyright__author"><span class="post-copyright-meta"><i class="fas fa-circle-user fa-fw"></i>文章作者: </span><span class="post-copyright-info"><a href="https://jiweidong.github.io">东哥</a></span></div><div class="post-copyright__type"><span class="post-copyright-meta"><i class="fas fa-square-arrow-up-right fa-fw"></i>文章链接: </span><span class="post-copyright-info"><a href="https://jiweidong.github.io/2026/12/03/rag-multi-tenant-index-isolation-cost-allocation-deep-dive/">https://jiweidong.github.io/2026/12/03/rag-multi-tenant-index-isolation-cost-allocation-deep-dive/</a></span></div><div class="post-copyright__notice"><span class="post-copyright-meta"><i class="fas fa-circle-exclamation fa-fw"></i>版权声明: </span><span class="post-copyright-info">本博客所有文章除特别声明外，均采用 <a href="https://creativecommons.org/licenses/by-nc-sa/4.0/" target="_blank">CC BY-NC-SA 4.0</a> 许可协议。转载请注明来源 <a href="https://jiweidong.github.io" target="_blank">东哥的技术博客</a>！</span></div></div><div class="tag_share"><div class="post-meta__tag-list"><a class="post-meta__tags" href="/tags/%E7%B3%BB%E7%BB%9F%E8%AE%BE%E8%AE%A1/">系统设计</a><a class="post-meta__tags" href="/tags/AI/">AI</a><a class="post-meta__tags" href="/tags/RAG/">RAG</a><a class="post-meta__tags" href="/tags/%E5%A4%9A%E7%A7%9F%E6%88%B7/">多租户</a><a class="post-meta__tags" href="/tags/%E5%90%91%E9%87%8F%E6%95%B0%E6%8D%AE%E5%BA%93/">向量数据库</a></div><div class="post-share"><div class="social-share" data-image="/img/butterfly-icon.png" data-sites="facebook,x,wechat,weibo,qq"></div><link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/butterfly-extsrc@1.1.6/sharejs/dist/css/share.min.css" media="print" onload="this.media='all'"><script src="https://cdn.jsdelivr.net/npm/butterfly-extsrc@1.1.6/sharejs/dist/js/social-share.min.js" defer></script></div></div><nav class="pagination-post" id="pagination"><a class="pagination-related full-width" href="/2026/12/03/java-agent-tool-result-compression-context-budget-deep-practice/" title="【Java AI】Agent 工具结果压缩与上下文预算分配深度实战：把 80% 的窗口留给真正有用的信息"><div class="cover" style="background: var(--default-bg-color)"></div><div class="info text-right"><div class="info-1"><div class="info-item-1">下一篇</div><div class="info-item-2">【Java AI】Agent 工具结果压缩与上下文预算分配深度实战：把 80% 的窗口留给真正有用的信息</div></div><div class="info-2"><div class="info-item-1">【Java AI】Agent 工具结果压缩与上下文预算分配深度实战前言Agent 跑着跑着就「变笨」，最常见的原因不是模型不行，而是上下文被工具返回值塞满了。 一个典型现场：用户问「帮我分析下昨天订单为什么跌」，Agent 调用订单查询工具，工具很老实地返回了 2000 条明细 JSON，单条 400 字节 —— 800KB，约 20 万 token。模型窗口 128K，直接爆掉；就算没爆，真正有用的信息也被淹没了。 这篇文章讲两件事：  工具结果怎么压：不是简单截断，而是分层压缩，并且保证可溯源； 上下文预算怎么分：在系统提示、历史、检索、工具结果、输出之间做分配，超预算时按优先级降级。  站内已有 java-rag-parent-child-chunk-sentence-window-deep-practice（讲 RAG 侧的上下文预算）、java-agent-tool-result-contract-versioning-deep-practice（讲工具结果契约版本），本文专攻运行时压缩与预算调度。 一、先算清楚窗口去哪了设模型上下文窗口为 W，一次调用的 token ...</div></div></div></a></nav><div class="relatedPosts"><div class="headline"><i class="fas fa-thumbs-up fa-fw"></i><span>相关推荐</span></div><div class="relatedPosts-list"><a class="pagination-related" href="/2026/10/24/enterprise-knowledge-base-rag-system-design/" title="【系统设计】企业知识库问答系统架构设计：文档解析、权限隔离与引用溯源"><div class="cover" style="background: var(--default-bg-color)"></div><div class="info text-center"><div class="info-1"><div class="info-item-1"><i class="far fa-calendar-alt fa-fw"></i> 2026-10-24</div><div class="info-item-2">【系统设计】企业知识库问答系统架构设计：文档解析、权限隔离与引用溯源</div></div><div class="info-2"><div class="info-item-1">【系统设计】企业知识库问答系统架构设计：文档解析、权限隔离与引用溯源前言搭一个 RAG demo 只要两小时：pdf → 切分 → embedding → 向量库 → 拼 prompt → 调模型。但把它做成企业内部可用的知识库问答，通常要六个月。 差距不在模型，在四件事：  文档解析：企业文档是 PDF 扫描件、Word 里的合并单元格、PPT 里的图片、Confluence 导出页。解析质量直接决定上限。 权限隔离：员工 A 不能通过问答看到员工 B 的薪酬表。而向量检索天然是「按相似度返回 Top-K」——它不管你有没有权限。 引用溯源：回答必须能点回原文的具体段落，否则没人敢用（尤其在法务、财务、运维场景）。 时效性：文档更新、删除、改权限，索引必须跟上，否则就是「拿旧制度回答新问题」。  这篇文章给一套完整的架构设计，重点讲清三件事：解析链路怎么分层、权限怎么做才能不漏、引用怎么做才可信。代码用 Java（Spring Boot + Spring AI）视角。  一、先定指标，再谈架构企业知识库问答不是「好玩」，是要被考核的。上线前必须和业务方对齐这组指标：    类别...</div></div></div></a><a class="pagination-related" href="/2026/11/17/ai-customer-service-system-design/" title="【系统设计】AI 客服系统架构设计：意图识别、RAG 知识库、人机协同与质检闭环"><div class="cover" style="background: var(--default-bg-color)"></div><div class="info text-center"><div class="info-1"><div class="info-item-1"><i class="far fa-calendar-alt fa-fw"></i> 2026-11-17</div><div class="info-item-2">【系统设计】AI 客服系统架构设计：意图识别、RAG 知识库、人机协同与质检闭环</div></div><div class="info-2"><div class="info-item-1">【系统设计】AI 客服系统架构设计前言AI 客服是过去两年落地最密集的场景，也是最容易”Demo 惊艳、上线翻车”的场景。 Demo 阶段：接一个大模型，把 FAQ 塞进 prompt，问什么答什么，客户很满意。上线三个月：答错政策导致赔付、A 客户看到 B 客户的订单、活动规则更新了但机器人还在说旧规则、用户骂了两句机器人还在机械回复”请问还有什么可以帮您”。 问题不在模型，而在系统。客服是一个”高准确率要求 + 强业务耦合 + 有法律后果”的场景，它需要的不是”会聊天的模型”，而是一套包含意图路由、知识检索、工具调用、人机协同、输出治理和评测闭环的工程体系。 本文给出一套可落地的架构设计，重点讲清楚每个模块的边界、失败模式和 Java 侧的实现要点。  一、需求与约束1.1 功能域   域 典型问题 处理方式    售前咨询 产品参数、价格、优惠 RAG 知识库   订单&#x2F;物流 我的订单到哪了 工具调用（业务 API）   售后 退款、换货、投诉 工作流 + 人工审批   政策解释 保修、发票、会员规则 RAG + 版本化   闲聊&#x2F;情绪 抱怨、辱骂 情绪...</div></div></div></a><a class="pagination-related" href="/2026/11/15/java-vector-store-bulk-upsert-index-tuning-deep-practice/" title="【Java AI】向量库批量写入与索引构建调优深度实战：ES bulk、Qdrant、Milvus 与 pgvector 的 Java 落地"><div class="cover" style="background: var(--default-bg-color)"></div><div class="info text-center"><div class="info-1"><div class="info-item-1"><i class="far fa-calendar-alt fa-fw"></i> 2026-11-15</div><div class="info-item-2">【Java AI】向量库批量写入与索引构建调优深度实战：ES bulk、Qdrant、Milvus 与 pgvector 的 Java 落地</div></div><div class="info-2"><div class="info-item-1">【Java AI】向量库批量写入与索引构建调优深度实战前言RAG 项目上线第一个月都很顺：几万条文档，VectorStore.add() 几秒钟跑完，检索效果也不错。 第二年开始出事。文档涨到 2000 万 chunk，某次要换 Embedding 模型（维度从 768 变 1024），重灌数据的结果是：  写了 14 个小时才灌完； 灌完之后检索延迟从 40ms 涨到 300ms； 召回率比原来低了 6 个百分点（同一批黄金问题）； ES 集群 heap 打到 92%，触发了 circuit breaker，写入被拒。  这四个症状，分别对应四个不同的机制：写入路径的段合并、索引构建的时机、HNSW 增量插入的图质量、以及内存&#x2F;背压控制。 大部分 RAG 文章讲「怎么调 API」，这篇讲「写入侧工程」——这是 RAG 系统最不被重视、但最容易翻车的一半。因为检索质量的上限由数据决定，而数据是通过写入路径进去的。 一、四种向量库的写入路径差异（决定了一切）   维度 Elasticsearch Qdrant Milvus pgvector    存储单元 segment...</div></div></div></a><a class="pagination-related" href="/2026/10/22/ai-coding-assistant-system-design/" title="【系统设计】AI 编程助手架构设计：代码检索、上下文组装与补全链路"><div class="cover" style="background: var(--default-bg-color)"></div><div class="info text-center"><div class="info-1"><div class="info-item-1"><i class="far fa-calendar-alt fa-fw"></i> 2026-10-22</div><div class="info-item-2">【系统设计】AI 编程助手架构设计：代码检索、上下文组装与补全链路</div></div><div class="info-2"><div class="info-item-1">【系统设计】AI 编程助手架构设计：代码检索、上下文组装与补全链路前言AI 编程助手是过去两年最成功的 AI 应用形态，没有之一。但”能跑 Demo”和”能用在 IDE 里”之间隔着一条鸿沟：  Demo 里调用一次 GPT-4 要 2 秒，你能忍；IDE 里光标停下 2 秒才出补全，用户会直接关掉插件。 Demo 里把整个文件塞进 prompt 就行；真实仓库有几万个文件、单文件上万行，窗口根本装不下。 Demo 里模型答错无所谓；IDE 里补全出一个不存在的 API，用户会骂”这玩意儿在乱写”。  本文从系统设计视角拆解 AI 编程助手：补全链路、代码检索、上下文组装、成本与延迟预算、质量评估。这是”AI 系统设计”面试里非常容易考、但很少有人能讲全的题目。  一、先分清两类产品很多人把”代码补全”和”代码 Agent”混为一谈，但它们的架构完全不同：    维度 行内补全（Tab Completion） 对话式改码（Chat &#x2F; Agent）    触发 打字停顿时自动 用户显式提问&#x2F;下指令   延迟要求 P95 &lt; 300ms（体验生死线） 1~...</div></div></div></a><a class="pagination-related" href="/2026/11/19/enterprise-ai-copilot-platform-system-design/" title="【系统设计】企业 AI Copilot 平台架构设计：多租户、工具注册、权限下推与成本分摊"><div class="cover" style="background: var(--default-bg-color)"></div><div class="info text-center"><div class="info-1"><div class="info-item-1"><i class="far fa-calendar-alt fa-fw"></i> 2026-11-19</div><div class="info-item-2">【系统设计】企业 AI Copilot 平台架构设计：多租户、工具注册、权限下推与成本分摊</div></div><div class="info-2"><div class="info-item-1">【系统设计】企业 AI Copilot 平台架构设计前言一个公司里，AI 功能通常是这样长出来的：  客服团队接了一个大模型 API，做了个问答机器人； 研发团队自己写了个代码补全插件； 运营团队用低代码平台接了个「写文案」按钮； 数据团队又搞了一套 Text-to-SQL。  半年后，公司有 7 套 LLM 调用、5 份重复的 RAG 管线、4 个不同版本的 prompt、3 套计费口径，以及一个没人说得清的问题：这个月大模型到底花了多少钱，花在谁身上？ 企业 AI Copilot 平台要解决的，就是把「各自接 API」变成「共享一套能力底座」。它不是一个聊天窗口，而是一层面向全公司的 AI 基础设施。 本文给出一套可落地的架构：接入层、统一网关、编排层、能力层、模型层，重点讲清楚四个最容易设计错的地方——多租户隔离、工具注册、权限下推、成本分摊。  一、先定边界：平台该做什么，不该做什么   平台该做 平台不该做    统一接入协议（Web &#x2F; IM &#x2F; IDE &#x2F; OpenAPI） 替业务决定产品交互   统一鉴权、配额、审计 替业务写业务 p...</div></div></div></a><a class="pagination-related" href="/2026/10/19/ai-application-engineer-interview-guide/" title="【AI 面试】AI 应用开发岗面试指南：高频考点、答题框架与项目追问链路"><div class="cover" style="background: var(--default-bg-color)"></div><div class="info text-center"><div class="info-1"><div class="info-item-1"><i class="far fa-calendar-alt fa-fw"></i> 2026-10-19</div><div class="info-item-2">【AI 面试】AI 应用开发岗面试指南：高频考点、答题框架与项目追问链路</div></div><div class="info-2"><div class="info-item-1">【AI 面试】AI 应用开发岗面试指南：高频考点、答题框架与项目追问链路前言2026 年的 AI 应用开发岗（也叫 LLM 应用工程师、Agent 工程师、AI 平台工程师）已经过了”会调 OpenAI API 就能入职”的阶段。 现在的面试官普遍会做三件事：  用场景题筛掉”只会写 demo”的人：不是问”什么是 RAG”，而是问”你的 RAG 为什么召回不准，怎么定位”。 用追问链挖深度：一个问题连着问四层，看你是背的还是有真实工程经验。 用成本&#x2F;稳定性问题筛掉”没上过生产”的人：Token 账单、P99 延迟、幻觉率、灰度方案。  这篇文章把过去一年高频出现的题目按模块整理，并给出可以直接套用的答题框架。重点不是”标准答案”，而是答题的结构——面试官真正在评估的是你的思维方式。  一、面试流程与评估维度典型 4 轮：    轮次 时长 考察 通过关键    一面（基础） 45min LLM 基础、Prompt、RAG 概念、代码 概念准确、不装懂   二面（项目） 60min 你的项目细节、技术选型、踩坑 能讲清”为什么这么选”   三面（系统设计） 60min ...</div></div></div></a></div></div></div><div class="aside-content" id="aside-content"><div class="card-widget card-info text-center"><div class="avatar-img"><img src="/img/butterfly-icon.png" onerror="this.onerror=null;this.src='/img/friend_404.gif'" alt="avatar"/></div><div class="author-info-name">东哥</div><div class="author-info-description">Java、SpringBoot、后端技术分享</div><div class="site-data"><a href="/archives/"><div class="headline">文章</div><div class="length-num">1017</div></a><a href="/tags/"><div class="headline">标签</div><div class="length-num">1110</div></a><a href="/categories/"><div class="headline">分类</div><div class="length-num">257</div></a></div><a id="card-info-btn" target="_blank" rel="noopener" href="https://github.com/jiweidong"><i class="fab fa-github"></i><span>关注我</span></a><div class="card-info-social-icons"><a class="social-icon" href="https://github.com/jiweidong" target="_blank" title="GitHub"><i class="fab fa-github" style="color: #24292e;"></i></a></div></div><div class="card-widget card-announcement"><div class="item-headline"><i class="fas fa-bullhorn fa-shake"></i><span>公告</span></div><div class="announcement_content">欢迎来到我的博客！分享技术和生活。</div></div><div class="sticky_layout"><div class="card-widget" id="card-toc"><div class="item-headline"><i class="fas fa-stream"></i><span>目录</span><span class="toc-percentage"></span></div><div class="toc-content"><ol class="toc"><li class="toc-item toc-level-1"><a class="toc-link" href="#%E3%80%90%E7%B3%BB%E7%BB%9F%E8%AE%BE%E8%AE%A1%E3%80%91RAG-%E5%A4%9A%E7%A7%9F%E6%88%B7%E7%B4%A2%E5%BC%95%E9%9A%94%E7%A6%BB%E4%B8%8E%E6%88%90%E6%9C%AC%E5%88%86%E6%91%8A%E6%B7%B1%E5%BA%A6%E8%A7%A3%E6%9E%90"><span class="toc-number">1.</span> <span class="toc-text">【系统设计】RAG 多租户索引隔离与成本分摊深度解析</span></a><ol class="toc-child"><li class="toc-item toc-level-2"><a class="toc-link" href="#%E5%89%8D%E8%A8%80"><span class="toc-number">1.1.</span> <span class="toc-text">前言</span></a></li><li class="toc-item toc-level-2"><a class="toc-link" href="#%E4%B8%80%E3%80%81%E5%9B%9B%E7%A7%8D%E9%9A%94%E7%A6%BB%E6%8B%93%E6%89%91"><span class="toc-number">1.2.</span> <span class="toc-text">一、四种隔离拓扑</span></a></li><li class="toc-item toc-level-2"><a class="toc-link" href="#%E4%BA%8C%E3%80%81T1-%E5%85%B1%E4%BA%AB%E7%B4%A2%E5%BC%95%E7%9A%84%E9%9A%90%E6%80%A7%E4%BB%A3%E4%BB%B7"><span class="toc-number">1.3.</span> <span class="toc-text">二、T1 共享索引的隐性代价</span></a><ol class="toc-child"><li class="toc-item toc-level-3"><a class="toc-link" href="#2-1-topK-%E8%A2%AB%E5%A4%A7%E7%A7%9F%E6%88%B7%E6%B7%B9%E6%B2%A1"><span class="toc-number">1.3.1.</span> <span class="toc-text">2.1 topK 被大租户淹没</span></a></li><li class="toc-item toc-level-3"><a class="toc-link" href="#2-2-%E5%86%99%E5%85%A5%E4%BA%92%E7%9B%B8%E5%BD%B1%E5%93%8D"><span class="toc-number">1.3.2.</span> <span class="toc-text">2.2 写入互相影响</span></a></li></ol></li><li class="toc-item toc-level-2"><a class="toc-link" href="#%E4%B8%89%E3%80%81T2-%E7%8B%AC%E7%AB%8B%E7%B4%A2%E5%BC%95%EF%BC%9A%E6%88%90%E6%9C%AC%E5%88%B0%E5%BA%95%E9%AB%98%E5%9C%A8%E5%93%AA"><span class="toc-number">1.4.</span> <span class="toc-text">三、T2 独立索引：成本到底高在哪</span></a></li><li class="toc-item toc-level-2"><a class="toc-link" href="#%E5%9B%9B%E3%80%81T3-%E5%88%86%E6%A1%B6%EF%BC%9A%E5%B0%8F%E7%A7%9F%E6%88%B7%E7%9A%84%E6%80%A7%E4%BB%B7%E6%AF%94%E6%96%B9%E6%A1%88"><span class="toc-number">1.5.</span> <span class="toc-text">四、T3 分桶：小租户的性价比方案</span></a></li><li class="toc-item toc-level-2"><a class="toc-link" href="#%E4%BA%94%E3%80%81%E6%88%90%E6%9C%AC%E5%88%86%E6%91%8A%E6%A8%A1%E5%9E%8B"><span class="toc-number">1.6.</span> <span class="toc-text">五、成本分摊模型</span></a><ol class="toc-child"><li class="toc-item toc-level-3"><a class="toc-link" href="#5-1-%E6%88%90%E6%9C%AC%E8%B4%A6%E6%9C%AC%E7%9A%84%E6%95%B0%E6%8D%AE%E7%BB%93%E6%9E%84"><span class="toc-number">1.6.1.</span> <span class="toc-text">5.1 成本账本的数据结构</span></a></li><li class="toc-item toc-level-3"><a class="toc-link" href="#5-2-%E5%8D%95%E4%BD%8D%E6%88%90%E6%9C%AC%E6%8C%87%E6%A0%87"><span class="toc-number">1.6.2.</span> <span class="toc-text">5.2 单位成本指标</span></a></li></ol></li><li class="toc-item toc-level-2"><a class="toc-link" href="#%E5%85%AD%E3%80%81%E7%B4%A2%E5%BC%95%E7%94%9F%E5%91%BD%E5%91%A8%E6%9C%9F"><span class="toc-number">1.7.</span> <span class="toc-text">六、索引生命周期</span></a><ol class="toc-child"><li class="toc-item toc-level-3"><a class="toc-link" href="#6-1-%E5%BC%80%E9%80%9A"><span class="toc-number">1.7.1.</span> <span class="toc-text">6.1 开通</span></a></li><li class="toc-item toc-level-3"><a class="toc-link" href="#6-2-%E6%89%A9%E5%AE%B9%E4%B8%8E%E8%BF%81%E7%A7%BB"><span class="toc-number">1.7.2.</span> <span class="toc-text">6.2 扩容与迁移</span></a></li><li class="toc-item toc-level-3"><a class="toc-link" href="#6-3-%E6%B3%A8%E9%94%80%E4%B8%8E%E5%90%88%E8%A7%84%E5%88%A0%E9%99%A4"><span class="toc-number">1.7.3.</span> <span class="toc-text">6.3 注销与合规删除</span></a></li></ol></li><li class="toc-item toc-level-2"><a class="toc-link" href="#%E4%B8%83%E3%80%81Java-%E8%90%BD%E5%9C%B0%EF%BC%9A%E8%A3%85%E9%A5%B0-VectorStore"><span class="toc-number">1.8.</span> <span class="toc-text">七、Java 落地：装饰 VectorStore</span></a></li><li class="toc-item toc-level-2"><a class="toc-link" href="#%E5%85%AB%E3%80%81%E8%A7%82%E6%B5%8B%E6%8C%87%E6%A0%87"><span class="toc-number">1.9.</span> <span class="toc-text">八、观测指标</span></a></li><li class="toc-item toc-level-2"><a class="toc-link" href="#%E4%B9%9D%E3%80%81%E5%86%B3%E7%AD%96%E6%A0%91"><span class="toc-number">1.10.</span> <span class="toc-text">九、决策树</span></a></li><li class="toc-item toc-level-2"><a class="toc-link" href="#%E5%8D%81%E3%80%81%E4%B8%83%E4%B8%AA%E8%B8%A9%E5%9D%91"><span class="toc-number">1.11.</span> <span class="toc-text">十、七个踩坑</span></a></li><li class="toc-item toc-level-2"><a class="toc-link" href="#%E5%8D%81%E4%B8%80%E3%80%81%E9%9D%A2%E8%AF%95%E8%BF%BD%E9%97%AE"><span class="toc-number">1.12.</span> <span class="toc-text">十一、面试追问</span></a></li><li class="toc-item toc-level-2"><a class="toc-link" href="#%E5%8D%81%E4%BA%8C%E3%80%81%E6%80%BB%E7%BB%93"><span class="toc-number">1.13.</span> <span class="toc-text">十二、总结</span></a></li></ol></li></ol></div></div><div class="card-widget card-recent-post"><div class="item-headline"><i class="fas fa-history"></i><span>最新文章</span></div><div class="aside-list"><div class="aside-list-item no-cover"><div class="content"><a class="title" href="/2026/12/03/rag-multi-tenant-index-isolation-cost-allocation-deep-dive/" title="【系统设计】RAG 多租户索引隔离与成本分摊深度解析：共享索引、独立索引与分桶策略的取舍">【系统设计】RAG 多租户索引隔离与成本分摊深度解析：共享索引、独立索引与分桶策略的取舍</a><time datetime="2026-12-03T00:40:00.000Z" title="发表于 2026-12-03 08:40:00">2026-12-03</time></div></div><div class="aside-list-item no-cover"><div class="content"><a class="title" href="/2026/12/03/java-agent-tool-result-compression-context-budget-deep-practice/" title="【Java AI】Agent 工具结果压缩与上下文预算分配深度实战：把 80% 的窗口留给真正有用的信息">【Java AI】Agent 工具结果压缩与上下文预算分配深度实战：把 80% 的窗口留给真正有用的信息</a><time datetime="2026-12-03T00:30:00.000Z" title="发表于 2026-12-03 08:30:00">2026-12-03</time></div></div><div class="aside-list-item no-cover"><div class="content"><a class="title" href="/2026/12/03/linux-zram-zswap-memory-compression-deep-dive/" title="【性能调优】zram 与 zswap 内存压缩深度解析：为什么 Java 堆一旦换页，GC 停顿就会翻十倍">【性能调优】zram 与 zswap 内存压缩深度解析：为什么 Java 堆一旦换页，GC 停顿就会翻十倍</a><time datetime="2026-12-03T00:20:00.000Z" title="发表于 2026-12-03 08:20:00">2026-12-03</time></div></div><div class="aside-list-item no-cover"><div class="content"><a class="title" href="/2026/12/03/postgresql-index-types-gin-gist-brin-deep-dive/" title="【PostgreSQL 深挖】索引类型选型全解析：B-tree、GIN、GiST、BRIN 与部分/表达式索引的 Java 落地">【PostgreSQL 深挖】索引类型选型全解析：B-tree、GIN、GiST、BRIN 与部分/表达式索引的 Java 落地</a><time datetime="2026-12-03T00:10:00.000Z" title="发表于 2026-12-03 08:10:00">2026-12-03</time></div></div><div class="aside-list-item no-cover"><div class="content"><a class="title" href="/2026/12/03/mysql-redo-log-write-amplification-flush-method-deep-dive/" title="【MySQL 底层】redo 日志写入放大与 innodb_flush_method 深度解析：从 512B 日志块到云盘 fsync 的真实代价">【MySQL 底层】redo 日志写入放大与 innodb_flush_method 深度解析：从 512B 日志块到云盘 fsync 的真实代价</a><time datetime="2026-12-03T00:00:00.000Z" title="发表于 2026-12-03 08:00:00">2026-12-03</time></div></div></div></div></div></div></main><footer id="footer"><div class="footer-other"><div class="footer-copyright"><span class="copyright">&copy;&nbsp;2025 - 2026 By 东哥</span></div><div class="footer_custom_text"><div style="line-height: 1.8;">
+  <span>❤️ 分享Java、SpringBoot、后端技术</span><br>
+  <span><a href="https://github.com/jiweidong/" target="_blank" rel="noopener">京ICP备2026000001号</a></span><br>
+  <span><a href="https://github.com/jiweidong" target="_blank" rel="noopener">GitHub</a> | 
+  <a href="/sitemap.xml" target="_blank">站点地图</a></span>
+</div>
+</div></div></footer></div><div id="rightside"><div id="rightside-config-hide"><button id="readmode" type="button" title="阅读模式"><i class="fas fa-book-open"></i></button><button id="darkmode" type="button" title="日间和夜间模式切换"><i class="fas fa-adjust"></i></button><button id="hide-aside-btn" type="button" title="单栏和双栏切换"><i class="fas fa-arrows-alt-h"></i></button></div><div id="rightside-config-show"><button id="rightside-config" type="button" title="设置"><i class="fas fa-cog fa-spin"></i></button><button class="close" id="mobile-toc-button" type="button" title="目录"><i class="fas fa-list-ul"></i></button><button id="go-up" type="button" title="回到顶部"><span class="scroll-percent"></span><i class="fas fa-arrow-up"></i></button></div></div><div><script src="/js/utils.js?v=5.6.1"></script><script src="/js/main.js?v=5.6.1"></script><div class="js-pjax"></div><script async data-pjax src="//busuanzi.ibruce.info/busuanzi/2.3/busuanzi.pure.mini.js"></script></div></body></html>
