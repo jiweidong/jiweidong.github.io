@@ -1,0 +1,434 @@
+<!DOCTYPE html><html lang="zh-CN" data-theme="light"><head><meta charset="UTF-8"><meta http-equiv="X-UA-Compatible" content="IE=edge"><meta name="viewport" content="width=device-width, initial-scale=1.0,viewport-fit=cover"><title>【网络深挖】TCP 重传机制全解析：RTO 估算、SACK、RACK-TLP 与 Java 应用尾延迟治理 | 东哥的技术博客</title><meta name="author" content="东哥"><meta name="copyright" content="东哥"><meta name="format-detection" content="telephone=no"><meta name="theme-color" content="#ffffff"><meta name="description" content="【网络深挖】TCP 重传机制全解析前言一个真实的问题：某 Java 服务平均响应 12ms，P99 是 210ms，P999 是 410ms。GC 正常、数据库正常、CPU 30%，火焰图上看不到热点。 答案往往藏在内核计数器里： 1234nstat -az | grep -E &quot;TcpRetransSegs|TCPTimeouts|TCPSynRetrans&quot;TcpRetra">
+<meta property="og:type" content="article">
+<meta property="og:title" content="【网络深挖】TCP 重传机制全解析：RTO 估算、SACK、RACK-TLP 与 Java 应用尾延迟治理">
+<meta property="og:url" content="https://jiweidong.github.io/2026/12/04/tcp-retransmission-rto-sack-deep-dive/index.html">
+<meta property="og:site_name" content="东哥的技术博客">
+<meta property="og:description" content="【网络深挖】TCP 重传机制全解析前言一个真实的问题：某 Java 服务平均响应 12ms，P99 是 210ms，P999 是 410ms。GC 正常、数据库正常、CPU 30%，火焰图上看不到热点。 答案往往藏在内核计数器里： 1234nstat -az | grep -E &quot;TcpRetransSegs|TCPTimeouts|TCPSynRetrans&quot;TcpRetra">
+<meta property="og:locale" content="zh_CN">
+<meta property="og:image" content="https://jiweidong.github.io/img/butterfly-icon.png">
+<meta property="article:published_time" content="2026-12-04T00:10:00.000Z">
+<meta property="article:modified_time" content="2026-12-04T00:04:00.568Z">
+<meta property="article:author" content="东哥">
+<meta property="article:tag" content="Java">
+<meta property="article:tag" content="TCP">
+<meta property="article:tag" content="性能调优">
+<meta property="article:tag" content="网络">
+<meta name="twitter:card" content="summary">
+<meta name="twitter:image" content="https://jiweidong.github.io/img/butterfly-icon.png"><script type="application/ld+json">{
+  "@context": "https://schema.org",
+  "@type": "BlogPosting",
+  "headline": "【网络深挖】TCP 重传机制全解析：RTO 估算、SACK、RACK-TLP 与 Java 应用尾延迟治理",
+  "url": "https://jiweidong.github.io/2026/12/04/tcp-retransmission-rto-sack-deep-dive/",
+  "image": "https://jiweidong.github.io/img/butterfly-icon.png",
+  "datePublished": "2026-12-04T00:10:00.000Z",
+  "dateModified": "2026-12-04T00:04:00.568Z",
+  "author": [
+    {
+      "@type": "Person",
+      "name": "东哥",
+      "url": "https://jiweidong.github.io"
+    }
+  ]
+}</script><link rel="shortcut icon" href="/img/favicon.png"><link rel="canonical" href="https://jiweidong.github.io/2026/12/04/tcp-retransmission-rto-sack-deep-dive/index.html"><link rel="preconnect" href="//cdn.jsdelivr.net"/><link rel="preconnect" href="//busuanzi.ibruce.info"/><link rel="stylesheet" href="/css/index.css?v=5.6.1"><link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/@fortawesome/fontawesome-free@7.3.1/css/all.min.css"><script>
+    (() => {
+      
+    const saveToLocal = {
+      set: (key, value, ttl) => {
+        const data = { value }
+
+        if (ttl != null) {
+          data.expiry = Date.now() + ttl * 86400000
+        }
+
+        localStorage.setItem(key, JSON.stringify(data))
+      },
+      get: key => {
+        const itemStr = localStorage.getItem(key)
+        if (!itemStr) return
+
+        try {
+          const data = JSON.parse(itemStr)
+
+          if (data.expiry && Date.now() > data.expiry) {
+            localStorage.removeItem(key)
+            return
+          }
+
+          return data.value
+        } catch {
+          localStorage.removeItem(key)
+        }
+      }
+    }
+
+    const scriptCache = new Map()
+    const cssCache = new Map()
+    window.btf = {
+      saveToLocal,
+      getScript: (url, attr = {}) => {
+        if (scriptCache.has(url)) {
+          return scriptCache.get(url)
+        }
+
+        const promise = new Promise((resolve, reject) => {
+          const script = document.createElement('script')
+
+          script.src = url
+          script.async = true
+
+          for (const key in attr) {
+            script.setAttribute(key, attr[key])
+          }
+
+          script.onload = resolve
+          script.onerror = reject
+
+          document.head.appendChild(script)
+        })
+
+        scriptCache.set(url, promise)
+
+        return promise
+      },
+      getCSS: (url, id) => {
+        if (cssCache.has(url)) {
+          return cssCache.get(url)
+        }
+
+        const promise = new Promise((resolve, reject) => {
+          const link = document.createElement('link')
+
+          link.rel = 'stylesheet'
+          link.href = url
+
+          if (id) {
+            link.id = id
+          }
+
+          link.onload = resolve
+          link.onerror = reject
+
+          document.head.appendChild(link)
+        })
+
+        cssCache.set(url, promise)
+
+        return promise
+      },
+      addGlobalFn: (key, fn, name = false, parent = window) => {
+        if (!false && key.startsWith('pjax')) return
+        const globalFn = parent.globalFn || {}
+        globalFn[key] = globalFn[key] || {}
+        globalFn[key][name || Object.keys(globalFn[key]).length] = fn
+        parent.globalFn = globalFn
+      }
+    }
+  
+      
+      const metaThemeColor = document.querySelector('meta[name="theme-color"]')
+      const activateDarkMode = () => {
+        document.documentElement.dataset.theme = 'dark'
+        if (metaThemeColor !== null) {
+          metaThemeColor.setAttribute('content', '#0d0d0d')
+        }
+      }
+      const activateLightMode = () => {
+        document.documentElement.dataset.theme = 'light'
+        if (metaThemeColor !== null) {
+          metaThemeColor.setAttribute('content', '#ffffff')
+        }
+      }
+
+      btf.activateDarkMode = activateDarkMode
+      btf.activateLightMode = activateLightMode
+
+      const theme = saveToLocal.get('theme')
+    
+          theme === 'dark' ? activateDarkMode() : theme === 'light' ? activateLightMode() : null
+        
+      
+      const asideStatus = saveToLocal.get('aside-status')
+      if (asideStatus !== undefined) {
+        document.documentElement.classList.toggle('hide-aside', asideStatus === 'hide')
+      }
+    
+      
+    const detectApple = () => {
+      if (/iPad|iPhone|iPod|Macintosh/.test(navigator.userAgent)) {
+        document.documentElement.classList.add('apple')
+      }
+    }
+    detectApple()
+  
+    })()
+  </script><script>const GLOBAL_CONFIG = {
+  root: '/',
+  algolia: undefined,
+  localSearch: undefined,
+  translate: undefined,
+  highlight: {"plugin":"highlight.js","highlightCopy":true,"highlightLang":true,"highlightHeightLimit":false,"highlightFullpage":false,"highlightMacStyle":false},
+  copy: {
+    success: '复制成功',
+    error: '复制失败',
+    noSupport: '浏览器不支持'
+  },
+  relativeDate: {
+    homepage: false,
+    post: false
+  },
+  runtime: '',
+  dateSuffix: {
+    just: '刚刚',
+    min: '分钟前',
+    hour: '小时前',
+    day: '天前',
+    month: '个月前'
+  },
+  copyright: undefined,
+  lightbox: 'null',
+  Snackbar: undefined,
+  infinitegrid: {
+    js: 'https://cdn.jsdelivr.net/npm/@egjs/infinitegrid@4.13.0/dist/infinitegrid.min.js',
+    buttonText: '加载更多'
+  },
+  isPhotoFigcaption: false,
+  islazyloadPlugin: false,
+  isAnchor: false,
+  percent: {
+    toc: true,
+    rightside: false,
+  },
+  autoDarkmode: false
+}</script><script id="config-diff">var GLOBAL_CONFIG_SITE = {
+  title: '【网络深挖】TCP 重传机制全解析：RTO 估算、SACK、RACK-TLP 与 Java 应用尾延迟治理',
+  isHighlightShrink: false,
+  isToc: true,
+  pageType: 'post'
+}</script><link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/font-awesome/6.0.0-beta3/css/all.min.css"><meta name="generator" content="Hexo 8.1.2"></head><body><div id="sidebar"><div id="menu-mask"></div><div id="sidebar-menus"><div class="avatar-img text-center"><img src="/img/butterfly-icon.png" onerror="this.onerror=null;this.src='/img/friend_404.gif'" alt="avatar"/></div><div class="site-data text-center"><a href="/archives/"><div class="headline">文章</div><div class="length-num">1027</div></a><a href="/tags/"><div class="headline">标签</div><div class="length-num">1115</div></a><a href="/categories/"><div class="headline">分类</div><div class="length-num">257</div></a></div><div class="menus_items"><div class="menus_item"><a class="site-page" href="/"><i class="fa-fw fas fa-home"></i><span> 首页</span></a></div><div class="menus_item"><a class="site-page" href="/archives/"><i class="fa-fw fas fa-archive"></i><span> 归档</span></a></div><div class="menus_item"><a class="site-page" href="/categories/"><i class="fa-fw fas fa-folder-open"></i><span> 分类</span></a></div><div class="menus_item"><a class="site-page" href="/tags/"><i class="fa-fw fas fa-tags"></i><span> 标签</span></a></div><div class="menus_item"><a class="site-page" href="/about/"><i class="fa-fw fas fa-heart"></i><span> 关于</span></a></div></div></div></div><div class="post" id="body-wrap"><header class="post-bg" id="page-header"><nav id="nav"><span id="blog-info"><a class="nav-site-title" href="/"><span class="site-name">东哥的技术博客</span></a><a class="nav-page-title" href="/"><span class="site-name">【网络深挖】TCP 重传机制全解析：RTO 估算、SACK、RACK-TLP 与 Java 应用尾延迟治理</span><span class="site-name"><i class="fa-solid fa-circle-arrow-left"></i><span>  返回首页</span></span></a></span><div id="menus"><div class="menus_items"><div class="menus_item"><a class="site-page" href="/"><i class="fa-fw fas fa-home"></i><span> 首页</span></a></div><div class="menus_item"><a class="site-page" href="/archives/"><i class="fa-fw fas fa-archive"></i><span> 归档</span></a></div><div class="menus_item"><a class="site-page" href="/categories/"><i class="fa-fw fas fa-folder-open"></i><span> 分类</span></a></div><div class="menus_item"><a class="site-page" href="/tags/"><i class="fa-fw fas fa-tags"></i><span> 标签</span></a></div><div class="menus_item"><a class="site-page" href="/about/"><i class="fa-fw fas fa-heart"></i><span> 关于</span></a></div></div><div id="toggle-menu"><span class="site-page"><i class="fas fa-bars fa-fw"></i></span></div></div></nav><div id="post-info"><h1 class="post-title">【网络深挖】TCP 重传机制全解析：RTO 估算、SACK、RACK-TLP 与 Java 应用尾延迟治理</h1><div id="post-meta"><div class="meta-firstline"><span class="post-meta-date"><i class="far fa-calendar-alt fa-fw post-meta-icon"></i><span class="post-meta-label">发表于</span><time class="post-meta-date-created" datetime="2026-12-04T00:10:00.000Z" title="发表于 2026-12-04 08:10:00">2026-12-04</time><span class="post-meta-separator">|</span><i class="fas fa-history fa-fw post-meta-icon"></i><span class="post-meta-label">更新于</span><time class="post-meta-date-updated" datetime="2026-12-04T00:04:00.568Z" title="更新于 2026-12-04 08:04:00">2026-12-04</time></span><span class="post-meta-categories"><span class="post-meta-separator">|</span><i class="fas fa-inbox fa-fw post-meta-icon"></i><a class="post-meta-categories" href="/categories/%E7%BD%91%E7%BB%9C/">网络</a></span></div><div class="meta-secondline"><span class="post-meta-separator">|</span><span class="post-meta-pv-cv" id="" data-flag-title=""><i class="far fa-eye fa-fw post-meta-icon"></i><span class="post-meta-label">浏览量:</span><span id="busuanzi_value_page_pv"><i class="fa-solid fa-spinner fa-spin"></i></span></span></div></div></div></header><main class="layout" id="content-inner"><div id="post"><article class="container post-content" id="article-container"><h1 id="【网络深挖】TCP-重传机制全解析"><a href="#【网络深挖】TCP-重传机制全解析" class="headerlink" title="【网络深挖】TCP 重传机制全解析"></a>【网络深挖】TCP 重传机制全解析</h1><h2 id="前言"><a href="#前言" class="headerlink" title="前言"></a>前言</h2><p>一个真实的问题：某 Java 服务平均响应 12ms，P99 是 210ms，P999 是 410ms。GC 正常、数据库正常、CPU 30%，火焰图上看不到热点。</p>
+<p>答案往往藏在内核计数器里：</p>
+<figure class="highlight bash"><table><tr><td class="gutter"><pre><span class="line">1</span><br><span class="line">2</span><br><span class="line">3</span><br><span class="line">4</span><br></pre></td><td class="code"><pre><span class="line">nstat -az | grep -E <span class="string">&quot;TcpRetransSegs|TCPTimeouts|TCPSynRetrans&quot;</span></span><br><span class="line">TcpRetransSegs                  4821      0.0</span><br><span class="line">TcpExtTCPTimeouts                391      0.0</span><br><span class="line">TcpExtTCPSynRetrans               12      0.0</span><br></pre></td></tr></table></figure>
+
+<p><strong>391 次超时重传</strong>。Linux 的 <code>TCP_RTO_MIN</code> 是 200ms —— 一次 RTO 超时，就是 200ms 的停顿。270ms 的 P99 抖动、410ms 的 P999，和这个数字完全对得上。</p>
+<p>重传不是”网络故障”，它是 TCP 的正常自愈机制。但它对<strong>尾延迟</strong>的伤害极大，而且绝大多数应用层监控看不见。这篇文章从 RTO 的计算公式讲到 SACK&#x2F;RACK，再讲怎么在 Java 侧定位和治理。</p>
+<hr>
+<h2 id="一、RTO-是怎么算出来的"><a href="#一、RTO-是怎么算出来的" class="headerlink" title="一、RTO 是怎么算出来的"></a>一、RTO 是怎么算出来的</h2><p>RFC 6298 定义的算法，Linux 实现至今遵循：</p>
+<figure class="highlight plaintext"><table><tr><td class="gutter"><pre><span class="line">1</span><br><span class="line">2</span><br><span class="line">3</span><br><span class="line">4</span><br><span class="line">5</span><br><span class="line">6</span><br><span class="line">7</span><br></pre></td><td class="code"><pre><span class="line">第一次测量： SRTT = R,  RTTVAR = R/2</span><br><span class="line">后续测量：   RTTVAR = (1 - β) × RTTVAR + β × |SRTT - R|</span><br><span class="line">             SRTT   = (1 - α) × SRTT   + α × R</span><br><span class="line">             RTO    = SRTT + max(G, K × RTTVAR)</span><br><span class="line"></span><br><span class="line">α = 1/8, β = 1/4, K = 4, G = 时钟粒度</span><br><span class="line">RTO 下限 = 200ms（TCP_RTO_MIN），上限 = 120s（TCP_RTO_MAX）</span><br></pre></td></tr></table></figure>
+
+<p>关键点：</p>
+<ol>
+<li><strong>RTO 不是”平均 RTT”</strong>，而是”平均 + 4 倍偏差”，是一个悲观上界。RTT 抖动越大，RTO 越大。</li>
+<li><strong>下限 200ms 是硬编码</strong>（<code>TCP_RTO_MIN = 200ms</code>，早期版本 1s）。也就是说，哪怕你的 RTT 只有 0.5ms，一次超时重传也要等 200ms。这就是机房内网也能出现 200ms 毛刺的原因。</li>
+<li><strong>重传后 RTO 指数退避</strong>：200ms → 400ms → 800ms → 1.6s …（<code>tcp_retries2</code> 默认 15 次，累计约 15 分钟才放弃）。</li>
+<li><strong>Karn 算法</strong>：重传过的报文不参与 RTT 采样，避免”到底 ACK 的是哪一次”的歧义。这也是为什么丢包后 RTO 会”僵”在一个较高的值。</li>
+</ol>
+<h3 id="1-1-时间戳选项（TSopt）为什么重要"><a href="#1-1-时间戳选项（TSopt）为什么重要" class="headerlink" title="1.1 时间戳选项（TSopt）为什么重要"></a>1.1 时间戳选项（TSopt）为什么重要</h3><p>没有时间戳时，RTT 采样粒度受 ACK 合并影响，一次 ACK 可能确认多个段，采样会失真。开启 <code>net.ipv4.tcp_timestamps=1</code>（默认开）后，每个段带发送时间戳，接收端原样回显（TSecr），可以精确采样，也让 <strong>PAWS</strong>（防序号回绕）成为可能。</p>
+<p>副作用：时间戳会暴露主机 uptime（约 1ms 精度），有轻微指纹风险；且在 NAT&#x2F;中间设备上偶尔会被改写导致 RTT 异常。生产环境不要关它。</p>
+<hr>
+<h2 id="二、三种”发现丢包”的路径"><a href="#二、三种”发现丢包”的路径" class="headerlink" title="二、三种”发现丢包”的路径"></a>二、三种”发现丢包”的路径</h2><p>TCP 不是只有”超时”才知道丢包。按快慢排序：</p>
+<h3 id="2-1-快速重传（Fast-Retransmit）"><a href="#2-1-快速重传（Fast-Retransmit）" class="headerlink" title="2.1 快速重传（Fast Retransmit）"></a>2.1 快速重传（Fast Retransmit）</h3><p>接收端收到乱序段时，立刻重复发送最后一个连续 ACK（dup ACK）。发送端收到 <strong>3 个 dup ACK</strong> 就认为中间那段丢了，立即重传，不等 RTO。</p>
+<p>这是最常见的恢复路径，代价是 <strong>1 个 RTT</strong> 而不是 200ms+。</p>
+<h3 id="2-2-SACK（选择性确认）"><a href="#2-2-SACK（选择性确认）" class="headerlink" title="2.2 SACK（选择性确认）"></a>2.2 SACK（选择性确认）</h3><p>没有 SACK 时，发送端只知道”某段之前都收到了”，一次只能重传一个段，一个窗口丢 10 个包就要 10 个 RTT。</p>
+<p>有 SACK 后，接收端在 ACK 里附带”我已经收到这些区间”（SACK block，最多 4 个），发送端一次就能把所有空洞补齐。</p>
+<figure class="highlight bash"><table><tr><td class="gutter"><pre><span class="line">1</span><br><span class="line">2</span><br><span class="line">3</span><br></pre></td><td class="code"><pre><span class="line"><span class="comment"># 确认开启</span></span><br><span class="line">sysctl net.ipv4.tcp_sack      <span class="comment"># 1</span></span><br><span class="line">sysctl net.ipv4.tcp_dsack     <span class="comment"># 1，DSACK 用于识别伪重传</span></span><br></pre></td></tr></table></figure>
+
+<p><strong>DSACK</strong> 是 SACK 的扩展：如果接收端收到的段是重复的，它会告诉发送端”这段我早有了”。发送端据此判断”我刚才的重传是多余的”（spurious retransmission），可以撤销拥塞窗口缩减 —— 这对乱序链路（多路径、bonding）非常关键。</p>
+<h3 id="2-3-RACK-TLP（RFC-8985）"><a href="#2-3-RACK-TLP（RFC-8985）" class="headerlink" title="2.3 RACK-TLP（RFC 8985）"></a>2.3 RACK-TLP（RFC 8985）</h3><p>现代 Linux（4.4+）默认开启 <code>tcp_recovery=1</code>（RACK）：</p>
+<ul>
+<li><strong>RACK</strong>：不再用”3 个 dup ACK”计数，而是用<strong>时间</strong>判断。如果某个段发出后已经过了 <code>SRTT + 偏差</code>，而序号更大的段已被 SACK，就判定它丢了。</li>
+<li><strong>TLP（Tail Loss Probe）</strong>：在 RTO 到期前（<code>PTO = 2 × SRTT</code>，有上限）主动发一个探测包（新数据或重传最后一个段），强制对端产生 ACK，从而触发快速恢复，<strong>避免直接掉进 200ms 的 RTO</strong>。</li>
+</ul>
+<p>TLP 是尾延迟治理的关键：它把”窗口尾部丢包”的恢复时间从 200ms 降到约 2×RTT。</p>
+<figure class="highlight bash"><table><tr><td class="gutter"><pre><span class="line">1</span><br><span class="line">2</span><br></pre></td><td class="code"><pre><span class="line">sysctl net.ipv4.tcp_recovery      <span class="comment"># 1 = RACK</span></span><br><span class="line">sysctl net.ipv4.tcp_early_retrans <span class="comment"># 3 = 启用 TLP + ER</span></span><br></pre></td></tr></table></figure>
+
+<hr>
+<h2 id="三、重传的观测手段"><a href="#三、重传的观测手段" class="headerlink" title="三、重传的观测手段"></a>三、重传的观测手段</h2><h3 id="3-1-内核计数器"><a href="#3-1-内核计数器" class="headerlink" title="3.1 内核计数器"></a>3.1 内核计数器</h3><figure class="highlight bash"><table><tr><td class="gutter"><pre><span class="line">1</span><br></pre></td><td class="code"><pre><span class="line">nstat -az | grep -Ei <span class="string">&quot;retrans|timeout|sack|reorder&quot;</span></span><br></pre></td></tr></table></figure>
+
+<table>
+<thead>
+<tr>
+<th>计数器</th>
+<th>含义</th>
+<th>异常信号</th>
+</tr>
+</thead>
+<tbody><tr>
+<td><code>TcpRetransSegs</code></td>
+<td>重传段总数</td>
+<td>占 <code>OutSegs</code> &gt; 0.5% 需关注</td>
+</tr>
+<tr>
+<td><code>TcpExtTCPTimeouts</code></td>
+<td>RTO 超时次数</td>
+<td><strong>任何非零都值得看</strong>（每次 ≥200ms）</td>
+</tr>
+<tr>
+<td><code>TcpExtTCPSynRetrans</code></td>
+<td>SYN 重传</td>
+<td>建连失败&#x2F;防火墙丢 SYN</td>
+</tr>
+<tr>
+<td><code>TcpExtTCPSpuriousRTOs</code></td>
+<td>伪超时</td>
+<td>高说明 RTT 估计失效或链路乱序严重</td>
+</tr>
+<tr>
+<td><code>TcpExtTCPFastRetrans</code></td>
+<td>快速重传次数</td>
+<td>正常丢包恢复</td>
+</tr>
+<tr>
+<td><code>TcpExtTCPLostRetransmit</code></td>
+<td>重传又丢了</td>
+<td>链路质量差</td>
+</tr>
+<tr>
+<td><code>TcpExtTCPOFOQueue</code></td>
+<td>乱序队列</td>
+<td>高说明乱序，非真丢包</td>
+</tr>
+</tbody></table>
+<p><code>ss -ti</code> 能看到单连接的细节：</p>
+<figure class="highlight bash"><table><tr><td class="gutter"><pre><span class="line">1</span><br><span class="line">2</span><br><span class="line">3</span><br><span class="line">4</span><br></pre></td><td class="code"><pre><span class="line">ss -tin dst 10.0.3.17:8080</span><br><span class="line"><span class="comment"># cubic wscale:7,7 rto:204 rtt:1.2/0.6 ato:40 mss:1448</span></span><br><span class="line"><span class="comment">#   retrans:0/37 retrans_total:37</span></span><br><span class="line"><span class="comment">#   unacked:2 sacked:5 lost:1</span></span><br></pre></td></tr></table></figure>
+
+<p><code>retrans:当前/累计</code>、<code>lost:</code>（被 RACK 判定丢失但还没重传的段）、<code>sacked:</code> 都很直观。</p>
+<h3 id="3-2-tcpdump-判定"><a href="#3-2-tcpdump-判定" class="headerlink" title="3.2 tcpdump 判定"></a>3.2 tcpdump 判定</h3><figure class="highlight bash"><table><tr><td class="gutter"><pre><span class="line">1</span><br><span class="line">2</span><br></pre></td><td class="code"><pre><span class="line">tcpdump -i eth0 -nn <span class="string">&#x27;tcp port 8080&#x27;</span> -w /tmp/t.pcap</span><br><span class="line"><span class="comment"># 判据：同一个 seq 出现两次，且第二次不带新数据 → 重传</span></span><br></pre></td></tr></table></figure>
+
+<p><strong>注意 offload 陷阱</strong>：开启 TSO&#x2F;GRO 时，抓包点看到的是”超大片”（几十 KB），重传判断会失真。做严谨分析前要在抓包侧关闭 offload，或直接在交换机镜像口抓。</p>
+<hr>
+<h2 id="四、五类归因：不是所有重传都是”网络丢包”"><a href="#四、五类归因：不是所有重传都是”网络丢包”" class="headerlink" title="四、五类归因：不是所有重传都是”网络丢包”"></a>四、五类归因：不是所有重传都是”网络丢包”</h2><table>
+<thead>
+<tr>
+<th>归因</th>
+<th>特征</th>
+<th>判据</th>
+</tr>
+</thead>
+<tbody><tr>
+<td>真实链路丢包</td>
+<td><code>TcpRetransSegs</code> 高、<code>TCPTimeouts</code> 高、RTT 正常</td>
+<td>交换机&#x2F;云网络侧丢包统计、<code>tc -s</code></td>
+</tr>
+<tr>
+<td>乱序导致伪重传</td>
+<td><code>TCPOFOQueue</code> 高、<code>SpuriousRTOs</code> 高</td>
+<td>多路径 ECMP、bonding、云 SLB</td>
+</tr>
+<tr>
+<td>接收窗口为零</td>
+<td><code>ss</code> 显示 <code>rwnd:0</code>、应用不读</td>
+<td>Java 侧消费慢&#x2F;线程池打满</td>
+</tr>
+<tr>
+<td>conntrack&#x2F;NAT 表满</td>
+<td>新连接丢 SYN、已有连接随机断</td>
+<td>&#96;dmesg</td>
+</tr>
+<tr>
+<td>中间设备限速&#x2F;清洗</td>
+<td>固定时间点丢包、特定端口</td>
+<td>安全组、云 WAF、DDoS 清洗</td>
+</tr>
+</tbody></table>
+<p><strong>最容易误判的是第二类</strong>：ECMP 多路径下报文走不同链路，RTT 差几毫秒就会乱序。此时 Wireshark 显示大量”重传”，但其实是 DSACK 可识别的伪重传。治理方向不是”修网络”，而是开启 RACK + DSACK，让内核别误判。</p>
+<hr>
+<h2 id="五、Java-应用侧的联动"><a href="#五、Java-应用侧的联动" class="headerlink" title="五、Java 应用侧的联动"></a>五、Java 应用侧的联动</h2><h3 id="5-1-连接超时与-SYN-重传"><a href="#5-1-连接超时与-SYN-重传" class="headerlink" title="5.1 连接超时与 SYN 重传"></a>5.1 连接超时与 SYN 重传</h3><p>建连时丢 SYN，内核会按 1s、2s、4s… 重试（由 <code>tcp_syn_retries=6</code> 控制，累计约 127s）。但 Java 客户端的 <code>connectTimeout</code> 通常设为 1s：</p>
+<figure class="highlight java"><table><tr><td class="gutter"><pre><span class="line">1</span><br><span class="line">2</span><br><span class="line">3</span><br><span class="line">4</span><br></pre></td><td class="code"><pre><span class="line"><span class="comment">// connectTimeout=1000ms 意味着：第一次 SYN 丢了就直接抛异常</span></span><br><span class="line">HttpClient.newBuilder()</span><br><span class="line">    .connectTimeout(Duration.ofSeconds(<span class="number">1</span>))</span><br><span class="line">    .build();</span><br></pre></td></tr></table></figure>
+
+<p>内网跨可用区丢 SYN 概率很低，但一旦发生，用户看到的是”偶发连接超时”。若 SLA 允许，把 <code>connectTimeout</code> 设到 3s，可以覆盖前两次 SYN 重传（1s + 2s）。</p>
+<h3 id="5-2-读超时必须大于-RTO"><a href="#5-2-读超时必须大于-RTO" class="headerlink" title="5.2 读超时必须大于 RTO"></a>5.2 读超时必须大于 RTO</h3><figure class="highlight java"><table><tr><td class="gutter"><pre><span class="line">1</span><br><span class="line">2</span><br><span class="line">3</span><br><span class="line">4</span><br><span class="line">5</span><br><span class="line">6</span><br></pre></td><td class="code"><pre><span class="line"><span class="comment">// ❌ readTimeout=1500ms + 一次 RTO 200ms 叠加两次重传=800ms，仍可能超时</span></span><br><span class="line"><span class="comment">// ✅ 给&quot;一次 RTO + 一次快速恢复&quot;留余量</span></span><br><span class="line">RequestConfig.custom()</span><br><span class="line">    .setConnectTimeout(<span class="number">3000</span>)</span><br><span class="line">    .setSocketTimeout(<span class="number">5000</span>)</span><br><span class="line">    .setConnectionRequestTimeout(<span class="number">500</span>);</span><br></pre></td></tr></table></figure>
+
+<p>经验公式：<strong>读超时 ≥ 3 × P99 服务耗时，且 ≥ 2 × (RTO + RTT × 重试次数)</strong>。低于这个值，网络自愈能力还没生效，客户端已经放弃了 —— 而且放弃会产生”重试风暴”，把本来只是轻微丢包的服务打挂。</p>
+<h3 id="5-3-幂等与重试预算"><a href="#5-3-幂等与重试预算" class="headerlink" title="5.3 幂等与重试预算"></a>5.3 幂等与重试预算</h3><p>重传是 TCP 层的，应用无感；但<strong>超时重试是应用层的</strong>，会造成重复请求。两者叠加时，一个 200ms 的 RTO 就能触发应用重试，形成放大：</p>
+<figure class="highlight java"><table><tr><td class="gutter"><pre><span class="line">1</span><br><span class="line">2</span><br><span class="line">3</span><br><span class="line">4</span><br><span class="line">5</span><br><span class="line">6</span><br><span class="line">7</span><br></pre></td><td class="code"><pre><span class="line"><span class="comment">// 用 Resilience4j 给重试加预算，避免重试风暴</span></span><br><span class="line"><span class="type">RetryConfig</span> <span class="variable">config</span> <span class="operator">=</span> RetryConfig.custom()</span><br><span class="line">    .maxAttempts(<span class="number">2</span>)</span><br><span class="line">    .waitDuration(Duration.ofMillis(<span class="number">100</span>))</span><br><span class="line">    .retryExceptions(IOException.class)</span><br><span class="line">    .ignoreExceptions(BusinessException.class)</span><br><span class="line">    .build();</span><br></pre></td></tr></table></figure>
+
+<p>配套必须有幂等键（<code>Idempotency-Key</code> header + 服务端去重表），否则”网络抖动”会变成”重复下单”。</p>
+<h3 id="5-4-尾延迟的观测口径"><a href="#5-4-尾延迟的观测口径" class="headerlink" title="5.4 尾延迟的观测口径"></a>5.4 尾延迟的观测口径</h3><p>应用层只看 <code>http_client_requests_seconds</code> 的 P99 是不够的，要把网络指标关联进来：</p>
+<figure class="highlight java"><table><tr><td class="gutter"><pre><span class="line">1</span><br><span class="line">2</span><br><span class="line">3</span><br><span class="line">4</span><br><span class="line">5</span><br></pre></td><td class="code"><pre><span class="line"><span class="comment">// Micrometer 自定义指标：把重传次数打到时间序列上</span></span><br><span class="line">MeterRegistry registry;</span><br><span class="line">Gauge.builder(<span class="string">&quot;node.tcp.retrans.segs&quot;</span>, () -&gt; readLong(<span class="string">&quot;/proc/net/snmp&quot;</span>, <span class="string">&quot;Tcp&quot;</span>, <span class="string">&quot;RetransSegs&quot;</span>))</span><br><span class="line">     .tag(<span class="string">&quot;host&quot;</span>, hostname)</span><br><span class="line">     .register(registry);</span><br></pre></td></tr></table></figure>
+
+<p>然后在 Grafana 里把”服务 P99”与”节点重传率”放同一张图 —— 如果两者同步抖动，就不用再怀疑代码了。</p>
+<hr>
+<h2 id="六、调优清单"><a href="#六、调优清单" class="headerlink" title="六、调优清单"></a>六、调优清单</h2><table>
+<thead>
+<tr>
+<th>参数</th>
+<th>默认</th>
+<th>说明</th>
+</tr>
+</thead>
+<tbody><tr>
+<td><code>tcp_sack</code></td>
+<td>1</td>
+<td>必须开，否则一次只能补一个空洞</td>
+</tr>
+<tr>
+<td><code>tcp_dsack</code></td>
+<td>1</td>
+<td>识别伪重传，乱序链路必备</td>
+</tr>
+<tr>
+<td><code>tcp_recovery</code></td>
+<td>1</td>
+<td>RACK，基于时间的丢包检测</td>
+</tr>
+<tr>
+<td><code>tcp_early_retrans</code></td>
+<td>3</td>
+<td>TLP + ER，把尾部丢包恢复从 RTO 降到 2×RTT</td>
+</tr>
+<tr>
+<td><code>tcp_retries2</code></td>
+<td>15</td>
+<td>超时重传总次数，约 15 分钟；内网可降到 8</td>
+</tr>
+<tr>
+<td><code>tcp_syn_retries</code></td>
+<td>6</td>
+<td>建连重试，约 127s；内网可降到 3（约 7s）</td>
+</tr>
+<tr>
+<td><code>tcp_rto_min</code></td>
+<td>200ms</td>
+<td><strong>不建议改</strong>，调小会在抖动链路上制造伪重传</td>
+</tr>
+<tr>
+<td><code>tcp_thin_linear_timeouts</code></td>
+<td>0</td>
+<td>长肥管道（卫星&#x2F;跨洋）可开</td>
+</tr>
+<tr>
+<td><code>initcwnd</code></td>
+<td>10</td>
+<td>短连接多的服务可提到 10~12，减少慢启动</td>
+</tr>
+</tbody></table>
+<p>改 <code>tcp_rto_min</code> 是最常见的”民间偏方”，也是坑最多的：把它改成 50ms，在 RTT 抖动大的链路上会大量误判丢包 → 伪重传 → 拥塞窗口被砍 → 吞吐反而下降。<strong>正确做法是让 RACK 用时间判断，而不是把 RTO 下限压低。</strong></p>
+<hr>
+<h2 id="七、生产踩坑"><a href="#七、生产踩坑" class="headerlink" title="七、生产踩坑"></a>七、生产踩坑</h2><p><strong>坑 1：把重传当网络故障，疯狂扩容。</strong><br>重传 0.3% 在跨可用区链路上完全正常（云厂商 SLA 通常不承诺 0 丢包）。盲目加机器只会让连接数更多、丢包更分散。</p>
+<p><strong>坑 2：只看平均值。</strong><br>平均 RTT 1.2ms 很漂亮，但 <code>RTTVAR</code> 大意味着 RTO 被拉高。要看 P99 与 <code>TcpExtTCPTimeouts</code>，而不是平均值。</p>
+<p><strong>坑 3：容器里看不到宿主的计数器。</strong><br><code>/proc/net/snmp</code> 在容器 netns 里是<strong>该 netns 的</strong>统计，veth 上的丢包可能记在宿主侧。排查要同时看两端（pod 与 node）。</p>
+<p><strong>坑 4：keepalive 与 TCP 重传混淆。</strong><br><code>tcp_keepalive_time</code> 默认 7200s，它探测的是”连接是否还活着”（对端进程消失），与丢包重传完全是两套机制。把 keepalive 调小救不了”偶发 200ms 抖动”。</p>
+<p><strong>坑 5：<code>TIME_WAIT</code> 与重传无关。</strong><br>TIME_WAIT 多说明短连接多、主动关闭方多，它不影响重传。有人为了”减少 TIME_WAIT”改 <code>tcp_tw_reuse</code>，结果在 NAT 环境造成连接串话 —— 这两件事必须分开治理。</p>
+<p><strong>坑 6：HTTP&#x2F;2 多路复用放大单连接丢包影响。</strong><br>HTTP&#x2F;2 把几十个请求压到一条 TCP 连接上，一旦这条连接进入 RTO，<strong>所有流一起卡 200ms</strong>（队头阻塞）。这是 HTTP&#x2F;2 在高丢包率链路上不如 HTTP&#x2F;1.1 多连接的根本原因。解法是：限制单连接并发流数，或直接用 HTTP&#x2F;3（QUIC 在用户态做重传，一个流丢包不阻塞其它流）。</p>
+<hr>
+<h2 id="八、面试追问"><a href="#八、面试追问" class="headerlink" title="八、面试追问"></a>八、面试追问</h2><p><strong>Q1：RTO 最小为什么是 200ms？</strong><br>历史上是 1s（RFC 1122），Linux 后来降到 200ms（<code>TCP_RTO_MIN</code>）。它决定了”最坏情况下无反馈多久”，再小会在 RTT 抖动时误判丢包。所以内网出现 200ms 毛刺，第一反应应该查超时重传，而不是查 GC。</p>
+<p><strong>Q2：快速重传为什么要等 3 个 dup ACK，不是 1 个？</strong><br>因为 1~2 个 dup ACK 可能只是轻微乱序，等 3 个能显著降低伪重传概率。代价是恢复慢一点。RACK 出现后用时间判断，本质上是把这个”计数阈值”换成了”时间阈值”，更适应高带宽链路。</p>
+<p><strong>Q3：SACK 最多 4 个 block，丢了 10 个段怎么办？</strong><br>一个 RTT 补 4 个，需要 3 个 RTT。这也是为什么”高丢包 + 大窗口”场景下，TCP 恢复很慢。QUIC 的 ACK 帧可以带更多区间，且支持更灵活的恢复。</p>
+<p><strong>Q4：为什么重传过的报文不参与 RTT 采样？</strong><br>Karn 算法：重传后收到的 ACK 无法确定对应原始发送还是重传，采样会产生歧义，导致 RTO 计算失真。现代实现用时间戳（TSopt）绕过了这个限制，有 TSopt 时可以精确采样。</p>
+<p><strong>Q5：TLP 和 RTO 的区别？</strong><br>TLP 是”提前探测”，在 RTO 到期前（约 2×SRTT）发一个包，逼出 ACK，从而进入快速恢复；RTO 是”超时兜底”，代价是至少 200ms 且会指数退避。TLP 让尾部丢包的恢复时间下降一个数量级。</p>
+<p><strong>Q6：HTTP&#x2F;3 是怎么解决这个问题的？</strong><br>QUIC 在用户态实现丢包检测与重传，每个 stream 独立排序，一个流丢包不阻塞其它流；同时有更精细的 ACK 区间和 PTO（Probe Timeout），不需要等 200ms 的 RTO 下限。代价是 UDP 可能被中间设备限速&#x2F;拦截。</p>
+<hr>
+<h2 id="总结"><a href="#总结" class="headerlink" title="总结"></a>总结</h2><ul>
+<li>重传是 TCP 的自愈机制，但<strong>每一次 RTO 都是 ≥200ms 的停顿</strong>，是尾延迟的隐形杀手。</li>
+<li>RTO &#x3D; SRTT + 4×RTTVAR，下限 200ms；重传后指数退避。</li>
+<li>恢复有三条路径：快速重传（3 dup ACK）、SACK（一次补多个空洞）、RACK-TLP（基于时间 + 提前探测）。</li>
+<li>观测靠 <code>nstat</code> 的 <code>TCPTimeouts</code>&#x2F;<code>TCPSynRetrans</code>&#x2F;<code>SpuriousRTOs</code> 与 <code>ss -ti</code> 的 <code>retrans/rto/lost</code>。</li>
+<li>Java 侧要保证 <strong>connectTimeout 覆盖 SYN 重传、readTimeout 覆盖 RTO、重试有幂等与预算</strong>。</li>
+<li>别乱调 <code>tcp_rto_min</code>；要减少 RTO 依赖，靠 RACK&#x2F;TLP，或者换 HTTP&#x2F;3。</li>
+</ul>
+</article><div class="post-copyright"><div class="post-copyright__author"><span class="post-copyright-meta"><i class="fas fa-circle-user fa-fw"></i>文章作者: </span><span class="post-copyright-info"><a href="https://jiweidong.github.io">东哥</a></span></div><div class="post-copyright__type"><span class="post-copyright-meta"><i class="fas fa-square-arrow-up-right fa-fw"></i>文章链接: </span><span class="post-copyright-info"><a href="https://jiweidong.github.io/2026/12/04/tcp-retransmission-rto-sack-deep-dive/">https://jiweidong.github.io/2026/12/04/tcp-retransmission-rto-sack-deep-dive/</a></span></div><div class="post-copyright__notice"><span class="post-copyright-meta"><i class="fas fa-circle-exclamation fa-fw"></i>版权声明: </span><span class="post-copyright-info">本博客所有文章除特别声明外，均采用 <a href="https://creativecommons.org/licenses/by-nc-sa/4.0/" target="_blank">CC BY-NC-SA 4.0</a> 许可协议。转载请注明来源 <a href="https://jiweidong.github.io" target="_blank">东哥的技术博客</a>！</span></div></div><div class="tag_share"><div class="post-meta__tag-list"><a class="post-meta__tags" href="/tags/Java/">Java</a><a class="post-meta__tags" href="/tags/%E6%80%A7%E8%83%BD%E8%B0%83%E4%BC%98/">性能调优</a><a class="post-meta__tags" href="/tags/%E7%BD%91%E7%BB%9C/">网络</a><a class="post-meta__tags" href="/tags/TCP/">TCP</a></div><div class="post-share"><div class="social-share" data-image="/img/butterfly-icon.png" data-sites="facebook,x,wechat,weibo,qq"></div><link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/butterfly-extsrc@1.1.6/sharejs/dist/css/share.min.css" media="print" onload="this.media='all'"><script src="https://cdn.jsdelivr.net/npm/butterfly-extsrc@1.1.6/sharejs/dist/js/social-share.min.js" defer></script></div></div><nav class="pagination-post" id="pagination"><a class="pagination-related" href="/2026/12/04/linux-memory-overcommit-oom-killer-deep-dive/" title="【性能调优】Linux 内存超售与 OOM 裁决深度解析：Commit 记账、oom_score_adj 与 JVM 为何被杀"><div class="cover" style="background: var(--default-bg-color)"></div><div class="info"><div class="info-1"><div class="info-item-1">上一篇</div><div class="info-item-2">【性能调优】Linux 内存超售与 OOM 裁决深度解析：Commit 记账、oom_score_adj 与 JVM 为何被杀</div></div><div class="info-2"><div class="info-item-1">【性能调优】Linux 内存超售与 OOM 裁决深度解析前言凌晨三点，告警响了：服务 exit code 137，容器 OOMKilled，但 JVM 的 hs_err_pid.log 一个都没有，堆 dump 也没生成，应用日志最后一行是正常的业务请求。 这是最让人抓狂的一类”OOM”：不是 Java 堆溢出，而是操作系统把进程杀了。 JVM 的 OutOfMemoryError 和内核的 OOM Killer 是两件完全不同的事：    现象 触发者 有无 Java 堆栈 典型日志    java.lang.OutOfMemoryError: Java heap space JVM 有，能 dump java_pid.hprof   OutOfMemoryError: Metaspace JVM 有 -XX:+HeapDumpOnOutOfMemoryError 可能不生效   进程被 SIGKILL（137） 内核 OOM Killer 无 dmesg &#x2F; kubectl describe 的 OOMKilled   容器被 cgroup OOM 杀 内核 mem...</div></div></div></a><a class="pagination-related" href="/2026/12/04/postgresql-lock-advisory-lock-deep-dive/" title="【PostgreSQL 深挖】锁体系与 advisory lock 深度解析：从 tuple 行锁、死锁检测到分布式互斥落地"><div class="cover" style="background: var(--default-bg-color)"></div><div class="info text-right"><div class="info-1"><div class="info-item-1">下一篇</div><div class="info-item-2">【PostgreSQL 深挖】锁体系与 advisory lock 深度解析：从 tuple 行锁、死锁检测到分布式互斥落地</div></div><div class="info-2"><div class="info-item-1">【PostgreSQL 深挖】锁体系与 advisory lock 深度解析前言从 MySQL 转 PostgreSQL 的工程师，第一个被”打脸”的地方往往就是锁。 在 MySQL InnoDB 里，行锁是锁在索引记录上的内存结构，我们可以从 information_schema.innodb_trx、performance_schema.data_locks 里把锁一条条列出来；而在 PostgreSQL 里，你去查 pg_locks，会发现一个明明持有 SELECT ... FOR UPDATE 行锁的会话，pg_locks 里居然只有一条 relation 级锁 —— 行锁根本不在锁表里。 这不是 bug，而是两套存储引擎在 MVCC 实现上的根本差异带来的必然结果。理解这一点，才能理解 PG 的锁等待、死锁、以及 advisory lock 到底该怎么用。 这篇文章讲四件事：  PG 的锁对象分几层， heavyweight lock 与 tuple 级标记如何分工； 行锁的四种模式（FOR UPDATE &#x2F; FOR NO KEY UPDATE &#x2F; ...</div></div></div></a></nav><div class="relatedPosts"><div class="headline"><i class="fas fa-thumbs-up fa-fw"></i><span>相关推荐</span></div><div class="relatedPosts-list"><a class="pagination-related" href="/2026/11/27/linux-tcp-socket-buffer-autotuning-deep-dive/" title="【Java 网络】TCP 收发缓冲区与自动调优深度解析：tcp_rmem&#x2F;wmem、BDP 与零窗口排障"><div class="cover" style="background: var(--default-bg-color)"></div><div class="info text-center"><div class="info-1"><div class="info-item-1"><i class="far fa-calendar-alt fa-fw"></i> 2026-11-27</div><div class="info-item-2">【Java 网络】TCP 收发缓冲区与自动调优深度解析：tcp_rmem&#x2F;wmem、BDP 与零窗口排障</div></div><div class="info-2"><div class="info-item-1">【Java 网络】TCP 收发缓冲区与自动调优深度解析：tcp_rmem&#x2F;wmem、BDP 与零窗口排障前言先看一个几乎每个后端都遇到过的现场： 服务从同机房搬到跨可用区，RTT 从 0.5ms 涨到 30ms。带宽是 10Gbps，理论上单个 TCP 连接应该能跑满几个 G，但实测一个连接只有 3.2MB&#x2F;s。运维查了半天交换机、查了网卡队列，都没问题。 真正的原因往往是一行代码： 1socket.setReceiveBufferSize(64 * 1024); // &quot;优化&quot;一下  这一行把内核的接收窗口自动调优关掉了，窗口被钉死在 64KB（叠加内核翻倍与 win_scale 的实际占用后更小）。用小学算术就能算出天花板： 1吞吐上限 ≈ 窗口 / RTT = 64KB / 30ms ≈ 2.1MB/s  再叠加发送侧的缓冲区与拥塞窗口，实测 3MB&#x2F;s 完全对得上。 这篇文章把 TCP 缓冲区这条链路完整拆开：缓冲区在内核里到底是什么、自动调优怎么工作、为什么 SO_RCVBUF 是”性能开关”而不是”调优旋钮”、零窗口卡...</div></div></div></a><a class="pagination-related" href="/2026/11/17/linux-conntrack-nat-exhaustion-deep-dive/" title="【性能调优】nf_conntrack 表满与 NAT 深度解析：为什么连接会「莫名超时」而服务端毫无日志"><div class="cover" style="background: var(--default-bg-color)"></div><div class="info text-center"><div class="info-1"><div class="info-item-1"><i class="far fa-calendar-alt fa-fw"></i> 2026-11-17</div><div class="info-item-2">【性能调优】nf_conntrack 表满与 NAT 深度解析：为什么连接会「莫名超时」而服务端毫无日志</div></div><div class="info-2"><div class="info-item-1">【性能调优】nf_conntrack 表满与 NAT 深度解析前言先说一个几乎每个 Java 后端都会遇到的现场：  客户端侧偶发 ConnectException: Connection timed out，概率 0.1%~1%，集中在高峰期； 服务端 QPS 曲线平稳，CPU、GC、线程池、连接数全部正常，业务日志一条报错都没有； ping 正常、telnet 偶尔失败、重试一次又能通； 运维说「网络没问题」，开发说「代码没问题」，最后靠重启某个节点”恢复”。  如果你在宿主机（或节点）上 dmesg -T | grep conntrack，大概率能看到这一行： 1nf_conntrack: table full, dropping packet  这就是本文要讲的主角：Linux 连接跟踪表（conntrack）耗尽。它不产生 RST、不进应用日志、不打满 CPU，只安静地把包丢掉，把故障伪装成”网络抖动”。 本文从内核表结构讲到 K8s Service 的 DNAT、从超时参数讲到 Java 侧连接池治理，最后给出可以直接抄的排查与治理模板。  一、conntrack 到...</div></div></div></a><a class="pagination-related" href="/2026/11/05/jvm-native-memory-malloc-arena-deep-dive/" title="【JVM 排障】Native Memory 与 glibc malloc Arena 深度解析：堆才 4G，RSS 为什么涨到 12G"><div class="cover" style="background: var(--default-bg-color)"></div><div class="info text-center"><div class="info-1"><div class="info-item-1"><i class="far fa-calendar-alt fa-fw"></i> 2026-11-05</div><div class="info-item-2">【JVM 排障】Native Memory 与 glibc malloc Arena 深度解析：堆才 4G，RSS 为什么涨到 12G</div></div><div class="info-2"><div class="info-item-1">【JVM 排障】Native Memory 与 glibc malloc Arena 深度解析前言「堆内存 OOM 我能查，堆内存泄漏我能 dump，但 RSS 一直涨、容器一直被杀，heap dump 却是健康的」——这是 Java 生产排障里最让人无力的场景之一。 一个真实工单：Spring Boot 服务，-Xmx4g，容器 limit 8Gi。运行 3 天后 container_memory_working_set_bytes 稳定爬到 7.6Gi，被 kubelet OOMKilled。jmap -histo 正常，jstat 正常，MAT 打开 heap dump 只用了 2.8G。 剩下那 4G 去哪了？ 答案通常是三个字：malloc arena。  一、先把内存账算清楚：JVM 的 RSS 由什么构成JVM 进程的 RSS ≠ 堆大小。完整构成大致如下：    组成 典型大小 是否受 -Xmx 控制 观测手段    Java Heap -Xmx 是 jmap -heap、jstat -gc   Metaspace 100~500MB -XX:MaxMetaspa...</div></div></div></a><a class="pagination-related" href="/2026/11/07/jvm-string-deduplication-g1-deep-dive/" title="【JVM 调优】G1 字符串去重深度解析：-XX:+UseStringDeduplication 的真实收益与代价"><div class="cover" style="background: var(--default-bg-color)"></div><div class="info text-center"><div class="info-1"><div class="info-item-1"><i class="far fa-calendar-alt fa-fw"></i> 2026-11-07</div><div class="info-item-2">【JVM 调优】G1 字符串去重深度解析：-XX:+UseStringDeduplication 的真实收益与代价</div></div><div class="info-2"><div class="info-item-1">【JVM 调优】G1 字符串去重深度解析：-XX:+UseStringDeduplication 的真实收益与代价前言：一个”开了就该省内存”的参数几乎每个 JVM 调优清单里都有这么一条： 1-XX:+UseG1GC -XX:+UseStringDeduplication  注释写着”字符串去重，省内存”。于是很多团队在启动脚本里加上，然后……再也没有验证过它到底省了多少。 我们有个订单查询服务，堆 8G，Full GC 后存活 5.2G，其中 String 对象的 byte[] 占了 1.9G。业务上大量订单状态、渠道名、失败原因都是重复字符串（枚举值渲染出来的）。开启字符串去重后，存活降到 4.3G，降幅 17%，Young GC 后的晋升量减少，Full GC 从每天 2 次降到 3 天 1 次。 但另一个服务开了之后几乎没变化，反而 CPU 涨了 3%。所以这个参数不是银弹，用之前必须搞清楚它的工作机制和适用边界。 一、它到底去重了什么1.1 只去重底层数组，不去重 String 对象这是最容易被误解的一点。开启 -XX:+UseStringDeduplication ...</div></div></div></a><a class="pagination-related" href="/2026/09/27/tcp-backlog-syn-accept-queue-deep-dive/" title="【网络编程】TCP 半连接队列与全连接队列深度解析：SYN Flood、backlog 与 accept 阻塞"><div class="cover" style="background: var(--default-bg-color)"></div><div class="info text-center"><div class="info-1"><div class="info-item-1"><i class="far fa-calendar-alt fa-fw"></i> 2026-09-27</div><div class="info-item-2">【网络编程】TCP 半连接队列与全连接队列深度解析：SYN Flood、backlog 与 accept 阻塞</div></div><div class="info-2"><div class="info-item-1">【网络编程】TCP 半连接队列与全连接队列深度解析：SYN Flood、backlog 与 accept 阻塞面试官：服务端 accept 慢，客户端会怎样？这个问题看起来很基础，但能答透的人不多。常见的错误答案是「客户端会重试」。 正确的链条是这样的： 12345应用层 accept 不及时  -&gt; 全连接队列（accept queue）被填满  -&gt; 内核默认丢弃新完成握手的连接（或发 RST）  -&gt; 客户端认为自己已经 connect 成功，开始发数据  -&gt; 数据被丢弃，客户端重传，一段时间后才报 timeout  如果你是 Java 服务端开发者，ServerSocket 构造方法里的那个 backlog 参数，你已经写了无数遍，但未必真的知道它控制的是什么。 这篇文章把 TCP 三次握手过程中两个队列讲透：半连接队列、全连接队列，包括内核参数、溢出行为、观测手段、Java&#x2F;Netty&#x2F;Tomcat 的配置，以及一次真实线上事故的复盘。  一、三次握手与两个队列1.1 内核数据结构服务端在 listen() 之后，内核会为这...</div></div></div></a><a class="pagination-related" href="/2026/11/11/linux-transparent-hugepage-jvm-deep-dive/" title="【性能调优】透明大页（THP）与 JVM 深度解析：延迟尖刺、khugepaged 与容器配置"><div class="cover" style="background: var(--default-bg-color)"></div><div class="info text-center"><div class="info-1"><div class="info-item-1"><i class="far fa-calendar-alt fa-fw"></i> 2026-11-11</div><div class="info-item-2">【性能调优】透明大页（THP）与 JVM 深度解析：延迟尖刺、khugepaged 与容器配置</div></div><div class="info-2"><div class="info-item-1">【性能调优】透明大页（THP）与 JVM 深度解析：延迟尖刺、khugepaged 与容器配置前言有一个很典型的线上现象：Java 服务 CPU、GC、QPS 全部正常，但 P99.9 每隔几十秒就冒出一个 200~800ms 的尖刺；抓 GC 日志没有长停顿，抓线程栈也看不到锁竞争，iostat 只有轻微波动。最后发现是宿主机 transparent_hugepage/enabled=always，khugepaged 在后台做页合并时抢了内存管理锁。 THP（Transparent Huge Pages）是一个”看起来只有收益、实际上经常带来延迟抖动”的内核特性。它对 JVM 的影响有三个层面：TLB 命中率（性能收益）、内存分配路径（compact 与 direct reclaim）、以及容器环境下的 RSS 计量与 OOM 判定。本文把这三点拆开讲清楚，并给出一套可验证的配置与观测方法。  一、为什么需要大页：TLB 与页表走查x86-64 默认页大小 4KB，虚拟地址到物理地址的翻译靠页表，页表项缓存就是 TLB：    页大小 覆盖 8GB 堆所需页数 TLB 条目需...</div></div></div></a></div></div></div><div class="aside-content" id="aside-content"><div class="card-widget card-info text-center"><div class="avatar-img"><img src="/img/butterfly-icon.png" onerror="this.onerror=null;this.src='/img/friend_404.gif'" alt="avatar"/></div><div class="author-info-name">东哥</div><div class="author-info-description">Java、SpringBoot、后端技术分享</div><div class="site-data"><a href="/archives/"><div class="headline">文章</div><div class="length-num">1027</div></a><a href="/tags/"><div class="headline">标签</div><div class="length-num">1115</div></a><a href="/categories/"><div class="headline">分类</div><div class="length-num">257</div></a></div><a id="card-info-btn" target="_blank" rel="noopener" href="https://github.com/jiweidong"><i class="fab fa-github"></i><span>关注我</span></a><div class="card-info-social-icons"><a class="social-icon" href="https://github.com/jiweidong" target="_blank" title="GitHub"><i class="fab fa-github" style="color: #24292e;"></i></a></div></div><div class="card-widget card-announcement"><div class="item-headline"><i class="fas fa-bullhorn fa-shake"></i><span>公告</span></div><div class="announcement_content">欢迎来到我的博客！分享技术和生活。</div></div><div class="sticky_layout"><div class="card-widget" id="card-toc"><div class="item-headline"><i class="fas fa-stream"></i><span>目录</span><span class="toc-percentage"></span></div><div class="toc-content"><ol class="toc"><li class="toc-item toc-level-1"><a class="toc-link" href="#%E3%80%90%E7%BD%91%E7%BB%9C%E6%B7%B1%E6%8C%96%E3%80%91TCP-%E9%87%8D%E4%BC%A0%E6%9C%BA%E5%88%B6%E5%85%A8%E8%A7%A3%E6%9E%90"><span class="toc-number">1.</span> <span class="toc-text">【网络深挖】TCP 重传机制全解析</span></a><ol class="toc-child"><li class="toc-item toc-level-2"><a class="toc-link" href="#%E5%89%8D%E8%A8%80"><span class="toc-number">1.1.</span> <span class="toc-text">前言</span></a></li><li class="toc-item toc-level-2"><a class="toc-link" href="#%E4%B8%80%E3%80%81RTO-%E6%98%AF%E6%80%8E%E4%B9%88%E7%AE%97%E5%87%BA%E6%9D%A5%E7%9A%84"><span class="toc-number">1.2.</span> <span class="toc-text">一、RTO 是怎么算出来的</span></a><ol class="toc-child"><li class="toc-item toc-level-3"><a class="toc-link" href="#1-1-%E6%97%B6%E9%97%B4%E6%88%B3%E9%80%89%E9%A1%B9%EF%BC%88TSopt%EF%BC%89%E4%B8%BA%E4%BB%80%E4%B9%88%E9%87%8D%E8%A6%81"><span class="toc-number">1.2.1.</span> <span class="toc-text">1.1 时间戳选项（TSopt）为什么重要</span></a></li></ol></li><li class="toc-item toc-level-2"><a class="toc-link" href="#%E4%BA%8C%E3%80%81%E4%B8%89%E7%A7%8D%E2%80%9D%E5%8F%91%E7%8E%B0%E4%B8%A2%E5%8C%85%E2%80%9D%E7%9A%84%E8%B7%AF%E5%BE%84"><span class="toc-number">1.3.</span> <span class="toc-text">二、三种”发现丢包”的路径</span></a><ol class="toc-child"><li class="toc-item toc-level-3"><a class="toc-link" href="#2-1-%E5%BF%AB%E9%80%9F%E9%87%8D%E4%BC%A0%EF%BC%88Fast-Retransmit%EF%BC%89"><span class="toc-number">1.3.1.</span> <span class="toc-text">2.1 快速重传（Fast Retransmit）</span></a></li><li class="toc-item toc-level-3"><a class="toc-link" href="#2-2-SACK%EF%BC%88%E9%80%89%E6%8B%A9%E6%80%A7%E7%A1%AE%E8%AE%A4%EF%BC%89"><span class="toc-number">1.3.2.</span> <span class="toc-text">2.2 SACK（选择性确认）</span></a></li><li class="toc-item toc-level-3"><a class="toc-link" href="#2-3-RACK-TLP%EF%BC%88RFC-8985%EF%BC%89"><span class="toc-number">1.3.3.</span> <span class="toc-text">2.3 RACK-TLP（RFC 8985）</span></a></li></ol></li><li class="toc-item toc-level-2"><a class="toc-link" href="#%E4%B8%89%E3%80%81%E9%87%8D%E4%BC%A0%E7%9A%84%E8%A7%82%E6%B5%8B%E6%89%8B%E6%AE%B5"><span class="toc-number">1.4.</span> <span class="toc-text">三、重传的观测手段</span></a><ol class="toc-child"><li class="toc-item toc-level-3"><a class="toc-link" href="#3-1-%E5%86%85%E6%A0%B8%E8%AE%A1%E6%95%B0%E5%99%A8"><span class="toc-number">1.4.1.</span> <span class="toc-text">3.1 内核计数器</span></a></li><li class="toc-item toc-level-3"><a class="toc-link" href="#3-2-tcpdump-%E5%88%A4%E5%AE%9A"><span class="toc-number">1.4.2.</span> <span class="toc-text">3.2 tcpdump 判定</span></a></li></ol></li><li class="toc-item toc-level-2"><a class="toc-link" href="#%E5%9B%9B%E3%80%81%E4%BA%94%E7%B1%BB%E5%BD%92%E5%9B%A0%EF%BC%9A%E4%B8%8D%E6%98%AF%E6%89%80%E6%9C%89%E9%87%8D%E4%BC%A0%E9%83%BD%E6%98%AF%E2%80%9D%E7%BD%91%E7%BB%9C%E4%B8%A2%E5%8C%85%E2%80%9D"><span class="toc-number">1.5.</span> <span class="toc-text">四、五类归因：不是所有重传都是”网络丢包”</span></a></li><li class="toc-item toc-level-2"><a class="toc-link" href="#%E4%BA%94%E3%80%81Java-%E5%BA%94%E7%94%A8%E4%BE%A7%E7%9A%84%E8%81%94%E5%8A%A8"><span class="toc-number">1.6.</span> <span class="toc-text">五、Java 应用侧的联动</span></a><ol class="toc-child"><li class="toc-item toc-level-3"><a class="toc-link" href="#5-1-%E8%BF%9E%E6%8E%A5%E8%B6%85%E6%97%B6%E4%B8%8E-SYN-%E9%87%8D%E4%BC%A0"><span class="toc-number">1.6.1.</span> <span class="toc-text">5.1 连接超时与 SYN 重传</span></a></li><li class="toc-item toc-level-3"><a class="toc-link" href="#5-2-%E8%AF%BB%E8%B6%85%E6%97%B6%E5%BF%85%E9%A1%BB%E5%A4%A7%E4%BA%8E-RTO"><span class="toc-number">1.6.2.</span> <span class="toc-text">5.2 读超时必须大于 RTO</span></a></li><li class="toc-item toc-level-3"><a class="toc-link" href="#5-3-%E5%B9%82%E7%AD%89%E4%B8%8E%E9%87%8D%E8%AF%95%E9%A2%84%E7%AE%97"><span class="toc-number">1.6.3.</span> <span class="toc-text">5.3 幂等与重试预算</span></a></li><li class="toc-item toc-level-3"><a class="toc-link" href="#5-4-%E5%B0%BE%E5%BB%B6%E8%BF%9F%E7%9A%84%E8%A7%82%E6%B5%8B%E5%8F%A3%E5%BE%84"><span class="toc-number">1.6.4.</span> <span class="toc-text">5.4 尾延迟的观测口径</span></a></li></ol></li><li class="toc-item toc-level-2"><a class="toc-link" href="#%E5%85%AD%E3%80%81%E8%B0%83%E4%BC%98%E6%B8%85%E5%8D%95"><span class="toc-number">1.7.</span> <span class="toc-text">六、调优清单</span></a></li><li class="toc-item toc-level-2"><a class="toc-link" href="#%E4%B8%83%E3%80%81%E7%94%9F%E4%BA%A7%E8%B8%A9%E5%9D%91"><span class="toc-number">1.8.</span> <span class="toc-text">七、生产踩坑</span></a></li><li class="toc-item toc-level-2"><a class="toc-link" href="#%E5%85%AB%E3%80%81%E9%9D%A2%E8%AF%95%E8%BF%BD%E9%97%AE"><span class="toc-number">1.9.</span> <span class="toc-text">八、面试追问</span></a></li><li class="toc-item toc-level-2"><a class="toc-link" href="#%E6%80%BB%E7%BB%93"><span class="toc-number">1.10.</span> <span class="toc-text">总结</span></a></li></ol></li></ol></div></div><div class="card-widget card-recent-post"><div class="item-headline"><i class="fas fa-history"></i><span>最新文章</span></div><div class="aside-list"><div class="aside-list-item no-cover"><div class="content"><a class="title" href="/2026/12/05/few-shot-example-selection-dynamic-prompt-deep-dive/" title="【AI 工程化】Few-shot 示例选择深度解析：动态检索、顺序偏差与 Token 预算分配">【AI 工程化】Few-shot 示例选择深度解析：动态检索、顺序偏差与 Token 预算分配</a><time datetime="2026-12-05T00:40:00.000Z" title="发表于 2026-12-05 08:40:00">2026-12-05</time></div></div><div class="aside-list-item no-cover"><div class="content"><a class="title" href="/2026/12/05/java-mcp-sampling-elicitation-resources-deep-practice/" title="【Java AI】MCP 反向通道深度实战：Sampling、Elicitation、Progress 与 Resources 订阅的 Java 落地">【Java AI】MCP 反向通道深度实战：Sampling、Elicitation、Progress 与 Resources 订阅的 Java 落地</a><time datetime="2026-12-05T00:30:00.000Z" title="发表于 2026-12-05 08:30:00">2026-12-05</time></div></div><div class="aside-list-item no-cover"><div class="content"><a class="title" href="/2026/12/05/linux-cpu-affinity-cpuset-irq-isolation-deep-dive/" title="【性能调优】CPU 亲和性、cpuset 与中断隔离深度解析：从 taskset 到 Java 线程绑核">【性能调优】CPU 亲和性、cpuset 与中断隔离深度解析：从 taskset 到 Java 线程绑核</a><time datetime="2026-12-05T00:20:00.000Z" title="发表于 2026-12-05 08:20:00">2026-12-05</time></div></div><div class="aside-list-item no-cover"><div class="content"><a class="title" href="/2026/12/05/kubernetes-resourcequota-limitrange-governance-deep-practice/" title="【云原生】ResourceQuota 与 LimitRange 深度实战：配额、默认值注入与多租户容量治理">【云原生】ResourceQuota 与 LimitRange 深度实战：配额、默认值注入与多租户容量治理</a><time datetime="2026-12-05T00:10:00.000Z" title="发表于 2026-12-05 08:10:00">2026-12-05</time></div></div><div class="aside-list-item no-cover"><div class="content"><a class="title" href="/2026/12/05/postgresql-wal-checkpoint-full-page-writes-deep-dive/" title="【PostgreSQL 深挖】WAL、Checkpoint 与全页写深度解析：一条 UPDATE 为什么写了 5 倍的数据">【PostgreSQL 深挖】WAL、Checkpoint 与全页写深度解析：一条 UPDATE 为什么写了 5 倍的数据</a><time datetime="2026-12-05T00:00:00.000Z" title="发表于 2026-12-05 08:00:00">2026-12-05</time></div></div></div></div></div></div></main><footer id="footer"><div class="footer-other"><div class="footer-copyright"><span class="copyright">&copy;&nbsp;2025 - 2026 By 东哥</span></div><div class="footer_custom_text"><div style="line-height: 1.8;">
+  <span>❤️ 分享Java、SpringBoot、后端技术</span><br>
+  <span><a href="https://github.com/jiweidong/" target="_blank" rel="noopener">京ICP备2026000001号</a></span><br>
+  <span><a href="https://github.com/jiweidong" target="_blank" rel="noopener">GitHub</a> | 
+  <a href="/sitemap.xml" target="_blank">站点地图</a></span>
+</div>
+</div></div></footer></div><div id="rightside"><div id="rightside-config-hide"><button id="readmode" type="button" title="阅读模式"><i class="fas fa-book-open"></i></button><button id="darkmode" type="button" title="日间和夜间模式切换"><i class="fas fa-adjust"></i></button><button id="hide-aside-btn" type="button" title="单栏和双栏切换"><i class="fas fa-arrows-alt-h"></i></button></div><div id="rightside-config-show"><button id="rightside-config" type="button" title="设置"><i class="fas fa-cog fa-spin"></i></button><button class="close" id="mobile-toc-button" type="button" title="目录"><i class="fas fa-list-ul"></i></button><button id="go-up" type="button" title="回到顶部"><span class="scroll-percent"></span><i class="fas fa-arrow-up"></i></button></div></div><div><script src="/js/utils.js?v=5.6.1"></script><script src="/js/main.js?v=5.6.1"></script><div class="js-pjax"></div><script async data-pjax src="//busuanzi.ibruce.info/busuanzi/2.3/busuanzi.pure.mini.js"></script></div></body></html>

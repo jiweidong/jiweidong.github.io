@@ -1,0 +1,403 @@
+<!DOCTYPE html><html lang="zh-CN" data-theme="light"><head><meta charset="UTF-8"><meta http-equiv="X-UA-Compatible" content="IE=edge"><meta name="viewport" content="width=device-width, initial-scale=1.0,viewport-fit=cover"><title>【Java AI】有状态对话服务的会话亲和与路由深度实战：粘性、前缀缓存局部性与优雅摘流 | 东哥的技术博客</title><meta name="author" content="东哥"><meta name="copyright" content="东哥"><meta name="format-detection" content="telephone=no"><meta name="theme-color" content="#ffffff"><meta name="description" content="【Java AI】有状态对话服务的会话亲和与路由深度实战前言所有”AI 应用是无状态的”这句话，在流量上来之后都会被打脸。 一个典型的 LLM 对话服务，看起来只是”收请求 → 拼 prompt → 调模型 → 流式返回”，无状态、可随意扩缩容。但真跑起来你会发现三个东西把它变成了事实上的有状态服务：  会话历史：多轮对话要带上下文，历史存在哪、谁能读到； 前缀缓存（Prompt Caching）">
+<meta property="og:type" content="article">
+<meta property="og:title" content="【Java AI】有状态对话服务的会话亲和与路由深度实战：粘性、前缀缓存局部性与优雅摘流">
+<meta property="og:url" content="https://jiweidong.github.io/2026/12/04/java-llm-conversation-affinity-sticky-routing-deep-practice/index.html">
+<meta property="og:site_name" content="东哥的技术博客">
+<meta property="og:description" content="【Java AI】有状态对话服务的会话亲和与路由深度实战前言所有”AI 应用是无状态的”这句话，在流量上来之后都会被打脸。 一个典型的 LLM 对话服务，看起来只是”收请求 → 拼 prompt → 调模型 → 流式返回”，无状态、可随意扩缩容。但真跑起来你会发现三个东西把它变成了事实上的有状态服务：  会话历史：多轮对话要带上下文，历史存在哪、谁能读到； 前缀缓存（Prompt Caching）">
+<meta property="og:locale" content="zh_CN">
+<meta property="og:image" content="https://jiweidong.github.io/img/butterfly-icon.png">
+<meta property="article:published_time" content="2026-12-04T00:30:00.000Z">
+<meta property="article:modified_time" content="2026-12-04T00:05:21.258Z">
+<meta property="article:author" content="东哥">
+<meta property="article:tag" content="AI">
+<meta property="article:tag" content="Java">
+<meta property="article:tag" content="架构">
+<meta property="article:tag" content="网关">
+<meta name="twitter:card" content="summary">
+<meta name="twitter:image" content="https://jiweidong.github.io/img/butterfly-icon.png"><script type="application/ld+json">{
+  "@context": "https://schema.org",
+  "@type": "BlogPosting",
+  "headline": "【Java AI】有状态对话服务的会话亲和与路由深度实战：粘性、前缀缓存局部性与优雅摘流",
+  "url": "https://jiweidong.github.io/2026/12/04/java-llm-conversation-affinity-sticky-routing-deep-practice/",
+  "image": "https://jiweidong.github.io/img/butterfly-icon.png",
+  "datePublished": "2026-12-04T00:30:00.000Z",
+  "dateModified": "2026-12-04T00:05:21.258Z",
+  "author": [
+    {
+      "@type": "Person",
+      "name": "东哥",
+      "url": "https://jiweidong.github.io"
+    }
+  ]
+}</script><link rel="shortcut icon" href="/img/favicon.png"><link rel="canonical" href="https://jiweidong.github.io/2026/12/04/java-llm-conversation-affinity-sticky-routing-deep-practice/index.html"><link rel="preconnect" href="//cdn.jsdelivr.net"/><link rel="preconnect" href="//busuanzi.ibruce.info"/><link rel="stylesheet" href="/css/index.css?v=5.6.1"><link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/@fortawesome/fontawesome-free@7.3.1/css/all.min.css"><script>
+    (() => {
+      
+    const saveToLocal = {
+      set: (key, value, ttl) => {
+        const data = { value }
+
+        if (ttl != null) {
+          data.expiry = Date.now() + ttl * 86400000
+        }
+
+        localStorage.setItem(key, JSON.stringify(data))
+      },
+      get: key => {
+        const itemStr = localStorage.getItem(key)
+        if (!itemStr) return
+
+        try {
+          const data = JSON.parse(itemStr)
+
+          if (data.expiry && Date.now() > data.expiry) {
+            localStorage.removeItem(key)
+            return
+          }
+
+          return data.value
+        } catch {
+          localStorage.removeItem(key)
+        }
+      }
+    }
+
+    const scriptCache = new Map()
+    const cssCache = new Map()
+    window.btf = {
+      saveToLocal,
+      getScript: (url, attr = {}) => {
+        if (scriptCache.has(url)) {
+          return scriptCache.get(url)
+        }
+
+        const promise = new Promise((resolve, reject) => {
+          const script = document.createElement('script')
+
+          script.src = url
+          script.async = true
+
+          for (const key in attr) {
+            script.setAttribute(key, attr[key])
+          }
+
+          script.onload = resolve
+          script.onerror = reject
+
+          document.head.appendChild(script)
+        })
+
+        scriptCache.set(url, promise)
+
+        return promise
+      },
+      getCSS: (url, id) => {
+        if (cssCache.has(url)) {
+          return cssCache.get(url)
+        }
+
+        const promise = new Promise((resolve, reject) => {
+          const link = document.createElement('link')
+
+          link.rel = 'stylesheet'
+          link.href = url
+
+          if (id) {
+            link.id = id
+          }
+
+          link.onload = resolve
+          link.onerror = reject
+
+          document.head.appendChild(link)
+        })
+
+        cssCache.set(url, promise)
+
+        return promise
+      },
+      addGlobalFn: (key, fn, name = false, parent = window) => {
+        if (!false && key.startsWith('pjax')) return
+        const globalFn = parent.globalFn || {}
+        globalFn[key] = globalFn[key] || {}
+        globalFn[key][name || Object.keys(globalFn[key]).length] = fn
+        parent.globalFn = globalFn
+      }
+    }
+  
+      
+      const metaThemeColor = document.querySelector('meta[name="theme-color"]')
+      const activateDarkMode = () => {
+        document.documentElement.dataset.theme = 'dark'
+        if (metaThemeColor !== null) {
+          metaThemeColor.setAttribute('content', '#0d0d0d')
+        }
+      }
+      const activateLightMode = () => {
+        document.documentElement.dataset.theme = 'light'
+        if (metaThemeColor !== null) {
+          metaThemeColor.setAttribute('content', '#ffffff')
+        }
+      }
+
+      btf.activateDarkMode = activateDarkMode
+      btf.activateLightMode = activateLightMode
+
+      const theme = saveToLocal.get('theme')
+    
+          theme === 'dark' ? activateDarkMode() : theme === 'light' ? activateLightMode() : null
+        
+      
+      const asideStatus = saveToLocal.get('aside-status')
+      if (asideStatus !== undefined) {
+        document.documentElement.classList.toggle('hide-aside', asideStatus === 'hide')
+      }
+    
+      
+    const detectApple = () => {
+      if (/iPad|iPhone|iPod|Macintosh/.test(navigator.userAgent)) {
+        document.documentElement.classList.add('apple')
+      }
+    }
+    detectApple()
+  
+    })()
+  </script><script>const GLOBAL_CONFIG = {
+  root: '/',
+  algolia: undefined,
+  localSearch: undefined,
+  translate: undefined,
+  highlight: {"plugin":"highlight.js","highlightCopy":true,"highlightLang":true,"highlightHeightLimit":false,"highlightFullpage":false,"highlightMacStyle":false},
+  copy: {
+    success: '复制成功',
+    error: '复制失败',
+    noSupport: '浏览器不支持'
+  },
+  relativeDate: {
+    homepage: false,
+    post: false
+  },
+  runtime: '',
+  dateSuffix: {
+    just: '刚刚',
+    min: '分钟前',
+    hour: '小时前',
+    day: '天前',
+    month: '个月前'
+  },
+  copyright: undefined,
+  lightbox: 'null',
+  Snackbar: undefined,
+  infinitegrid: {
+    js: 'https://cdn.jsdelivr.net/npm/@egjs/infinitegrid@4.13.0/dist/infinitegrid.min.js',
+    buttonText: '加载更多'
+  },
+  isPhotoFigcaption: false,
+  islazyloadPlugin: false,
+  isAnchor: false,
+  percent: {
+    toc: true,
+    rightside: false,
+  },
+  autoDarkmode: false
+}</script><script id="config-diff">var GLOBAL_CONFIG_SITE = {
+  title: '【Java AI】有状态对话服务的会话亲和与路由深度实战：粘性、前缀缓存局部性与优雅摘流',
+  isHighlightShrink: false,
+  isToc: true,
+  pageType: 'post'
+}</script><link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/font-awesome/6.0.0-beta3/css/all.min.css"><meta name="generator" content="Hexo 8.1.2"></head><body><div id="sidebar"><div id="menu-mask"></div><div id="sidebar-menus"><div class="avatar-img text-center"><img src="/img/butterfly-icon.png" onerror="this.onerror=null;this.src='/img/friend_404.gif'" alt="avatar"/></div><div class="site-data text-center"><a href="/archives/"><div class="headline">文章</div><div class="length-num">1027</div></a><a href="/tags/"><div class="headline">标签</div><div class="length-num">1115</div></a><a href="/categories/"><div class="headline">分类</div><div class="length-num">257</div></a></div><div class="menus_items"><div class="menus_item"><a class="site-page" href="/"><i class="fa-fw fas fa-home"></i><span> 首页</span></a></div><div class="menus_item"><a class="site-page" href="/archives/"><i class="fa-fw fas fa-archive"></i><span> 归档</span></a></div><div class="menus_item"><a class="site-page" href="/categories/"><i class="fa-fw fas fa-folder-open"></i><span> 分类</span></a></div><div class="menus_item"><a class="site-page" href="/tags/"><i class="fa-fw fas fa-tags"></i><span> 标签</span></a></div><div class="menus_item"><a class="site-page" href="/about/"><i class="fa-fw fas fa-heart"></i><span> 关于</span></a></div></div></div></div><div class="post" id="body-wrap"><header class="post-bg" id="page-header"><nav id="nav"><span id="blog-info"><a class="nav-site-title" href="/"><span class="site-name">东哥的技术博客</span></a><a class="nav-page-title" href="/"><span class="site-name">【Java AI】有状态对话服务的会话亲和与路由深度实战：粘性、前缀缓存局部性与优雅摘流</span><span class="site-name"><i class="fa-solid fa-circle-arrow-left"></i><span>  返回首页</span></span></a></span><div id="menus"><div class="menus_items"><div class="menus_item"><a class="site-page" href="/"><i class="fa-fw fas fa-home"></i><span> 首页</span></a></div><div class="menus_item"><a class="site-page" href="/archives/"><i class="fa-fw fas fa-archive"></i><span> 归档</span></a></div><div class="menus_item"><a class="site-page" href="/categories/"><i class="fa-fw fas fa-folder-open"></i><span> 分类</span></a></div><div class="menus_item"><a class="site-page" href="/tags/"><i class="fa-fw fas fa-tags"></i><span> 标签</span></a></div><div class="menus_item"><a class="site-page" href="/about/"><i class="fa-fw fas fa-heart"></i><span> 关于</span></a></div></div><div id="toggle-menu"><span class="site-page"><i class="fas fa-bars fa-fw"></i></span></div></div></nav><div id="post-info"><h1 class="post-title">【Java AI】有状态对话服务的会话亲和与路由深度实战：粘性、前缀缓存局部性与优雅摘流</h1><div id="post-meta"><div class="meta-firstline"><span class="post-meta-date"><i class="far fa-calendar-alt fa-fw post-meta-icon"></i><span class="post-meta-label">发表于</span><time class="post-meta-date-created" datetime="2026-12-04T00:30:00.000Z" title="发表于 2026-12-04 08:30:00">2026-12-04</time><span class="post-meta-separator">|</span><i class="fas fa-history fa-fw post-meta-icon"></i><span class="post-meta-label">更新于</span><time class="post-meta-date-updated" datetime="2026-12-04T00:05:21.258Z" title="更新于 2026-12-04 08:05:21">2026-12-04</time></span><span class="post-meta-categories"><span class="post-meta-separator">|</span><i class="fas fa-inbox fa-fw post-meta-icon"></i><a class="post-meta-categories" href="/categories/AI-%E5%B7%A5%E7%A8%8B/">AI 工程</a></span></div><div class="meta-secondline"><span class="post-meta-separator">|</span><span class="post-meta-pv-cv" id="" data-flag-title=""><i class="far fa-eye fa-fw post-meta-icon"></i><span class="post-meta-label">浏览量:</span><span id="busuanzi_value_page_pv"><i class="fa-solid fa-spinner fa-spin"></i></span></span></div></div></div></header><main class="layout" id="content-inner"><div id="post"><article class="container post-content" id="article-container"><h1 id="【Java-AI】有状态对话服务的会话亲和与路由深度实战"><a href="#【Java-AI】有状态对话服务的会话亲和与路由深度实战" class="headerlink" title="【Java AI】有状态对话服务的会话亲和与路由深度实战"></a>【Java AI】有状态对话服务的会话亲和与路由深度实战</h1><h2 id="前言"><a href="#前言" class="headerlink" title="前言"></a>前言</h2><p>所有”AI 应用是无状态的”这句话，在流量上来之后都会被打脸。</p>
+<p>一个典型的 LLM 对话服务，看起来只是”收请求 → 拼 prompt → 调模型 → 流式返回”，无状态、可随意扩缩容。但真跑起来你会发现三个东西把它变成了<strong>事实上的有状态服务</strong>：</p>
+<ol>
+<li><strong>会话历史</strong>：多轮对话要带上下文，历史存在哪、谁能读到；</li>
+<li><strong>前缀缓存（Prompt Caching）</strong>：模型侧对相同前缀有缓存，请求落到不同副本，命中率断崖式下跌；</li>
+<li><strong>流式长连接</strong>：一次 SSE 可能持续 30~120 秒，扩缩容时不能说断就断。</li>
+</ol>
+<p>本文讲怎么在 Java 侧把这三点处理好：用一致性哈希 + 会话路由表实现亲和，用优雅摘流保护长连接，并用指标证明”亲和确实带来了收益”。</p>
+<hr>
+<h2 id="一、先分清：哪些状态必须亲和，哪些不必"><a href="#一、先分清：哪些状态必须亲和，哪些不必" class="headerlink" title="一、先分清：哪些状态必须亲和，哪些不必"></a>一、先分清：哪些状态必须亲和，哪些不必</h2><p>不要一上来就做”全站粘性”。粘性是负载不均的温床。先按状态的性质分四层：</p>
+<table>
+<thead>
+<tr>
+<th>层</th>
+<th>状态</th>
+<th>存放位置</th>
+<th>是否需要亲和</th>
+</tr>
+</thead>
+<tbody><tr>
+<td>L1 会话历史</td>
+<td>消息列表、工具调用记录</td>
+<td>Redis &#x2F; PG（共享）</td>
+<td><strong>不需要</strong>，任何副本都能读</td>
+</tr>
+<tr>
+<td>L2 会话运行态</td>
+<td>正在生成的流、取消信号、临时 plan</td>
+<td>进程内存</td>
+<td><strong>需要</strong>，或做成可恢复</td>
+</tr>
+<tr>
+<td>L3 前缀缓存</td>
+<td>模型侧的 KV &#x2F; prompt cache</td>
+<td>供应商侧或推理集群侧</td>
+<td><strong>需要</strong>（亲和 &#x3D; 命中率）</td>
+</tr>
+<tr>
+<td>L4 连接</td>
+<td>SSE &#x2F; WebSocket</td>
+<td>进程内存（连接对象）</td>
+<td><strong>天然需要</strong>，断线即断流</td>
+</tr>
+</tbody></table>
+<p>结论：</p>
+<ul>
+<li>L1 必须外置，否则副本一换、上下文全丢；</li>
+<li>L2 要么亲和、要么持久化（把 plan 和中间结果写 Redis，允许接管）；</li>
+<li>L3 是”软亲和”：不亲和只损失成本与首 token 延迟，不影响正确性；</li>
+<li>L4 是”硬约束”：只能在连接存活期内保证，扩缩容必须等它结束。</li>
+</ul>
+<p><strong>很多团队的错误是把 L1 也做成亲和</strong>，于是副本一旦挂掉，用户正在进行的对话直接 500。正确做法是 L1 外置 + L2&#x2F;L3&#x2F;L4 亲和。</p>
+<hr>
+<h2 id="二、路由策略：从轮询到-cache-aware"><a href="#二、路由策略：从轮询到-cache-aware" class="headerlink" title="二、路由策略：从轮询到 cache-aware"></a>二、路由策略：从轮询到 cache-aware</h2><h3 id="2-1-四种策略对比"><a href="#2-1-四种策略对比" class="headerlink" title="2.1 四种策略对比"></a>2.1 四种策略对比</h3><table>
+<thead>
+<tr>
+<th>策略</th>
+<th>缓存命中率</th>
+<th>负载均衡</th>
+<th>故障影响</th>
+<th>实现复杂度</th>
+</tr>
+</thead>
+<tbody><tr>
+<td>轮询 &#x2F; 随机</td>
+<td>1&#x2F;N（N&#x3D;副本数）</td>
+<td>最好</td>
+<td>无</td>
+<td>极低</td>
+</tr>
+<tr>
+<td>IP &#x2F; Header 哈希</td>
+<td>取决于分布</td>
+<td>一般（热点会倾斜）</td>
+<td>会话丢失</td>
+<td>低</td>
+</tr>
+<tr>
+<td>sessionId 一致性哈希</td>
+<td>高（同会话稳定）</td>
+<td>好（虚拟节点）</td>
+<td>会话需重建</td>
+<td>中</td>
+</tr>
+<tr>
+<td>cache-aware（按前缀哈希）</td>
+<td>最高</td>
+<td>需配合容量水位</td>
+<td>缓存失效</td>
+<td>高</td>
+</tr>
+</tbody></table>
+<h3 id="2-2-为什么”轮询-前缀缓存”是浪费钱"><a href="#2-2-为什么”轮询-前缀缓存”是浪费钱" class="headerlink" title="2.2 为什么”轮询 + 前缀缓存”是浪费钱"></a>2.2 为什么”轮询 + 前缀缓存”是浪费钱</h3><p>假设系统 prompt 有 3000 token，供应商的前缀缓存能省 90% 的输入成本，但缓存是<strong>按副本&#x2F;节点</strong>的。N&#x3D;8 个副本轮询，同一会话的第二次请求落到另一个副本 → 缓存未命中。</p>
+<p>粗算：每天 100 万次请求，平均输入 4000 token，命中时单价 $0.3&#x2F;M，未命中 $3&#x2F;M。</p>
+<figure class="highlight plaintext"><table><tr><td class="gutter"><pre><span class="line">1</span><br><span class="line">2</span><br><span class="line">3</span><br></pre></td><td class="code"><pre><span class="line">不亲和： 100万 × 4000 × $3/M   = $12,000/天</span><br><span class="line">亲和后 80% 命中：</span><br><span class="line">         100万 × 4000 × (0.8×$0.3 + 0.2×$3)/M = $3,360/天</span><br></pre></td></tr></table></figure>
+
+<p>一天省 8600 美元 —— 这就是”亲和”在 LLM 应用里的真实价值。它不是为了”会话不丢”，而是为了<strong>钱和首 token 延迟</strong>。</p>
+<h3 id="2-3-一致性哈希的实现"><a href="#2-3-一致性哈希的实现" class="headerlink" title="2.3 一致性哈希的实现"></a>2.3 一致性哈希的实现</h3><figure class="highlight java"><table><tr><td class="gutter"><pre><span class="line">1</span><br><span class="line">2</span><br><span class="line">3</span><br><span class="line">4</span><br><span class="line">5</span><br><span class="line">6</span><br><span class="line">7</span><br><span class="line">8</span><br><span class="line">9</span><br><span class="line">10</span><br><span class="line">11</span><br><span class="line">12</span><br><span class="line">13</span><br><span class="line">14</span><br><span class="line">15</span><br><span class="line">16</span><br><span class="line">17</span><br><span class="line">18</span><br><span class="line">19</span><br><span class="line">20</span><br><span class="line">21</span><br><span class="line">22</span><br><span class="line">23</span><br><span class="line">24</span><br><span class="line">25</span><br><span class="line">26</span><br><span class="line">27</span><br><span class="line">28</span><br><span class="line">29</span><br><span class="line">30</span><br><span class="line">31</span><br><span class="line">32</span><br><span class="line">33</span><br><span class="line">34</span><br><span class="line">35</span><br></pre></td><td class="code"><pre><span class="line"><span class="keyword">public</span> <span class="keyword">final</span> <span class="keyword">class</span> <span class="title class_">HashRing</span>&lt;T&gt; &#123;</span><br><span class="line"></span><br><span class="line">    <span class="keyword">private</span> <span class="keyword">final</span> TreeMap&lt;Long, T&gt; ring = <span class="keyword">new</span> <span class="title class_">TreeMap</span>&lt;&gt;();</span><br><span class="line">    <span class="keyword">private</span> <span class="keyword">final</span> <span class="type">int</span> virtualNodes;</span><br><span class="line">    <span class="keyword">private</span> <span class="keyword">final</span> HashFunction hash;</span><br><span class="line"></span><br><span class="line">    <span class="keyword">public</span> <span class="title function_">HashRing</span><span class="params">(Collection&lt;T&gt; nodes, <span class="type">int</span> virtualNodes, HashFunction hash)</span> &#123;</span><br><span class="line">        <span class="built_in">this</span>.virtualNodes = virtualNodes;</span><br><span class="line">        <span class="built_in">this</span>.hash = hash;</span><br><span class="line">        <span class="keyword">for</span> (T node : nodes) &#123;</span><br><span class="line">            addNode(node);</span><br><span class="line">        &#125;</span><br><span class="line">    &#125;</span><br><span class="line"></span><br><span class="line">    <span class="keyword">public</span> <span class="keyword">void</span> <span class="title function_">addNode</span><span class="params">(T node)</span> &#123;</span><br><span class="line">        <span class="keyword">for</span> (<span class="type">int</span> <span class="variable">i</span> <span class="operator">=</span> <span class="number">0</span>; i &lt; virtualNodes; i++) &#123;</span><br><span class="line">            ring.put(hash.hash(node.toString() + <span class="string">&quot;#&quot;</span> + i), node);</span><br><span class="line">        &#125;</span><br><span class="line">    &#125;</span><br><span class="line"></span><br><span class="line">    <span class="keyword">public</span> <span class="keyword">void</span> <span class="title function_">removeNode</span><span class="params">(T node)</span> &#123;</span><br><span class="line">        <span class="keyword">for</span> (<span class="type">int</span> <span class="variable">i</span> <span class="operator">=</span> <span class="number">0</span>; i &lt; virtualNodes; i++) &#123;</span><br><span class="line">            ring.remove(hash.hash(node.toString() + <span class="string">&quot;#&quot;</span> + i));</span><br><span class="line">        &#125;</span><br><span class="line">    &#125;</span><br><span class="line"></span><br><span class="line">    <span class="comment">/** 返回顺时针第一个节点；空的环返回 null */</span></span><br><span class="line">    <span class="keyword">public</span> T <span class="title function_">route</span><span class="params">(String key)</span> &#123;</span><br><span class="line">        <span class="keyword">if</span> (ring.isEmpty()) &#123;</span><br><span class="line">            <span class="keyword">return</span> <span class="literal">null</span>;</span><br><span class="line">        &#125;</span><br><span class="line">        Map.Entry&lt;Long, T&gt; e = ring.ceilingEntry(hash.hash(key));</span><br><span class="line">        <span class="keyword">return</span> (e != <span class="literal">null</span> ? e : ring.firstEntry()).getValue();</span><br><span class="line">    &#125;</span><br><span class="line">&#125;</span><br></pre></td></tr></table></figure>
+
+<p>三个参数很关键：</p>
+<ul>
+<li><strong>虚拟节点数</strong>：100~200。太少（如 10）在副本数变化时倾斜严重；太多则内存与重建成本上升。</li>
+<li><strong>哈希函数</strong>：用 <code>MurmurHash3</code> 或 <code>xxHash</code>，不要用 <code>String.hashCode()</code> —— 它的分布对短字符串（如 UUID 前缀）不够均匀，且容易被构造热点。</li>
+<li><strong>key 的选择</strong>：<code>sessionId</code> 稳定但会让”超长会话”钉死在一个副本；<code>tenantId + sessionId</code> 能让同一租户的请求更集中（对租户级配额友好）；<code>promptPrefixHash</code> 能让”同一系统 prompt 的不同用户”共享缓存。</li>
+</ul>
+<p>实践中常用<strong>两级 key</strong>：</p>
+<figure class="highlight java"><table><tr><td class="gutter"><pre><span class="line">1</span><br><span class="line">2</span><br><span class="line">3</span><br><span class="line">4</span><br><span class="line">5</span><br></pre></td><td class="code"><pre><span class="line"><span class="comment">// 一级：租户级缓存（系统 prompt 相同）走前缀哈希</span></span><br><span class="line"><span class="comment">// 二级：会话级状态走 sessionId</span></span><br><span class="line"><span class="type">String</span> <span class="variable">routingKey</span> <span class="operator">=</span> tenant.getCacheScope() == SHARED</span><br><span class="line">        ? <span class="string">&quot;pfx:&quot;</span> + sha256(systemPrompt)</span><br><span class="line">        : <span class="string">&quot;ses:&quot;</span> + sessionId;</span><br></pre></td></tr></table></figure>
+
+<h3 id="2-4-路由表：一致性哈希解决不了”迁移”"><a href="#2-4-路由表：一致性哈希解决不了”迁移”" class="headerlink" title="2.4 路由表：一致性哈希解决不了”迁移”"></a>2.4 路由表：一致性哈希解决不了”迁移”</h3><p>一致性哈希只保证”尽量不变”，副本增减时仍有 1&#x2F;N 的 key 会漂移。对 L2（运行态）来说，漂移意味着”正在生成的回答丢了”。所以还需要一张<strong>显式路由表</strong>：</p>
+<figure class="highlight java"><table><tr><td class="gutter"><pre><span class="line">1</span><br><span class="line">2</span><br><span class="line">3</span><br><span class="line">4</span><br><span class="line">5</span><br><span class="line">6</span><br><span class="line">7</span><br><span class="line">8</span><br><span class="line">9</span><br><span class="line">10</span><br><span class="line">11</span><br><span class="line">12</span><br><span class="line">13</span><br><span class="line">14</span><br><span class="line">15</span><br><span class="line">16</span><br><span class="line">17</span><br><span class="line">18</span><br><span class="line">19</span><br><span class="line">20</span><br><span class="line">21</span><br><span class="line">22</span><br><span class="line">23</span><br><span class="line">24</span><br><span class="line">25</span><br><span class="line">26</span><br><span class="line">27</span><br></pre></td><td class="code"><pre><span class="line"><span class="meta">@Component</span></span><br><span class="line"><span class="keyword">public</span> <span class="keyword">class</span> <span class="title class_">SessionRouter</span> &#123;</span><br><span class="line"></span><br><span class="line">    <span class="keyword">private</span> <span class="keyword">final</span> StringRedisTemplate redis;</span><br><span class="line">    <span class="keyword">private</span> <span class="keyword">final</span> HashRing&lt;String&gt; ring;</span><br><span class="line">    <span class="keyword">private</span> <span class="keyword">static</span> <span class="keyword">final</span> <span class="type">Duration</span> <span class="variable">TTL</span> <span class="operator">=</span> Duration.ofMinutes(<span class="number">30</span>);</span><br><span class="line"></span><br><span class="line">    <span class="comment">/** 查询会话所在副本；不存在则按环分配并落表 */</span></span><br><span class="line">    <span class="keyword">public</span> String <span class="title function_">locate</span><span class="params">(String sessionId)</span> &#123;</span><br><span class="line">        <span class="type">String</span> <span class="variable">key</span> <span class="operator">=</span> <span class="string">&quot;route:ses:&quot;</span> + sessionId;</span><br><span class="line">        <span class="type">String</span> <span class="variable">bound</span> <span class="operator">=</span> redis.opsForValue().get(key);</span><br><span class="line">        <span class="keyword">if</span> (bound != <span class="literal">null</span> &amp;&amp; ring.contains(bound)) &#123;</span><br><span class="line">            redis.expire(key, TTL);          <span class="comment">// 活跃会话续期</span></span><br><span class="line">            <span class="keyword">return</span> bound;</span><br><span class="line">        &#125;</span><br><span class="line">        <span class="type">String</span> <span class="variable">target</span> <span class="operator">=</span> ring.route(sessionId);</span><br><span class="line">        <span class="comment">// SET NX：并发下只允许一个写者，避免两个副本都认为自己拥有会话</span></span><br><span class="line">        redis.opsForValue().setIfAbsent(key, target, TTL);</span><br><span class="line">        <span class="keyword">return</span> redis.opsForValue().get(key);</span><br><span class="line">    &#125;</span><br><span class="line"></span><br><span class="line">    <span class="comment">/** 副本下线时，把归属它的会话标记为&quot;可迁走&quot; */</span></span><br><span class="line">    <span class="keyword">public</span> <span class="keyword">void</span> <span class="title function_">drain</span><span class="params">(String node)</span> &#123;</span><br><span class="line">        ring.removeNode(node);</span><br><span class="line">        <span class="comment">// 不清 key，让它自然过期；新请求会因 contains() 为 false 而重新分配</span></span><br><span class="line">    &#125;</span><br><span class="line">&#125;</span><br></pre></td></tr></table></figure>
+
+<p><code>setIfAbsent</code> 这一步是必须的：两个并发请求同时发现”表里没有”，会各自算出同一个 target（一致性哈希是确定的），但如果不加 NX，后写的可能覆盖前写的（在副本列表恰好变化的窗口内）。</p>
+<hr>
+<h2 id="三、Spring-Cloud-Gateway-落地"><a href="#三、Spring-Cloud-Gateway-落地" class="headerlink" title="三、Spring Cloud Gateway 落地"></a>三、Spring Cloud Gateway 落地</h2><h3 id="3-1-自定义路由-Filter"><a href="#3-1-自定义路由-Filter" class="headerlink" title="3.1 自定义路由 Filter"></a>3.1 自定义路由 Filter</h3><figure class="highlight java"><table><tr><td class="gutter"><pre><span class="line">1</span><br><span class="line">2</span><br><span class="line">3</span><br><span class="line">4</span><br><span class="line">5</span><br><span class="line">6</span><br><span class="line">7</span><br><span class="line">8</span><br><span class="line">9</span><br><span class="line">10</span><br><span class="line">11</span><br><span class="line">12</span><br><span class="line">13</span><br><span class="line">14</span><br><span class="line">15</span><br><span class="line">16</span><br><span class="line">17</span><br><span class="line">18</span><br><span class="line">19</span><br><span class="line">20</span><br><span class="line">21</span><br><span class="line">22</span><br><span class="line">23</span><br><span class="line">24</span><br><span class="line">25</span><br><span class="line">26</span><br><span class="line">27</span><br><span class="line">28</span><br><span class="line">29</span><br><span class="line">30</span><br><span class="line">31</span><br><span class="line">32</span><br></pre></td><td class="code"><pre><span class="line"><span class="meta">@Component</span></span><br><span class="line"><span class="keyword">public</span> <span class="keyword">class</span> <span class="title class_">SessionAffinityFilter</span> <span class="keyword">extends</span> <span class="title class_">GlobalFilter</span> <span class="keyword">implements</span> <span class="title class_">Ordered</span> &#123;</span><br><span class="line"></span><br><span class="line">    <span class="keyword">private</span> <span class="keyword">final</span> SessionRouter router;</span><br><span class="line">    <span class="keyword">private</span> <span class="keyword">final</span> LoadBalancerClientFactory lbFactory;</span><br><span class="line"></span><br><span class="line">    <span class="keyword">public</span> <span class="title function_">SessionAffinityFilter</span><span class="params">(SessionRouter router, LoadBalancerClientFactory lbFactory)</span> &#123;</span><br><span class="line">        <span class="built_in">this</span>.router = router;</span><br><span class="line">        <span class="built_in">this</span>.lbFactory = lbFactory;</span><br><span class="line">    &#125;</span><br><span class="line"></span><br><span class="line">    <span class="meta">@Override</span></span><br><span class="line">    <span class="keyword">public</span> Mono&lt;Void&gt; <span class="title function_">filter</span><span class="params">(ServerWebExchange exchange, GatewayFilterChain chain)</span> &#123;</span><br><span class="line">        <span class="type">String</span> <span class="variable">sessionId</span> <span class="operator">=</span> exchange.getRequest().getHeaders().getFirst(<span class="string">&quot;X-Session-Id&quot;</span>);</span><br><span class="line">        <span class="keyword">if</span> (sessionId == <span class="literal">null</span> || sessionId.isBlank()) &#123;</span><br><span class="line">            <span class="keyword">return</span> chain.filter(exchange);   <span class="comment">// 新会话：走默认负载均衡</span></span><br><span class="line">        &#125;</span><br><span class="line">        <span class="type">String</span> <span class="variable">target</span> <span class="operator">=</span> router.locate(sessionId);</span><br><span class="line">        <span class="keyword">if</span> (target == <span class="literal">null</span>) &#123;</span><br><span class="line">            <span class="keyword">return</span> chain.filter(exchange);</span><br><span class="line">        &#125;</span><br><span class="line">        <span class="type">ServerWebExchange</span> <span class="variable">mutated</span> <span class="operator">=</span> exchange.mutate()</span><br><span class="line">                .request(r -&gt; r.headers(h -&gt; h.set(<span class="string">&quot;X-Affinity-Target&quot;</span>, target)))</span><br><span class="line">                .build();</span><br><span class="line">        <span class="keyword">return</span> chain.filter(mutated);</span><br><span class="line">    &#125;</span><br><span class="line"></span><br><span class="line">    <span class="meta">@Override</span></span><br><span class="line">    <span class="keyword">public</span> <span class="type">int</span> <span class="title function_">getOrder</span><span class="params">()</span> &#123;</span><br><span class="line">        <span class="keyword">return</span> -<span class="number">100</span>;   <span class="comment">// 必须在 LoadBalancerClientFilter(-10100?) 之前改写目标</span></span><br><span class="line">    &#125;</span><br><span class="line">&#125;</span><br></pre></td></tr></table></figure>
+
+<p>然后在 <code>application.yml</code> 里用一个自定义 <code>ReactorServiceInstanceLoadBalancer</code>，优先返回 <code>X-Affinity-Target</code> 指定的实例，找不到再回退到轮询：</p>
+<figure class="highlight java"><table><tr><td class="gutter"><pre><span class="line">1</span><br><span class="line">2</span><br><span class="line">3</span><br><span class="line">4</span><br><span class="line">5</span><br><span class="line">6</span><br><span class="line">7</span><br><span class="line">8</span><br><span class="line">9</span><br><span class="line">10</span><br><span class="line">11</span><br><span class="line">12</span><br><span class="line">13</span><br><span class="line">14</span><br><span class="line">15</span><br><span class="line">16</span><br><span class="line">17</span><br><span class="line">18</span><br><span class="line">19</span><br><span class="line">20</span><br><span class="line">21</span><br><span class="line">22</span><br><span class="line">23</span><br><span class="line">24</span><br><span class="line">25</span><br><span class="line">26</span><br></pre></td><td class="code"><pre><span class="line"><span class="keyword">public</span> <span class="keyword">class</span> <span class="title class_">AffinityLoadBalancer</span> <span class="keyword">implements</span> <span class="title class_">ReactorServiceInstanceLoadBalancer</span> &#123;</span><br><span class="line"></span><br><span class="line">    <span class="keyword">private</span> <span class="keyword">final</span> ObjectProvider&lt;ServiceInstanceListSupplier&gt; supplier;</span><br><span class="line">    <span class="keyword">private</span> <span class="keyword">final</span> <span class="type">AtomicInteger</span> <span class="variable">cursor</span> <span class="operator">=</span> <span class="keyword">new</span> <span class="title class_">AtomicInteger</span>();</span><br><span class="line"></span><br><span class="line">    <span class="meta">@Override</span></span><br><span class="line">    <span class="keyword">public</span> Mono&lt;Response&lt;ServiceInstance&gt;&gt; <span class="title function_">choose</span><span class="params">(Request request)</span> &#123;</span><br><span class="line">        <span class="keyword">return</span> supplier.getIfAvailable().get(request).next().map(instances -&gt; &#123;</span><br><span class="line">            <span class="type">String</span> <span class="variable">target</span> <span class="operator">=</span> extractTarget(request);</span><br><span class="line">            <span class="keyword">if</span> (target != <span class="literal">null</span>) &#123;</span><br><span class="line">                <span class="keyword">for</span> (ServiceInstance i : instances) &#123;</span><br><span class="line">                    <span class="keyword">if</span> (i.getInstanceId().equals(target)) &#123;</span><br><span class="line">                        <span class="keyword">return</span> <span class="keyword">new</span> <span class="title class_">DefaultResponse</span>(i);   <span class="comment">// 命中亲和</span></span><br><span class="line">                    &#125;</span><br><span class="line">                &#125;</span><br><span class="line">                <span class="comment">// 目标已下线：降级为轮询，并打点（这是&quot;会话迁移&quot;信号）</span></span><br><span class="line">                Metrics.counter(<span class="string">&quot;affinity.miss&quot;</span>, <span class="string">&quot;reason&quot;</span>, <span class="string">&quot;target_gone&quot;</span>).increment();</span><br><span class="line">            &#125;</span><br><span class="line">            <span class="keyword">if</span> (instances.isEmpty()) &#123;</span><br><span class="line">                <span class="keyword">return</span> <span class="keyword">new</span> <span class="title class_">EmptyResponse</span>();</span><br><span class="line">            &#125;</span><br><span class="line">            <span class="type">int</span> <span class="variable">idx</span> <span class="operator">=</span> Math.floorMod(cursor.getAndIncrement(), instances.size());</span><br><span class="line">            <span class="keyword">return</span> <span class="keyword">new</span> <span class="title class_">DefaultResponse</span>(instances.get(idx));</span><br><span class="line">        &#125;);</span><br><span class="line">    &#125;</span><br><span class="line">&#125;</span><br></pre></td></tr></table></figure>
+
+<h3 id="3-2-SSE-的坑：Filter-里不能缓冲"><a href="#3-2-SSE-的坑：Filter-里不能缓冲" class="headerlink" title="3.2 SSE 的坑：Filter 里不能缓冲"></a>3.2 SSE 的坑：Filter 里不能缓冲</h3><p><code>GlobalFilter</code> 拿到的 <code>DataBuffer</code> 是流式的。如果你在 filter 里读了 body 去算 hash，就必须 <code>join</code> 整个流 —— 对 SSE 来说等于把流变成非流，首 token 延迟直接爆炸。</p>
+<p><strong>正确做法：从 header 或 query 取会话标识，绝不读 body。</strong> 这也是为什么很多 AI 网关要求客户端带 <code>X-Session-Id</code> &#x2F; <code>X-Conversation-Id</code>。</p>
+<hr>
+<h2 id="四、长连接的优雅摘流"><a href="#四、长连接的优雅摘流" class="headerlink" title="四、长连接的优雅摘流"></a>四、长连接的优雅摘流</h2><h3 id="4-1-为什么不能直接摘"><a href="#4-1-为什么不能直接摘" class="headerlink" title="4.1 为什么不能直接摘"></a>4.1 为什么不能直接摘</h3><p>滚动发布时，K8s 默认 <code>SIGTERM</code> 后等 <code>terminationGracePeriodSeconds</code>（默认 30s）就 <code>SIGKILL</code>。而一次 LLM 流式回答可能跑 120 秒 —— 用户看到的是”回答到一半突然断了”。</p>
+<h3 id="4-2-三阶段摘流"><a href="#4-2-三阶段摘流" class="headerlink" title="4.2 三阶段摘流"></a>4.2 三阶段摘流</h3><figure class="highlight plaintext"><table><tr><td class="gutter"><pre><span class="line">1</span><br><span class="line">2</span><br><span class="line">3</span><br></pre></td><td class="code"><pre><span class="line">阶段 1（0s）      ：从注册中心摘除，不再接收新会话</span><br><span class="line">阶段 2（0 ~ T1）  ：已有会话继续；拒绝新会话（返回 503 + Retry-After）</span><br><span class="line">阶段 3（T1 ~ T2） ：等在途流结束；超过 T2 强制中断并记录&quot;被截断会话数&quot;</span><br></pre></td></tr></table></figure>
+
+<p>对应配置：</p>
+<figure class="highlight yaml"><table><tr><td class="gutter"><pre><span class="line">1</span><br><span class="line">2</span><br><span class="line">3</span><br><span class="line">4</span><br><span class="line">5</span><br><span class="line">6</span><br></pre></td><td class="code"><pre><span class="line"><span class="comment"># Deployment</span></span><br><span class="line"><span class="attr">lifecycle:</span></span><br><span class="line">  <span class="attr">preStop:</span></span><br><span class="line">    <span class="attr">exec:</span></span><br><span class="line">      <span class="attr">command:</span> [<span class="string">&quot;sh&quot;</span>, <span class="string">&quot;-c&quot;</span>, <span class="string">&quot;curl -X POST localhost:8080/admin/drain &amp;&amp; sleep 5&quot;</span>]</span><br><span class="line"><span class="attr">terminationGracePeriodSeconds:</span> <span class="number">180</span>   <span class="comment"># 必须 &gt; 最长流时长</span></span><br></pre></td></tr></table></figure>
+
+<p><code>/admin/drain</code> 做两件事：把健康检查置为 <code>OUT_OF_SERVICE</code>，并让 LB 停止分配。</p>
+<figure class="highlight java"><table><tr><td class="gutter"><pre><span class="line">1</span><br><span class="line">2</span><br><span class="line">3</span><br><span class="line">4</span><br><span class="line">5</span><br><span class="line">6</span><br><span class="line">7</span><br><span class="line">8</span><br><span class="line">9</span><br><span class="line">10</span><br><span class="line">11</span><br><span class="line">12</span><br><span class="line">13</span><br><span class="line">14</span><br></pre></td><td class="code"><pre><span class="line"><span class="meta">@PostMapping(&quot;/admin/drain&quot;)</span></span><br><span class="line"><span class="keyword">public</span> ResponseEntity&lt;Void&gt; <span class="title function_">drain</span><span class="params">()</span> &#123;</span><br><span class="line">    draining.set(<span class="literal">true</span>);</span><br><span class="line">    <span class="comment">// 从 Nacos/Eureka 摘除</span></span><br><span class="line">    registration.setStatus(OUT_OF_SERVICE);</span><br><span class="line">    <span class="comment">// 等待在途流结束，最多 150s</span></span><br><span class="line">    <span class="type">long</span> <span class="variable">deadline</span> <span class="operator">=</span> System.currentTimeMillis() + <span class="number">150_000</span>;</span><br><span class="line">    <span class="keyword">while</span> (activeStreams.get() &gt; <span class="number">0</span> &amp;&amp; System.currentTimeMillis() &lt; deadline) &#123;</span><br><span class="line">        LockSupport.parkNanos(Duration.ofMillis(<span class="number">200</span>).toNanos());</span><br><span class="line">    &#125;</span><br><span class="line">    log.info(<span class="string">&quot;drain finished, activeStreams=&#123;&#125;, truncated=&#123;&#125;&quot;</span>,</span><br><span class="line">             activeStreams.get(), truncated.get());</span><br><span class="line">    <span class="keyword">return</span> ResponseEntity.ok().build();</span><br><span class="line">&#125;</span><br></pre></td></tr></table></figure>
+
+<h3 id="4-3-用虚拟线程计数器而不是-AtomicInteger-猜"><a href="#4-3-用虚拟线程计数器而不是-AtomicInteger-猜" class="headerlink" title="4.3 用虚拟线程计数器而不是 AtomicInteger 猜"></a>4.3 用虚拟线程计数器而不是 AtomicInteger 猜</h3><p>流式接口的”在途数”要精确。用 <code>LongAdder</code> 包裹 <code>SseEmitter</code> 的生命周期：</p>
+<figure class="highlight java"><table><tr><td class="gutter"><pre><span class="line">1</span><br><span class="line">2</span><br><span class="line">3</span><br><span class="line">4</span><br><span class="line">5</span><br><span class="line">6</span><br><span class="line">7</span><br><span class="line">8</span><br><span class="line">9</span><br><span class="line">10</span><br><span class="line">11</span><br><span class="line">12</span><br><span class="line">13</span><br><span class="line">14</span><br><span class="line">15</span><br><span class="line">16</span><br><span class="line">17</span><br><span class="line">18</span><br><span class="line">19</span><br><span class="line">20</span><br><span class="line">21</span><br><span class="line">22</span><br><span class="line">23</span><br><span class="line">24</span><br><span class="line">25</span><br><span class="line">26</span><br><span class="line">27</span><br></pre></td><td class="code"><pre><span class="line"><span class="keyword">public</span> SseEmitter <span class="title function_">stream</span><span class="params">(String sessionId, ChatRequest req)</span> &#123;</span><br><span class="line">    <span class="type">SseEmitter</span> <span class="variable">emitter</span> <span class="operator">=</span> <span class="keyword">new</span> <span class="title class_">SseEmitter</span>(<span class="number">180_000L</span>);</span><br><span class="line">    activeStreams.increment();</span><br><span class="line">    <span class="type">AtomicBoolean</span> <span class="variable">closed</span> <span class="operator">=</span> <span class="keyword">new</span> <span class="title class_">AtomicBoolean</span>(<span class="literal">false</span>);</span><br><span class="line">    <span class="type">Runnable</span> <span class="variable">release</span> <span class="operator">=</span> () -&gt; &#123;</span><br><span class="line">        <span class="keyword">if</span> (closed.compareAndSet(<span class="literal">false</span>, <span class="literal">true</span>)) &#123;</span><br><span class="line">            activeStreams.decrement();</span><br><span class="line">        &#125;</span><br><span class="line">    &#125;;</span><br><span class="line">    emitter.onCompletion(release);</span><br><span class="line">    emitter.onTimeout(release);</span><br><span class="line">    emitter.onError(e -&gt; release.run());</span><br><span class="line"></span><br><span class="line">    executor.execute(() -&gt; &#123;</span><br><span class="line">        <span class="keyword">try</span> &#123;</span><br><span class="line">            chatClient.prompt(req).stream().content()</span><br><span class="line">                      .doOnNext(chunk -&gt; &#123; <span class="keyword">try</span> &#123; emitter.send(chunk); &#125; <span class="keyword">catch</span> (IOException e) &#123; emitter.completeWithError(e); &#125; &#125;)</span><br><span class="line">                      .blockLast();</span><br><span class="line">            emitter.complete();</span><br><span class="line">        &#125; <span class="keyword">catch</span> (Exception e) &#123;</span><br><span class="line">            emitter.completeWithError(e);</span><br><span class="line">        &#125; <span class="keyword">finally</span> &#123;</span><br><span class="line">            release.run();</span><br><span class="line">        &#125;</span><br><span class="line">    &#125;);</span><br><span class="line">    <span class="keyword">return</span> emitter;</span><br><span class="line">&#125;</span><br></pre></td></tr></table></figure>
+
+<p>注意 <code>onCompletion/onTimeout/onError</code> 三个回调都要挂 —— 只挂 <code>onCompletion</code> 在客户端断开时不会触发，<code>activeStreams</code> 永远不归零，摘流会一直等到超时。</p>
+<hr>
+<h2 id="五、指标：证明亲和”值这个钱”"><a href="#五、指标：证明亲和”值这个钱”" class="headerlink" title="五、指标：证明亲和”值这个钱”"></a>五、指标：证明亲和”值这个钱”</h2><p>没有指标的亲和就是玄学。四个必看：</p>
+<table>
+<thead>
+<tr>
+<th>指标</th>
+<th>定义</th>
+<th>目标</th>
+</tr>
+</thead>
+<tbody><tr>
+<td><code>prompt_cache_hit_ratio</code></td>
+<td>命中缓存的输入 token &#x2F; 总输入 token</td>
+<td>&gt; 60%（有系统 prompt 的场景）</td>
+</tr>
+<tr>
+<td><code>affinity_hit_ratio</code></td>
+<td>命中目标副本的请求 &#x2F; 带 sessionId 的请求</td>
+<td>&gt; 95%</td>
+</tr>
+<tr>
+<td><code>replica_qps_skew</code></td>
+<td>max(QPS) &#x2F; avg(QPS)</td>
+<td>&lt; 1.3</td>
+</tr>
+<tr>
+<td><code>session_migration_rate</code></td>
+<td>因副本下线而重分配的次数 &#x2F; 分钟</td>
+<td>发布期允许尖峰，平时 &lt; 5</td>
+</tr>
+</tbody></table>
+<p>再加两个体验指标：<code>ttft_p99</code>（首 token）与 <code>stream_truncated_total</code>（被截断的流数）。</p>
+<p>如果 <code>affinity_hit_ratio</code> 高但 <code>prompt_cache_hit_ratio</code> 没涨，说明<strong>你的 key 选错了</strong>：会话稳定了，但前缀不一致（比如 system prompt 里带了时间戳、用户名、随机 ID），缓存永远不命中。</p>
+<hr>
+<h2 id="六、生产踩坑"><a href="#六、生产踩坑" class="headerlink" title="六、生产踩坑"></a>六、生产踩坑</h2><p><strong>坑 1：system prompt 里带动态内容。</strong><br><code>&quot;你是助手，当前时间 2026-12-04 08:30:12&quot;</code> —— 每秒都变，前缀缓存 0 命中。<strong>所有动态内容必须放在 system prompt 之后</strong>，前缀部分保持字节级稳定。</p>
+<p><strong>坑 2：粘性 + 滚动发布 &#x3D; 雪崩。</strong><br>发布时所有会话瞬间涌向剩余副本，剩余副本因连接数暴涨而拒绝服务。解法：分批发布（每次 ≤ 25%）+ 发布期临时提高单副本上限 + 提前预热。</p>
+<p><strong>坑 3：会话表 TTL 太短。</strong><br>TTL 30 分钟，用户去开个会回来，会话被重新分配到另一个副本，历史还在（L1 外置）但前缀缓存全冷。要么 TTL 跟”用户活跃窗口”对齐，要么在路由表里记录”最后活跃时间”做滑动续期。</p>
+<p><strong>坑 4：一致性哈希的节点标识用了 IP。</strong><br>Pod 重建后 IP 变化 → 环上节点全变 → 所有会话漂移。<strong>节点标识必须用稳定的 <code>instanceId</code>（StatefulSet 的 ordinal 或注册中心分配的逻辑 ID）</strong>。</p>
+<p><strong>坑 5：跨可用区亲和与容灾矛盾。</strong><br>为了缓存命中把所有会话钉在同可用区，那个 AZ 挂了就全挂。正确做法：<strong>同 AZ 优先，跨 AZ 兜底</strong>（亲和失败时降级轮询，并接受缓存冷启动）。</p>
+<p><strong>坑 6：网关层做了亲和，服务层又做了一次。</strong><br>两层各自维护路由表，副本列表不一致时会出现”网关说在 A，服务说在 B”的循环跳转。<strong>只在一层做亲和</strong>，另一层透传。</p>
+<p><strong>坑 7：把 <code>SseEmitter</code> 的超时设成 0（永不超时）。</strong><br>客户端断网后连接永远不释放，线程&#x2F;连接泄漏，最后 OOM。必须有有限超时 + 心跳注释帧（<code>: ping\n\n</code>）。</p>
+<hr>
+<h2 id="七、面试追问"><a href="#七、面试追问" class="headerlink" title="七、面试追问"></a>七、面试追问</h2><p><strong>Q1：LLM 应用为什么需要会话亲和？无状态不是更好吗？</strong><br>因为前缀缓存与流式连接都有局部性。无状态会牺牲缓存命中率（成本 × N 倍）与首 token 延迟；流式连接更是物理上绑在某个进程上。所以是”业务状态外置 + 运行态亲和”的混合模型，而不是纯粹的无状态。</p>
+<p><strong>Q2：一致性哈希能保证会话不迁移吗？</strong><br>不能。它只保证”节点变化时尽量少迁移”（约 1&#x2F;N 的 key 受影响）。要绝对不迁移，得用固定分片 + 显式路由表，代价是扩缩容时必须做数据&#x2F;状态迁移。</p>
+<p><strong>Q3：前缀缓存命中的前提是什么？</strong><br>请求的<strong>前缀字节完全一致</strong>（模型供应商通常按 token 序列的前 N 个 token 做匹配），且落在同一个缓存域。任何动态内容（时间、用户名、随机 ID）出现在前缀里都会破坏命中。此外缓存有 TTL（通常几分钟到几小时），长时间不活跃会失效。</p>
+<p><strong>Q4：滚动发布时怎么保证用户不中断？</strong><br>三阶段摘流：先从注册中心摘除 → 拒绝新会话但保留已有连接 → 等在途流结束（有上限）→ 才允许进程退出。<code>terminationGracePeriodSeconds</code> 必须大于最长流时长，<code>preStop</code> 要真的等到 drain 完成。</p>
+<p><strong>Q5：怎么衡量亲和策略的收益？</strong><br>看三个数：缓存命中率带来的<strong>成本下降</strong>（token 计费差）、<strong>TTFT P99 下降</strong>、以及<strong>负载倾斜度</strong>（max&#x2F;avg QPS）。如果倾斜度超过 1.3，说明亲和过头了，需要引入”热点会话拆分”或”容量水位感知路由”。</p>
+<p><strong>Q6：会话历史放 Redis，怎么保证多轮一致？</strong><br>用”追加 + 版本号”：每次写入 <code>RPUSH</code> 并 <code>INCR</code> 版本，读取时带版本；生成回复前先 <code>SETNX</code> 一个”生成中”标记，避免同一会话并发两次生成导致历史错乱。超长会话要做摘要压缩（丢中间、留头尾 + 摘要）。</p>
+<hr>
+<h2 id="总结"><a href="#总结" class="headerlink" title="总结"></a>总结</h2><ul>
+<li>LLM 对话服务的”状态”分四层：历史（外置）、运行态（亲和或可恢复）、前缀缓存（软亲和）、连接（硬亲和）。</li>
+<li>亲和的真正收益是<strong>成本与首 token 延迟</strong>，不只是”会话不丢”；用一致性哈希 + 显式路由表实现，key 的选择决定成败。</li>
+<li>前缀缓存要求<strong>前缀字节稳定</strong>，所有动态内容必须后置。</li>
+<li>长连接必须三阶段摘流，<code>terminationGracePeriodSeconds</code> 要覆盖最长流时长。</li>
+<li>用 <code>prompt_cache_hit_ratio</code> &#x2F; <code>affinity_hit_ratio</code> &#x2F; <code>qps_skew</code> &#x2F; <code>migration_rate</code> 四个指标证明收益，别靠感觉。</li>
+</ul>
+</article><div class="post-copyright"><div class="post-copyright__author"><span class="post-copyright-meta"><i class="fas fa-circle-user fa-fw"></i>文章作者: </span><span class="post-copyright-info"><a href="https://jiweidong.github.io">东哥</a></span></div><div class="post-copyright__type"><span class="post-copyright-meta"><i class="fas fa-square-arrow-up-right fa-fw"></i>文章链接: </span><span class="post-copyright-info"><a href="https://jiweidong.github.io/2026/12/04/java-llm-conversation-affinity-sticky-routing-deep-practice/">https://jiweidong.github.io/2026/12/04/java-llm-conversation-affinity-sticky-routing-deep-practice/</a></span></div><div class="post-copyright__notice"><span class="post-copyright-meta"><i class="fas fa-circle-exclamation fa-fw"></i>版权声明: </span><span class="post-copyright-info">本博客所有文章除特别声明外，均采用 <a href="https://creativecommons.org/licenses/by-nc-sa/4.0/" target="_blank">CC BY-NC-SA 4.0</a> 许可协议。转载请注明来源 <a href="https://jiweidong.github.io" target="_blank">东哥的技术博客</a>！</span></div></div><div class="tag_share"><div class="post-meta__tag-list"><a class="post-meta__tags" href="/tags/Java/">Java</a><a class="post-meta__tags" href="/tags/AI/">AI</a><a class="post-meta__tags" href="/tags/%E6%9E%B6%E6%9E%84/">架构</a><a class="post-meta__tags" href="/tags/%E7%BD%91%E5%85%B3/">网关</a></div><div class="post-share"><div class="social-share" data-image="/img/butterfly-icon.png" data-sites="facebook,x,wechat,weibo,qq"></div><link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/butterfly-extsrc@1.1.6/sharejs/dist/css/share.min.css" media="print" onload="this.media='all'"><script src="https://cdn.jsdelivr.net/npm/butterfly-extsrc@1.1.6/sharejs/dist/js/social-share.min.js" defer></script></div></div><nav class="pagination-post" id="pagination"><a class="pagination-related" href="/2026/12/04/llm-synthetic-data-flywheel-deep-dive/" title="【AI 工程化】合成数据与数据飞轮深度实战：从 badcase 到评测集扩容的质量治理流水线"><div class="cover" style="background: var(--default-bg-color)"></div><div class="info"><div class="info-1"><div class="info-item-1">上一篇</div><div class="info-item-2">【AI 工程化】合成数据与数据飞轮深度实战：从 badcase 到评测集扩容的质量治理流水线</div></div><div class="info-2"><div class="info-item-1">【AI 工程化】合成数据与数据飞轮深度实战前言做 AI 应用做到一定阶段，一定会撞上同一堵墙：  模型效果不够好，想微调 —— 没有标注数据；想扩评测集 —— 人工写题一天 30 条，覆盖不了长尾；想验证某个改动 —— 现有评测集已经被”调参调熟”了，指标不再有区分度。  这时候所有人都会想到”用大模型造数据”。但真正做过的人知道，合成数据的坑比收益多：  造出来的题千篇一律，模型一学就过拟合； 用 GPT 造数据再用 GPT 评测，指标虚高 20 个点； 合成题里混进了训练集原文，所谓”提升”其实是记忆； 数量上去了，质量崩了，微调后线上效果反而下降。  这篇文章讲一套可落地的流水线：怎么造、怎么筛、怎么防污染、怎么验证有效，以及用 Java 把它工程化。 先明确分工：站内已有 llm-online-evaluation-feedback-loop-deep-dive 讲线上信号采集与反馈闭环（L1~L4 信号、badcase 归因、数据飞轮的上半场），llm-fine-tuning-lora-deep-practice 讲微调本身（LoRA 原理、训练配置）。本篇专攻中间的数...</div></div></div></a><a class="pagination-related" href="/2026/12/04/linux-memory-overcommit-oom-killer-deep-dive/" title="【性能调优】Linux 内存超售与 OOM 裁决深度解析：Commit 记账、oom_score_adj 与 JVM 为何被杀"><div class="cover" style="background: var(--default-bg-color)"></div><div class="info text-right"><div class="info-1"><div class="info-item-1">下一篇</div><div class="info-item-2">【性能调优】Linux 内存超售与 OOM 裁决深度解析：Commit 记账、oom_score_adj 与 JVM 为何被杀</div></div><div class="info-2"><div class="info-item-1">【性能调优】Linux 内存超售与 OOM 裁决深度解析前言凌晨三点，告警响了：服务 exit code 137，容器 OOMKilled，但 JVM 的 hs_err_pid.log 一个都没有，堆 dump 也没生成，应用日志最后一行是正常的业务请求。 这是最让人抓狂的一类”OOM”：不是 Java 堆溢出，而是操作系统把进程杀了。 JVM 的 OutOfMemoryError 和内核的 OOM Killer 是两件完全不同的事：    现象 触发者 有无 Java 堆栈 典型日志    java.lang.OutOfMemoryError: Java heap space JVM 有，能 dump java_pid.hprof   OutOfMemoryError: Metaspace JVM 有 -XX:+HeapDumpOnOutOfMemoryError 可能不生效   进程被 SIGKILL（137） 内核 OOM Killer 无 dmesg &#x2F; kubectl describe 的 OOMKilled   容器被 cgroup OOM 杀 内核 mem...</div></div></div></a></nav><div class="relatedPosts"><div class="headline"><i class="fas fa-thumbs-up fa-fw"></i><span>相关推荐</span></div><div class="relatedPosts-list"><a class="pagination-related" href="/2026/10/30/java-llm-prompt-caching-deep-practice/" title="【Java AI】Prompt Caching 深度实战：前缀缓存、命中率治理与 Spring AI&#x2F;LangChain4j 落地"><div class="cover" style="background: var(--default-bg-color)"></div><div class="info text-center"><div class="info-1"><div class="info-item-1"><i class="far fa-calendar-alt fa-fw"></i> 2026-10-30</div><div class="info-item-2">【Java AI】Prompt Caching 深度实战：前缀缓存、命中率治理与 Spring AI&#x2F;LangChain4j 落地</div></div><div class="info-2"><div class="info-item-1">【Java AI】Prompt Caching 深度实战：前缀缓存、命中率治理与 Spring AI&#x2F;LangChain4j 落地前言做 AI 应用的成本结构，往往和直觉相反：贵的不一定是”生成”，而是”每次都在重复传同一大段输入”。 一个典型的 RAG 问答服务，请求体长这样： 12345[System Prompt: 角色定义 + 输出规范 + 安全条款]   ~1500 tokens[工具定义: 12 个 Function Calling schema]          ~2000 tokens[知识库上下文: top-5 文档片段]                     ~6000 tokens[对话历史: 最近 6 轮]                              ~2000 tokens[用户问题]                                         ~50 tokens  每次请求，前 9500 个 token 里有 3500 个是一模一样的。如果每天 10 万次请求，光这 3500 token 的重复输入就是...</div></div></div></a><a class="pagination-related" href="/2026/11/02/agent-skills-progressive-disclosure-deep-dive/" title="【AI Agent】Agent Skills 深度解析：渐进式披露、技能加载器与 Java 工程化落地"><div class="cover" style="background: var(--default-bg-color)"></div><div class="info text-center"><div class="info-1"><div class="info-item-1"><i class="far fa-calendar-alt fa-fw"></i> 2026-11-02</div><div class="info-item-2">【AI Agent】Agent Skills 深度解析：渐进式披露、技能加载器与 Java 工程化落地</div></div><div class="info-2"><div class="info-item-1">【AI Agent】Agent Skills 深度解析：渐进式披露与 Java 落地前言2026 年 Agent 工程领域最重要的范式变化之一，是 Agent Skills（技能）的流行。它看起来只是「把一段提示词放进一个文件」，但它解决的是一个非常硬核的工程问题：上下文窗口有限，而 Agent 需要的能力无限。 先看一个真实的痛点。你做了一个企业内部的 Agent，接入 40 个工具（查订单、查库存、发邮件、建工单、查文档、调用内部 API……）。按传统做法，40 个工具的 JSON Schema 全部塞进 system prompt，光工具定义就占 15K token。后果是：  每轮对话固定消耗 15K token，成本是纯聊天的 10 倍； 模型要在 40 个工具里选，选择准确率显著下降（工具越多，误选越多）； 想加第 41 个工具，得重新回归所有场景。  Agent Skills 的思路完全不同：默认只暴露「技能的目录」（名字 + 一句话描述，约 100 token），模型判断需要时再加载完整内容。40 个技能目录只占 4K token，且模型只加载它真正要用的那 1~...</div></div></div></a><a class="pagination-related" href="/2026/11/21/llm-multilingual-localization-evaluation-deep-dive/" title="【AI 工程化】LLM 应用的多语言与本地化评测：Token 膨胀、语言漂移与质量门禁"><div class="cover" style="background: var(--default-bg-color)"></div><div class="info text-center"><div class="info-1"><div class="info-item-1"><i class="far fa-calendar-alt fa-fw"></i> 2026-11-21</div><div class="info-item-2">【AI 工程化】LLM 应用的多语言与本地化评测：Token 膨胀、语言漂移与质量门禁</div></div><div class="info-2"><div class="info-item-1">【AI 工程化】LLM 应用的多语言与本地化评测前言做中文 LLM 应用时，团队往往只测中文；一旦要支持英语、日语、阿拉伯语，就会同时撞上三类问题：  成本问题：同一段内容，日语比英语多 60% 的 token，阿拉伯语可能多 2 倍。预算按英语做的，上线第一个月就超。 质量问题：模型用中文问、用英文答；或者答了中文但里面混着英文术语；再或者数字格式、日期顺序、姓名顺序全错。 评测问题：BLEU 在中文上几乎没意义，LLM-as-Judge 又有明显的英语偏好，最后只能靠人肉看，无法进 CI。  这三件事看起来分散，本质是同一个：多语言不是”翻译一遍 UI”，而是要为每种语言单独建一套度量与门禁。这篇文章讲怎么建。 一、先算账：Token 膨胀是硬约束1.1 为什么同样的意思，token 数差好几倍BPE 类分词器的词表以英语语料为主。非拉丁文字被切得更碎：    语言 相对英语的 token 膨胀（经验值） 主要原因    英语 1.0× 基线   中文 1.4 ~ 2.0× 常用词多为 1~2 token，生僻字逐字切   日语 1.6 ~ 2.2× 汉字 + 假名混排，假名...</div></div></div></a><a class="pagination-related" href="/2026/10/18/java-llm-structured-output-json-schema-deep-practice/" title="【Java AI】结构化输出深度实战：JSON Schema、强类型映射与校验重试"><div class="cover" style="background: var(--default-bg-color)"></div><div class="info text-center"><div class="info-1"><div class="info-item-1"><i class="far fa-calendar-alt fa-fw"></i> 2026-10-18</div><div class="info-item-2">【Java AI】结构化输出深度实战：JSON Schema、强类型映射与校验重试</div></div><div class="info-2"><div class="info-item-1">【Java AI】结构化输出深度实战：JSON Schema、强类型映射与校验重试前言「让大模型返回 JSON」是所有 AI 应用的第一道坎。你写了一行 prompt：请以 JSON 格式返回，测试时一切正常，上线后开始出现：  返回里带 &#96;&#96;&#96;json 代码块围栏，ObjectMapper 直接抛 JsonParseException； 字段名从 userName 变成 user_name，再变成 用户名； 数字字段返回 &quot;18&quot;（字符串），枚举返回 &quot;未知&quot;； 长文本被截断，JSON 少一个大括号； 模型很贴心地在 JSON 前后加了一句「好的，以下是结果：」。  这些问题的根因不是模型「不听话」，而是你把结构化约束寄托在了自然语言上。工程化的解法有三层：Schema 约束 → 强类型反序列化 → 校验与重试。缺一层，线上就一定会出问题。 这篇文章以 Java 技术栈为主线，讲清楚 JSON Schema 怎么写、Spring AI 与 LangChain4j 怎么落地、Jackson 怎么配、校验重试怎么做，最...</div></div></div></a><a class="pagination-related" href="/2026/11/12/llm-content-moderation-guardrails-deep-dive/" title="【AI 体系】内容审核与 Guardrails 双层体系：流式拦截、分级处置与误杀率治理"><div class="cover" style="background: var(--default-bg-color)"></div><div class="info text-center"><div class="info-1"><div class="info-item-1"><i class="far fa-calendar-alt fa-fw"></i> 2026-11-12</div><div class="info-item-2">【AI 体系】内容审核与 Guardrails 双层体系：流式拦截、分级处置与误杀率治理</div></div><div class="info-2"><div class="info-item-1">【AI 体系】内容审核与 Guardrails 双层体系：流式拦截、分级处置与误杀率治理前言AI 应用上线第一周，团队通常只关心”回答准不准”；上线第一个月，真正让人半夜爬起来的是”它说了不该说的话”。 更麻烦的是：LLM 的输出是不可预测的，而合规要求是确定性的。你不能用”模型已经对齐过了”来回应监管，也不能靠人工 7×24 盯着屏幕。工程上唯一的解法是：在模型的输入和输出两侧，各加一层可测试、可观测、可回滚的护栏（Guardrails）。 本文给出一个双层护栏体系：确定性规则层负责”必须拦住”的硬红线，模型判断层负责”语义相关”的灰区；然后重点解决流式场景下”已经吐出去的内容怎么拦”这个真问题，并给出 Java 侧的责任链实现、阈值标定方法和误杀率治理手段。  一、风险分层：先分类，再谈拦截很多团队一上来就接一个审核 API，结果发现：既拦不住真正的问题，又天天误杀正常提问。原因是没做分层——不同层的风险，处置手段完全不同。    层 风险 例子 处置    L1 输入·违规 违法有害、色情暴力、政治敏感 用户直接输入违禁内容 直接拒绝，不回显   L1 输入·攻击 越狱、P...</div></div></div></a><a class="pagination-related" href="/2026/11/07/java-spring-ai-structured-memory-deep-practice/" title="【Java AI】Spring AI 结构化记忆深度实战：ChatMemory、JDBC 存储与事实抽取"><div class="cover" style="background: var(--default-bg-color)"></div><div class="info text-center"><div class="info-1"><div class="info-item-1"><i class="far fa-calendar-alt fa-fw"></i> 2026-11-07</div><div class="info-item-2">【Java AI】Spring AI 结构化记忆深度实战：ChatMemory、JDBC 存储与事实抽取</div></div><div class="info-2"><div class="info-item-1">【Java AI】Spring AI 结构化记忆深度实战：ChatMemory、JDBC 存储与事实抽取前言：聊天记录不等于记忆用 Spring AI 写第一个对话 Agent 时，几乎所有人都会这么干： 123ChatClient.builder(chatModel)    .defaultAdvisors(new MessageChatMemoryAdvisor(chatMemory))    .build();  跑起来很爽，多轮对话能记住上下文了。上线两周后问题来了：  用户说”我上周说过我偏好顺丰”，Agent 完全没印象——因为窗口只有 20 条消息，早就滚出去了； 用户改了收货地址，Agent 还在用旧的——因为历史里两条地址都在，模型随机挑了一条； 一个会话聊到 80 轮，每轮 prompt 都带 3 万 token，账单直接翻三倍； 多租户环境下，偶尔出现 A 租户看到 B 租户历史——conversationId 是从前端传上来的。  这些问题的共同点是：我们把”消息流水”当成了”记忆”。而真正的记忆系统需要回答四个问题——记什么、存哪里、怎么取、什么时候忘。...</div></div></div></a></div></div></div><div class="aside-content" id="aside-content"><div class="card-widget card-info text-center"><div class="avatar-img"><img src="/img/butterfly-icon.png" onerror="this.onerror=null;this.src='/img/friend_404.gif'" alt="avatar"/></div><div class="author-info-name">东哥</div><div class="author-info-description">Java、SpringBoot、后端技术分享</div><div class="site-data"><a href="/archives/"><div class="headline">文章</div><div class="length-num">1027</div></a><a href="/tags/"><div class="headline">标签</div><div class="length-num">1115</div></a><a href="/categories/"><div class="headline">分类</div><div class="length-num">257</div></a></div><a id="card-info-btn" target="_blank" rel="noopener" href="https://github.com/jiweidong"><i class="fab fa-github"></i><span>关注我</span></a><div class="card-info-social-icons"><a class="social-icon" href="https://github.com/jiweidong" target="_blank" title="GitHub"><i class="fab fa-github" style="color: #24292e;"></i></a></div></div><div class="card-widget card-announcement"><div class="item-headline"><i class="fas fa-bullhorn fa-shake"></i><span>公告</span></div><div class="announcement_content">欢迎来到我的博客！分享技术和生活。</div></div><div class="sticky_layout"><div class="card-widget" id="card-toc"><div class="item-headline"><i class="fas fa-stream"></i><span>目录</span><span class="toc-percentage"></span></div><div class="toc-content"><ol class="toc"><li class="toc-item toc-level-1"><a class="toc-link" href="#%E3%80%90Java-AI%E3%80%91%E6%9C%89%E7%8A%B6%E6%80%81%E5%AF%B9%E8%AF%9D%E6%9C%8D%E5%8A%A1%E7%9A%84%E4%BC%9A%E8%AF%9D%E4%BA%B2%E5%92%8C%E4%B8%8E%E8%B7%AF%E7%94%B1%E6%B7%B1%E5%BA%A6%E5%AE%9E%E6%88%98"><span class="toc-number">1.</span> <span class="toc-text">【Java AI】有状态对话服务的会话亲和与路由深度实战</span></a><ol class="toc-child"><li class="toc-item toc-level-2"><a class="toc-link" href="#%E5%89%8D%E8%A8%80"><span class="toc-number">1.1.</span> <span class="toc-text">前言</span></a></li><li class="toc-item toc-level-2"><a class="toc-link" href="#%E4%B8%80%E3%80%81%E5%85%88%E5%88%86%E6%B8%85%EF%BC%9A%E5%93%AA%E4%BA%9B%E7%8A%B6%E6%80%81%E5%BF%85%E9%A1%BB%E4%BA%B2%E5%92%8C%EF%BC%8C%E5%93%AA%E4%BA%9B%E4%B8%8D%E5%BF%85"><span class="toc-number">1.2.</span> <span class="toc-text">一、先分清：哪些状态必须亲和，哪些不必</span></a></li><li class="toc-item toc-level-2"><a class="toc-link" href="#%E4%BA%8C%E3%80%81%E8%B7%AF%E7%94%B1%E7%AD%96%E7%95%A5%EF%BC%9A%E4%BB%8E%E8%BD%AE%E8%AF%A2%E5%88%B0-cache-aware"><span class="toc-number">1.3.</span> <span class="toc-text">二、路由策略：从轮询到 cache-aware</span></a><ol class="toc-child"><li class="toc-item toc-level-3"><a class="toc-link" href="#2-1-%E5%9B%9B%E7%A7%8D%E7%AD%96%E7%95%A5%E5%AF%B9%E6%AF%94"><span class="toc-number">1.3.1.</span> <span class="toc-text">2.1 四种策略对比</span></a></li><li class="toc-item toc-level-3"><a class="toc-link" href="#2-2-%E4%B8%BA%E4%BB%80%E4%B9%88%E2%80%9D%E8%BD%AE%E8%AF%A2-%E5%89%8D%E7%BC%80%E7%BC%93%E5%AD%98%E2%80%9D%E6%98%AF%E6%B5%AA%E8%B4%B9%E9%92%B1"><span class="toc-number">1.3.2.</span> <span class="toc-text">2.2 为什么”轮询 + 前缀缓存”是浪费钱</span></a></li><li class="toc-item toc-level-3"><a class="toc-link" href="#2-3-%E4%B8%80%E8%87%B4%E6%80%A7%E5%93%88%E5%B8%8C%E7%9A%84%E5%AE%9E%E7%8E%B0"><span class="toc-number">1.3.3.</span> <span class="toc-text">2.3 一致性哈希的实现</span></a></li><li class="toc-item toc-level-3"><a class="toc-link" href="#2-4-%E8%B7%AF%E7%94%B1%E8%A1%A8%EF%BC%9A%E4%B8%80%E8%87%B4%E6%80%A7%E5%93%88%E5%B8%8C%E8%A7%A3%E5%86%B3%E4%B8%8D%E4%BA%86%E2%80%9D%E8%BF%81%E7%A7%BB%E2%80%9D"><span class="toc-number">1.3.4.</span> <span class="toc-text">2.4 路由表：一致性哈希解决不了”迁移”</span></a></li></ol></li><li class="toc-item toc-level-2"><a class="toc-link" href="#%E4%B8%89%E3%80%81Spring-Cloud-Gateway-%E8%90%BD%E5%9C%B0"><span class="toc-number">1.4.</span> <span class="toc-text">三、Spring Cloud Gateway 落地</span></a><ol class="toc-child"><li class="toc-item toc-level-3"><a class="toc-link" href="#3-1-%E8%87%AA%E5%AE%9A%E4%B9%89%E8%B7%AF%E7%94%B1-Filter"><span class="toc-number">1.4.1.</span> <span class="toc-text">3.1 自定义路由 Filter</span></a></li><li class="toc-item toc-level-3"><a class="toc-link" href="#3-2-SSE-%E7%9A%84%E5%9D%91%EF%BC%9AFilter-%E9%87%8C%E4%B8%8D%E8%83%BD%E7%BC%93%E5%86%B2"><span class="toc-number">1.4.2.</span> <span class="toc-text">3.2 SSE 的坑：Filter 里不能缓冲</span></a></li></ol></li><li class="toc-item toc-level-2"><a class="toc-link" href="#%E5%9B%9B%E3%80%81%E9%95%BF%E8%BF%9E%E6%8E%A5%E7%9A%84%E4%BC%98%E9%9B%85%E6%91%98%E6%B5%81"><span class="toc-number">1.5.</span> <span class="toc-text">四、长连接的优雅摘流</span></a><ol class="toc-child"><li class="toc-item toc-level-3"><a class="toc-link" href="#4-1-%E4%B8%BA%E4%BB%80%E4%B9%88%E4%B8%8D%E8%83%BD%E7%9B%B4%E6%8E%A5%E6%91%98"><span class="toc-number">1.5.1.</span> <span class="toc-text">4.1 为什么不能直接摘</span></a></li><li class="toc-item toc-level-3"><a class="toc-link" href="#4-2-%E4%B8%89%E9%98%B6%E6%AE%B5%E6%91%98%E6%B5%81"><span class="toc-number">1.5.2.</span> <span class="toc-text">4.2 三阶段摘流</span></a></li><li class="toc-item toc-level-3"><a class="toc-link" href="#4-3-%E7%94%A8%E8%99%9A%E6%8B%9F%E7%BA%BF%E7%A8%8B%E8%AE%A1%E6%95%B0%E5%99%A8%E8%80%8C%E4%B8%8D%E6%98%AF-AtomicInteger-%E7%8C%9C"><span class="toc-number">1.5.3.</span> <span class="toc-text">4.3 用虚拟线程计数器而不是 AtomicInteger 猜</span></a></li></ol></li><li class="toc-item toc-level-2"><a class="toc-link" href="#%E4%BA%94%E3%80%81%E6%8C%87%E6%A0%87%EF%BC%9A%E8%AF%81%E6%98%8E%E4%BA%B2%E5%92%8C%E2%80%9D%E5%80%BC%E8%BF%99%E4%B8%AA%E9%92%B1%E2%80%9D"><span class="toc-number">1.6.</span> <span class="toc-text">五、指标：证明亲和”值这个钱”</span></a></li><li class="toc-item toc-level-2"><a class="toc-link" href="#%E5%85%AD%E3%80%81%E7%94%9F%E4%BA%A7%E8%B8%A9%E5%9D%91"><span class="toc-number">1.7.</span> <span class="toc-text">六、生产踩坑</span></a></li><li class="toc-item toc-level-2"><a class="toc-link" href="#%E4%B8%83%E3%80%81%E9%9D%A2%E8%AF%95%E8%BF%BD%E9%97%AE"><span class="toc-number">1.8.</span> <span class="toc-text">七、面试追问</span></a></li><li class="toc-item toc-level-2"><a class="toc-link" href="#%E6%80%BB%E7%BB%93"><span class="toc-number">1.9.</span> <span class="toc-text">总结</span></a></li></ol></li></ol></div></div><div class="card-widget card-recent-post"><div class="item-headline"><i class="fas fa-history"></i><span>最新文章</span></div><div class="aside-list"><div class="aside-list-item no-cover"><div class="content"><a class="title" href="/2026/12/05/few-shot-example-selection-dynamic-prompt-deep-dive/" title="【AI 工程化】Few-shot 示例选择深度解析：动态检索、顺序偏差与 Token 预算分配">【AI 工程化】Few-shot 示例选择深度解析：动态检索、顺序偏差与 Token 预算分配</a><time datetime="2026-12-05T00:40:00.000Z" title="发表于 2026-12-05 08:40:00">2026-12-05</time></div></div><div class="aside-list-item no-cover"><div class="content"><a class="title" href="/2026/12/05/java-mcp-sampling-elicitation-resources-deep-practice/" title="【Java AI】MCP 反向通道深度实战：Sampling、Elicitation、Progress 与 Resources 订阅的 Java 落地">【Java AI】MCP 反向通道深度实战：Sampling、Elicitation、Progress 与 Resources 订阅的 Java 落地</a><time datetime="2026-12-05T00:30:00.000Z" title="发表于 2026-12-05 08:30:00">2026-12-05</time></div></div><div class="aside-list-item no-cover"><div class="content"><a class="title" href="/2026/12/05/linux-cpu-affinity-cpuset-irq-isolation-deep-dive/" title="【性能调优】CPU 亲和性、cpuset 与中断隔离深度解析：从 taskset 到 Java 线程绑核">【性能调优】CPU 亲和性、cpuset 与中断隔离深度解析：从 taskset 到 Java 线程绑核</a><time datetime="2026-12-05T00:20:00.000Z" title="发表于 2026-12-05 08:20:00">2026-12-05</time></div></div><div class="aside-list-item no-cover"><div class="content"><a class="title" href="/2026/12/05/kubernetes-resourcequota-limitrange-governance-deep-practice/" title="【云原生】ResourceQuota 与 LimitRange 深度实战：配额、默认值注入与多租户容量治理">【云原生】ResourceQuota 与 LimitRange 深度实战：配额、默认值注入与多租户容量治理</a><time datetime="2026-12-05T00:10:00.000Z" title="发表于 2026-12-05 08:10:00">2026-12-05</time></div></div><div class="aside-list-item no-cover"><div class="content"><a class="title" href="/2026/12/05/postgresql-wal-checkpoint-full-page-writes-deep-dive/" title="【PostgreSQL 深挖】WAL、Checkpoint 与全页写深度解析：一条 UPDATE 为什么写了 5 倍的数据">【PostgreSQL 深挖】WAL、Checkpoint 与全页写深度解析：一条 UPDATE 为什么写了 5 倍的数据</a><time datetime="2026-12-05T00:00:00.000Z" title="发表于 2026-12-05 08:00:00">2026-12-05</time></div></div></div></div></div></div></main><footer id="footer"><div class="footer-other"><div class="footer-copyright"><span class="copyright">&copy;&nbsp;2025 - 2026 By 东哥</span></div><div class="footer_custom_text"><div style="line-height: 1.8;">
+  <span>❤️ 分享Java、SpringBoot、后端技术</span><br>
+  <span><a href="https://github.com/jiweidong/" target="_blank" rel="noopener">京ICP备2026000001号</a></span><br>
+  <span><a href="https://github.com/jiweidong" target="_blank" rel="noopener">GitHub</a> | 
+  <a href="/sitemap.xml" target="_blank">站点地图</a></span>
+</div>
+</div></div></footer></div><div id="rightside"><div id="rightside-config-hide"><button id="readmode" type="button" title="阅读模式"><i class="fas fa-book-open"></i></button><button id="darkmode" type="button" title="日间和夜间模式切换"><i class="fas fa-adjust"></i></button><button id="hide-aside-btn" type="button" title="单栏和双栏切换"><i class="fas fa-arrows-alt-h"></i></button></div><div id="rightside-config-show"><button id="rightside-config" type="button" title="设置"><i class="fas fa-cog fa-spin"></i></button><button class="close" id="mobile-toc-button" type="button" title="目录"><i class="fas fa-list-ul"></i></button><button id="go-up" type="button" title="回到顶部"><span class="scroll-percent"></span><i class="fas fa-arrow-up"></i></button></div></div><div><script src="/js/utils.js?v=5.6.1"></script><script src="/js/main.js?v=5.6.1"></script><div class="js-pjax"></div><script async data-pjax src="//busuanzi.ibruce.info/busuanzi/2.3/busuanzi.pure.mini.js"></script></div></body></html>

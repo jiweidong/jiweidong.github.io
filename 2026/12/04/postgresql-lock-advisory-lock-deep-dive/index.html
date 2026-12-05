@@ -1,0 +1,530 @@
+<!DOCTYPE html><html lang="zh-CN" data-theme="light"><head><meta charset="UTF-8"><meta http-equiv="X-UA-Compatible" content="IE=edge"><meta name="viewport" content="width=device-width, initial-scale=1.0,viewport-fit=cover"><title>【PostgreSQL 深挖】锁体系与 advisory lock 深度解析：从 tuple 行锁、死锁检测到分布式互斥落地 | 东哥的技术博客</title><meta name="author" content="东哥"><meta name="copyright" content="东哥"><meta name="format-detection" content="telephone=no"><meta name="theme-color" content="#ffffff"><meta name="description" content="【PostgreSQL 深挖】锁体系与 advisory lock 深度解析前言从 MySQL 转 PostgreSQL 的工程师，第一个被”打脸”的地方往往就是锁。 在 MySQL InnoDB 里，行锁是锁在索引记录上的内存结构，我们可以从 information_schema.innodb_trx、performance_schema.data_locks 里把锁一条条列出来；而在 Post">
+<meta property="og:type" content="article">
+<meta property="og:title" content="【PostgreSQL 深挖】锁体系与 advisory lock 深度解析：从 tuple 行锁、死锁检测到分布式互斥落地">
+<meta property="og:url" content="https://jiweidong.github.io/2026/12/04/postgresql-lock-advisory-lock-deep-dive/index.html">
+<meta property="og:site_name" content="东哥的技术博客">
+<meta property="og:description" content="【PostgreSQL 深挖】锁体系与 advisory lock 深度解析前言从 MySQL 转 PostgreSQL 的工程师，第一个被”打脸”的地方往往就是锁。 在 MySQL InnoDB 里，行锁是锁在索引记录上的内存结构，我们可以从 information_schema.innodb_trx、performance_schema.data_locks 里把锁一条条列出来；而在 Post">
+<meta property="og:locale" content="zh_CN">
+<meta property="og:image" content="https://jiweidong.github.io/img/butterfly-icon.png">
+<meta property="article:published_time" content="2026-12-04T00:00:00.000Z">
+<meta property="article:modified_time" content="2026-12-04T00:03:22.144Z">
+<meta property="article:author" content="东哥">
+<meta property="article:tag" content="PostgreSQL">
+<meta property="article:tag" content="数据库">
+<meta property="article:tag" content="锁">
+<meta property="article:tag" content="面试">
+<meta name="twitter:card" content="summary">
+<meta name="twitter:image" content="https://jiweidong.github.io/img/butterfly-icon.png"><script type="application/ld+json">{
+  "@context": "https://schema.org",
+  "@type": "BlogPosting",
+  "headline": "【PostgreSQL 深挖】锁体系与 advisory lock 深度解析：从 tuple 行锁、死锁检测到分布式互斥落地",
+  "url": "https://jiweidong.github.io/2026/12/04/postgresql-lock-advisory-lock-deep-dive/",
+  "image": "https://jiweidong.github.io/img/butterfly-icon.png",
+  "datePublished": "2026-12-04T00:00:00.000Z",
+  "dateModified": "2026-12-04T00:03:22.144Z",
+  "author": [
+    {
+      "@type": "Person",
+      "name": "东哥",
+      "url": "https://jiweidong.github.io"
+    }
+  ]
+}</script><link rel="shortcut icon" href="/img/favicon.png"><link rel="canonical" href="https://jiweidong.github.io/2026/12/04/postgresql-lock-advisory-lock-deep-dive/index.html"><link rel="preconnect" href="//cdn.jsdelivr.net"/><link rel="preconnect" href="//busuanzi.ibruce.info"/><link rel="stylesheet" href="/css/index.css?v=5.6.1"><link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/@fortawesome/fontawesome-free@7.3.1/css/all.min.css"><script>
+    (() => {
+      
+    const saveToLocal = {
+      set: (key, value, ttl) => {
+        const data = { value }
+
+        if (ttl != null) {
+          data.expiry = Date.now() + ttl * 86400000
+        }
+
+        localStorage.setItem(key, JSON.stringify(data))
+      },
+      get: key => {
+        const itemStr = localStorage.getItem(key)
+        if (!itemStr) return
+
+        try {
+          const data = JSON.parse(itemStr)
+
+          if (data.expiry && Date.now() > data.expiry) {
+            localStorage.removeItem(key)
+            return
+          }
+
+          return data.value
+        } catch {
+          localStorage.removeItem(key)
+        }
+      }
+    }
+
+    const scriptCache = new Map()
+    const cssCache = new Map()
+    window.btf = {
+      saveToLocal,
+      getScript: (url, attr = {}) => {
+        if (scriptCache.has(url)) {
+          return scriptCache.get(url)
+        }
+
+        const promise = new Promise((resolve, reject) => {
+          const script = document.createElement('script')
+
+          script.src = url
+          script.async = true
+
+          for (const key in attr) {
+            script.setAttribute(key, attr[key])
+          }
+
+          script.onload = resolve
+          script.onerror = reject
+
+          document.head.appendChild(script)
+        })
+
+        scriptCache.set(url, promise)
+
+        return promise
+      },
+      getCSS: (url, id) => {
+        if (cssCache.has(url)) {
+          return cssCache.get(url)
+        }
+
+        const promise = new Promise((resolve, reject) => {
+          const link = document.createElement('link')
+
+          link.rel = 'stylesheet'
+          link.href = url
+
+          if (id) {
+            link.id = id
+          }
+
+          link.onload = resolve
+          link.onerror = reject
+
+          document.head.appendChild(link)
+        })
+
+        cssCache.set(url, promise)
+
+        return promise
+      },
+      addGlobalFn: (key, fn, name = false, parent = window) => {
+        if (!false && key.startsWith('pjax')) return
+        const globalFn = parent.globalFn || {}
+        globalFn[key] = globalFn[key] || {}
+        globalFn[key][name || Object.keys(globalFn[key]).length] = fn
+        parent.globalFn = globalFn
+      }
+    }
+  
+      
+      const metaThemeColor = document.querySelector('meta[name="theme-color"]')
+      const activateDarkMode = () => {
+        document.documentElement.dataset.theme = 'dark'
+        if (metaThemeColor !== null) {
+          metaThemeColor.setAttribute('content', '#0d0d0d')
+        }
+      }
+      const activateLightMode = () => {
+        document.documentElement.dataset.theme = 'light'
+        if (metaThemeColor !== null) {
+          metaThemeColor.setAttribute('content', '#ffffff')
+        }
+      }
+
+      btf.activateDarkMode = activateDarkMode
+      btf.activateLightMode = activateLightMode
+
+      const theme = saveToLocal.get('theme')
+    
+          theme === 'dark' ? activateDarkMode() : theme === 'light' ? activateLightMode() : null
+        
+      
+      const asideStatus = saveToLocal.get('aside-status')
+      if (asideStatus !== undefined) {
+        document.documentElement.classList.toggle('hide-aside', asideStatus === 'hide')
+      }
+    
+      
+    const detectApple = () => {
+      if (/iPad|iPhone|iPod|Macintosh/.test(navigator.userAgent)) {
+        document.documentElement.classList.add('apple')
+      }
+    }
+    detectApple()
+  
+    })()
+  </script><script>const GLOBAL_CONFIG = {
+  root: '/',
+  algolia: undefined,
+  localSearch: undefined,
+  translate: undefined,
+  highlight: {"plugin":"highlight.js","highlightCopy":true,"highlightLang":true,"highlightHeightLimit":false,"highlightFullpage":false,"highlightMacStyle":false},
+  copy: {
+    success: '复制成功',
+    error: '复制失败',
+    noSupport: '浏览器不支持'
+  },
+  relativeDate: {
+    homepage: false,
+    post: false
+  },
+  runtime: '',
+  dateSuffix: {
+    just: '刚刚',
+    min: '分钟前',
+    hour: '小时前',
+    day: '天前',
+    month: '个月前'
+  },
+  copyright: undefined,
+  lightbox: 'null',
+  Snackbar: undefined,
+  infinitegrid: {
+    js: 'https://cdn.jsdelivr.net/npm/@egjs/infinitegrid@4.13.0/dist/infinitegrid.min.js',
+    buttonText: '加载更多'
+  },
+  isPhotoFigcaption: false,
+  islazyloadPlugin: false,
+  isAnchor: false,
+  percent: {
+    toc: true,
+    rightside: false,
+  },
+  autoDarkmode: false
+}</script><script id="config-diff">var GLOBAL_CONFIG_SITE = {
+  title: '【PostgreSQL 深挖】锁体系与 advisory lock 深度解析：从 tuple 行锁、死锁检测到分布式互斥落地',
+  isHighlightShrink: false,
+  isToc: true,
+  pageType: 'post'
+}</script><link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/font-awesome/6.0.0-beta3/css/all.min.css"><meta name="generator" content="Hexo 8.1.2"></head><body><div id="sidebar"><div id="menu-mask"></div><div id="sidebar-menus"><div class="avatar-img text-center"><img src="/img/butterfly-icon.png" onerror="this.onerror=null;this.src='/img/friend_404.gif'" alt="avatar"/></div><div class="site-data text-center"><a href="/archives/"><div class="headline">文章</div><div class="length-num">1027</div></a><a href="/tags/"><div class="headline">标签</div><div class="length-num">1115</div></a><a href="/categories/"><div class="headline">分类</div><div class="length-num">257</div></a></div><div class="menus_items"><div class="menus_item"><a class="site-page" href="/"><i class="fa-fw fas fa-home"></i><span> 首页</span></a></div><div class="menus_item"><a class="site-page" href="/archives/"><i class="fa-fw fas fa-archive"></i><span> 归档</span></a></div><div class="menus_item"><a class="site-page" href="/categories/"><i class="fa-fw fas fa-folder-open"></i><span> 分类</span></a></div><div class="menus_item"><a class="site-page" href="/tags/"><i class="fa-fw fas fa-tags"></i><span> 标签</span></a></div><div class="menus_item"><a class="site-page" href="/about/"><i class="fa-fw fas fa-heart"></i><span> 关于</span></a></div></div></div></div><div class="post" id="body-wrap"><header class="post-bg" id="page-header"><nav id="nav"><span id="blog-info"><a class="nav-site-title" href="/"><span class="site-name">东哥的技术博客</span></a><a class="nav-page-title" href="/"><span class="site-name">【PostgreSQL 深挖】锁体系与 advisory lock 深度解析：从 tuple 行锁、死锁检测到分布式互斥落地</span><span class="site-name"><i class="fa-solid fa-circle-arrow-left"></i><span>  返回首页</span></span></a></span><div id="menus"><div class="menus_items"><div class="menus_item"><a class="site-page" href="/"><i class="fa-fw fas fa-home"></i><span> 首页</span></a></div><div class="menus_item"><a class="site-page" href="/archives/"><i class="fa-fw fas fa-archive"></i><span> 归档</span></a></div><div class="menus_item"><a class="site-page" href="/categories/"><i class="fa-fw fas fa-folder-open"></i><span> 分类</span></a></div><div class="menus_item"><a class="site-page" href="/tags/"><i class="fa-fw fas fa-tags"></i><span> 标签</span></a></div><div class="menus_item"><a class="site-page" href="/about/"><i class="fa-fw fas fa-heart"></i><span> 关于</span></a></div></div><div id="toggle-menu"><span class="site-page"><i class="fas fa-bars fa-fw"></i></span></div></div></nav><div id="post-info"><h1 class="post-title">【PostgreSQL 深挖】锁体系与 advisory lock 深度解析：从 tuple 行锁、死锁检测到分布式互斥落地</h1><div id="post-meta"><div class="meta-firstline"><span class="post-meta-date"><i class="far fa-calendar-alt fa-fw post-meta-icon"></i><span class="post-meta-label">发表于</span><time class="post-meta-date-created" datetime="2026-12-04T00:00:00.000Z" title="发表于 2026-12-04 08:00:00">2026-12-04</time><span class="post-meta-separator">|</span><i class="fas fa-history fa-fw post-meta-icon"></i><span class="post-meta-label">更新于</span><time class="post-meta-date-updated" datetime="2026-12-04T00:03:22.144Z" title="更新于 2026-12-04 08:03:22">2026-12-04</time></span><span class="post-meta-categories"><span class="post-meta-separator">|</span><i class="fas fa-inbox fa-fw post-meta-icon"></i><a class="post-meta-categories" href="/categories/%E6%95%B0%E6%8D%AE%E5%BA%93/">数据库</a></span></div><div class="meta-secondline"><span class="post-meta-separator">|</span><span class="post-meta-pv-cv" id="" data-flag-title=""><i class="far fa-eye fa-fw post-meta-icon"></i><span class="post-meta-label">浏览量:</span><span id="busuanzi_value_page_pv"><i class="fa-solid fa-spinner fa-spin"></i></span></span></div></div></div></header><main class="layout" id="content-inner"><div id="post"><article class="container post-content" id="article-container"><h1 id="【PostgreSQL-深挖】锁体系与-advisory-lock-深度解析"><a href="#【PostgreSQL-深挖】锁体系与-advisory-lock-深度解析" class="headerlink" title="【PostgreSQL 深挖】锁体系与 advisory lock 深度解析"></a>【PostgreSQL 深挖】锁体系与 advisory lock 深度解析</h1><h2 id="前言"><a href="#前言" class="headerlink" title="前言"></a>前言</h2><p>从 MySQL 转 PostgreSQL 的工程师，第一个被”打脸”的地方往往就是锁。</p>
+<p>在 MySQL InnoDB 里，行锁是<strong>锁在索引记录上的内存结构</strong>，我们可以从 <code>information_schema.innodb_trx</code>、<code>performance_schema.data_locks</code> 里把锁一条条列出来；而在 PostgreSQL 里，你去查 <code>pg_locks</code>，会发现一个明明持有 <code>SELECT ... FOR UPDATE</code> 行锁的会话，<code>pg_locks</code> 里居然只有一条 <code>relation</code> 级锁 —— <strong>行锁根本不在锁表里</strong>。</p>
+<p>这不是 bug，而是两套存储引擎在 MVCC 实现上的根本差异带来的必然结果。理解这一点，才能理解 PG 的锁等待、死锁、以及 <code>advisory lock</code> 到底该怎么用。</p>
+<p>这篇文章讲四件事：</p>
+<ol>
+<li>PG 的锁对象分几层， heavyweight lock 与 tuple 级标记如何分工；</li>
+<li>行锁的四种模式（<code>FOR UPDATE</code> &#x2F; <code>FOR NO KEY UPDATE</code> &#x2F; <code>FOR SHARE</code> &#x2F; <code>FOR KEY SHARE</code>）分别防什么；</li>
+<li>死锁检测的机制、代价与规避手法；</li>
+<li><code>advisory lock</code> 的正确用法 —— 尤其是连接池场景下的经典陷阱，以及用它实现分布式互斥的完整 Java 代码。</li>
+</ol>
+<hr>
+<h2 id="一、PG-的锁分两层：heavyweight-与-tuple-标记"><a href="#一、PG-的锁分两层：heavyweight-与-tuple-标记" class="headerlink" title="一、PG 的锁分两层：heavyweight 与 tuple 标记"></a>一、PG 的锁分两层：heavyweight 与 tuple 标记</h2><h3 id="1-1-heavyweight-lock（重量级锁）"><a href="#1-1-heavyweight-lock（重量级锁）" class="headerlink" title="1.1 heavyweight lock（重量级锁）"></a>1.1 heavyweight lock（重量级锁）</h3><p>所有”表级”的东西都走 PostgreSQL 的常规锁管理器（regular lock manager），锁对象记录在共享内存的锁表里，可以通过 <code>pg_locks</code> 观察。八种表级锁模式：</p>
+<table>
+<thead>
+<tr>
+<th>模式</th>
+<th>缩写</th>
+<th>典型语句</th>
+<th>阻塞谁</th>
+</tr>
+</thead>
+<tbody><tr>
+<td>ACCESS SHARE</td>
+<td>AccessShareLock</td>
+<td>SELECT</td>
+<td>只阻塞 ACCESS EXCLUSIVE</td>
+</tr>
+<tr>
+<td>ROW SHARE</td>
+<td>RowShareLock</td>
+<td>SELECT FOR UPDATE&#x2F;SHARE</td>
+<td>阻塞 EXCLUSIVE &#x2F; ACCESS EXCLUSIVE</td>
+</tr>
+<tr>
+<td>ROW EXCLUSIVE</td>
+<td>RowExclusiveLock</td>
+<td>INSERT &#x2F; UPDATE &#x2F; DELETE</td>
+<td>阻塞 SHARE 及以上</td>
+</tr>
+<tr>
+<td>SHARE UPDATE EXCLUSIVE</td>
+<td>ShareUpdateExclusiveLock</td>
+<td>VACUUM、ANALYZE、CREATE INDEX CONCURRENTLY</td>
+<td>阻塞自身与更强</td>
+</tr>
+<tr>
+<td>SHARE</td>
+<td>ShareLock</td>
+<td>CREATE INDEX（非并发）</td>
+<td>阻塞 ROW EXCLUSIVE 及以上</td>
+</tr>
+<tr>
+<td>SHARE ROW EXCLUSIVE</td>
+<td>ShareRowExclusiveLock</td>
+<td>CREATE TRIGGER</td>
+<td>阻塞 ROW EXCLUSIVE 及以上</td>
+</tr>
+<tr>
+<td>EXCLUSIVE</td>
+<td>ExclusiveLock</td>
+<td>物化视图刷新等</td>
+<td>阻塞 ROW SHARE 及以上</td>
+</tr>
+<tr>
+<td>ACCESS EXCLUSIVE</td>
+<td>AccessExclusiveLock</td>
+<td>ALTER TABLE、DROP、TRUNCATE、LOCK TABLE</td>
+<td>阻塞一切，含 SELECT</td>
+</tr>
+</tbody></table>
+<p>记忆要点：<strong>DML 之间几乎不冲突</strong>（<code>ROW EXCLUSIVE</code> 与自身兼容），因为真正的行间互斥不在这一层；冲突主要发生在 DDL 与 DML 之间。这也解释了线上最常见的一类事故：一个 <code>ALTER TABLE ... ADD COLUMN DEFAULT</code> 拿不到 <code>ACCESS EXCLUSIVE</code>，排在它后面的所有 <code>SELECT</code> 全部排队 —— <strong>PG 的锁队列是严格 FIFO 的，后来的弱锁不能插队</strong>，于是小 DDL 演变成全表不可读。所以 DDL 必须配 <code>lock_timeout</code>。</p>
+<figure class="highlight sql"><table><tr><td class="gutter"><pre><span class="line">1</span><br><span class="line">2</span><br><span class="line">3</span><br></pre></td><td class="code"><pre><span class="line"><span class="keyword">SET</span> lock_timeout <span class="operator">=</span> <span class="string">&#x27;3s&#x27;</span>;</span><br><span class="line"><span class="keyword">SET</span> statement_timeout <span class="operator">=</span> <span class="string">&#x27;30s&#x27;</span>;</span><br><span class="line"><span class="keyword">ALTER TABLE</span> orders <span class="keyword">ADD</span> <span class="keyword">COLUMN</span> channel text;</span><br></pre></td></tr></table></figure>
+
+<h3 id="1-2-tuple-级标记（行锁）"><a href="#1-2-tuple-级标记（行锁）" class="headerlink" title="1.2 tuple 级标记（行锁）"></a>1.2 tuple 级标记（行锁）</h3><p>PG 的行锁<strong>不占锁表内存</strong>，而是写在行版本（tuple）的头部：</p>
+<ul>
+<li><code>xmax</code> 字段：原本用于标记”删除该行的事务”，被行锁复用时表示”持有锁的事务”；</li>
+<li><code>infomask</code> 里的 <code>HEAP_XMAX_LOCK_ONLY</code>：区分”这是锁，不是删除”；</li>
+<li>多事务同时加共享锁时，<code>xmax</code> 变成 <strong>MultiXact ID</strong>，指向 <code>pg_multixact</code> 里的成员列表。</li>
+</ul>
+<p>这就是为什么 <code>pg_locks</code> 看不到行锁，也是为什么 PG 的行锁<strong>不占内存、不怕千万行加锁</strong>，但会带来两个副作用：</p>
+<ol>
+<li><strong>行锁会写脏页</strong>。加锁要在 tuple 头上改 <code>xmax</code>，这是一次真实的页修改，产生 WAL 与脏页。所以”给 100 万行加锁”在 PG 里是重操作。</li>
+<li><strong>行锁与 VACUUM 相互影响</strong>。持锁事务如果很长，<code>xmax</code> 就一直挂着，该行无法被清理，膨胀加剧。</li>
+</ol>
+<h3 id="1-3-四种行锁模式"><a href="#1-3-四种行锁模式" class="headerlink" title="1.3 四种行锁模式"></a>1.3 四种行锁模式</h3><table>
+<thead>
+<tr>
+<th>语句</th>
+<th>锁模式</th>
+<th>阻塞</th>
+<th>被谁阻塞</th>
+</tr>
+</thead>
+<tbody><tr>
+<td><code>SELECT ... FOR UPDATE</code></td>
+<td>最强行锁</td>
+<td>其它三种全部</td>
+<td>全部</td>
+</tr>
+<tr>
+<td><code>SELECT ... FOR NO KEY UPDATE</code></td>
+<td>次强</td>
+<td><code>FOR UPDATE</code>、<code>FOR NO KEY UPDATE</code>、<code>FOR SHARE</code>、<code>FOR KEY SHARE</code></td>
+<td><code>FOR UPDATE</code></td>
+</tr>
+<tr>
+<td><code>SELECT ... FOR SHARE</code></td>
+<td>共享</td>
+<td><code>FOR UPDATE</code>、<code>FOR NO KEY UPDATE</code></td>
+<td>写锁</td>
+</tr>
+<tr>
+<td><code>SELECT ... FOR KEY SHARE</code></td>
+<td>最弱</td>
+<td>仅 <code>FOR UPDATE</code></td>
+<td><code>FOR UPDATE</code></td>
+</tr>
+</tbody></table>
+<p><code>FOR NO KEY UPDATE</code> 与 <code>FOR KEY SHARE</code> 的存在，是为了让<strong>不涉及主键&#x2F;唯一键的 UPDATE 不与外键检查互相阻塞</strong>：外键检查只需要 <code>FOR KEY SHARE</code>，而普通 <code>UPDATE</code> 只需要 <code>FOR NO KEY UPDATE</code>，二者兼容，于是”改余额”和”插入引用它的子表”可以并发。</p>
+<p>这是 PG 比 MySQL 更细的一处设计，面试时很值得讲。</p>
+<hr>
+<h2 id="二、锁等待与死锁检测"><a href="#二、锁等待与死锁检测" class="headerlink" title="二、锁等待与死锁检测"></a>二、锁等待与死锁检测</h2><h3 id="2-1-锁等待怎么看"><a href="#2-1-锁等待怎么看" class="headerlink" title="2.1 锁等待怎么看"></a>2.1 锁等待怎么看</h3><figure class="highlight sql"><table><tr><td class="gutter"><pre><span class="line">1</span><br><span class="line">2</span><br><span class="line">3</span><br><span class="line">4</span><br><span class="line">5</span><br><span class="line">6</span><br><span class="line">7</span><br><span class="line">8</span><br><span class="line">9</span><br><span class="line">10</span><br><span class="line">11</span><br><span class="line">12</span><br><span class="line">13</span><br><span class="line">14</span><br><span class="line">15</span><br><span class="line">16</span><br><span class="line">17</span><br><span class="line">18</span><br><span class="line">19</span><br></pre></td><td class="code"><pre><span class="line"><span class="comment">-- 谁在等谁（PG 9.6+ 有 wait_event）</span></span><br><span class="line"><span class="keyword">SELECT</span> pid,</span><br><span class="line">       wait_event_type,</span><br><span class="line">       wait_event,</span><br><span class="line">       state,</span><br><span class="line">       now() <span class="operator">-</span> query_start <span class="keyword">AS</span> dur,</span><br><span class="line">       <span class="keyword">left</span>(query, <span class="number">80</span>)     <span class="keyword">AS</span> q</span><br><span class="line"><span class="keyword">FROM</span> pg_stat_activity</span><br><span class="line"><span class="keyword">WHERE</span> wait_event_type <span class="operator">=</span> <span class="string">&#x27;Lock&#x27;</span></span><br><span class="line"><span class="keyword">ORDER</span> <span class="keyword">BY</span> dur <span class="keyword">DESC</span>;</span><br><span class="line"></span><br><span class="line"><span class="comment">-- 阻塞树：被谁挡住的</span></span><br><span class="line"><span class="keyword">SELECT</span> blocked.pid   <span class="keyword">AS</span> blocked_pid,</span><br><span class="line">       blocking.pid  <span class="keyword">AS</span> blocking_pid,</span><br><span class="line">       blocked.query <span class="keyword">AS</span> blocked_query</span><br><span class="line"><span class="keyword">FROM</span> pg_stat_activity blocked</span><br><span class="line"><span class="keyword">JOIN</span> <span class="keyword">LATERAL</span> <span class="built_in">unnest</span>(pg_blocking_pids(blocked.pid)) <span class="keyword">AS</span> b(pid) <span class="keyword">ON</span> <span class="literal">true</span></span><br><span class="line"><span class="keyword">JOIN</span> pg_stat_activity blocking <span class="keyword">ON</span> blocking.pid <span class="operator">=</span> b.pid</span><br><span class="line"><span class="keyword">WHERE</span> <span class="keyword">cardinality</span>(pg_blocking_pids(blocked.pid)) <span class="operator">&gt;</span> <span class="number">0</span>;</span><br></pre></td></tr></table></figure>
+
+<p><code>pg_blocking_pids()</code> 是排查 PG 锁问题的核心函数，比自己 join <code>pg_locks</code> 靠谱得多（它内部处理了软阻塞、并行 worker、prepared transaction 等边界）。</p>
+<p>打开 <code>log_lock_waits = on</code> 后，任何等待超过 <code>deadlock_timeout</code>（默认 1s）的锁都会在日志里留下”still waiting for …”，这是定位”偶发慢查询”最快的开关。</p>
+<h3 id="2-2-死锁检测"><a href="#2-2-死锁检测" class="headerlink" title="2.2 死锁检测"></a>2.2 死锁检测</h3><p>PG 的死锁处理不是”预防”，而是<strong>检测 + 回滚</strong>：</p>
+<ol>
+<li>一个会话申请锁超过 <code>deadlock_timeout</code>（默认 1s）仍未获得，就触发一次死锁检测；</li>
+<li>检测器从该进程出发做深度优先搜索，看是否能回到起点，最多遍历 <code>MaxBackends × 10</code> 条边；</li>
+<li>找到环 → 选一个牺牲者（通常是触发检测的那个），报 <code>ERROR: deadlock detected</code>，回滚其事务。</li>
+</ol>
+<p>日志长这样：</p>
+<figure class="highlight plaintext"><table><tr><td class="gutter"><pre><span class="line">1</span><br><span class="line">2</span><br><span class="line">3</span><br><span class="line">4</span><br></pre></td><td class="code"><pre><span class="line">ERROR:  deadlock detected</span><br><span class="line">DETAIL:  Process 12345 waits for ShareLock on transaction 678; blocked by process 12346.</span><br><span class="line">         Process 12346 waits for ShareLock on transaction 679; blocked by process 12345.</span><br><span class="line">HINT:  See server log for query details.</span><br></pre></td></tr></table></figure>
+
+<p>要理解两件事：</p>
+<ul>
+<li><strong><code>deadlock_timeout</code> 是”检测前的等待时间”，不是死锁判定的超时</strong>。调大它会让真死锁更晚被发现，调小它会增加无谓的检测开销（每次都要遍历等待图）。1s 是很好的默认值。</li>
+<li><strong>死锁是正常现象，不是故障</strong>。高并发下只要加锁顺序不一致就会发生。真正要做的是：统一加锁顺序、缩短事务、必要时用 <code>SKIP LOCKED</code> 把”竞争”变成”分流”。</li>
+</ul>
+<h3 id="2-3-队列消费的标准写法"><a href="#2-3-队列消费的标准写法" class="headerlink" title="2.3 队列消费的标准写法"></a>2.3 队列消费的标准写法</h3><figure class="highlight sql"><table><tr><td class="gutter"><pre><span class="line">1</span><br><span class="line">2</span><br><span class="line">3</span><br><span class="line">4</span><br><span class="line">5</span><br><span class="line">6</span><br><span class="line">7</span><br><span class="line">8</span><br><span class="line">9</span><br><span class="line">10</span><br><span class="line">11</span><br><span class="line">12</span><br><span class="line">13</span><br></pre></td><td class="code"><pre><span class="line"><span class="comment">-- 多消费者抢任务的正确姿势：不排队、不互相阻塞</span></span><br><span class="line"><span class="keyword">WITH</span> picked <span class="keyword">AS</span> (</span><br><span class="line">    <span class="keyword">SELECT</span> id <span class="keyword">FROM</span> job</span><br><span class="line">    <span class="keyword">WHERE</span> status <span class="operator">=</span> <span class="string">&#x27;PENDING&#x27;</span></span><br><span class="line">    <span class="keyword">ORDER</span> <span class="keyword">BY</span> id</span><br><span class="line">    <span class="keyword">FOR</span> <span class="keyword">UPDATE</span> <span class="keyword">SKIP</span> LOCKED</span><br><span class="line">    LIMIT <span class="number">50</span></span><br><span class="line">)</span><br><span class="line"><span class="keyword">UPDATE</span> job j</span><br><span class="line"><span class="keyword">SET</span> status <span class="operator">=</span> <span class="string">&#x27;RUNNING&#x27;</span>, started_at <span class="operator">=</span> now()</span><br><span class="line"><span class="keyword">FROM</span> picked p</span><br><span class="line"><span class="keyword">WHERE</span> j.id <span class="operator">=</span> p.id</span><br><span class="line">RETURNING j.id, j.payload;</span><br></pre></td></tr></table></figure>
+
+<p><code>SKIP LOCKED</code> 会让后来者直接跳过被锁行，实现”无锁竞争”的队列语义。没有它，100 个 worker 会在同一批行上排队，吞吐被锁等待吃掉。</p>
+<hr>
+<h2 id="三、advisory-lock：应用层互斥的正确用法"><a href="#三、advisory-lock：应用层互斥的正确用法" class="headerlink" title="三、advisory lock：应用层互斥的正确用法"></a>三、advisory lock：应用层互斥的正确用法</h2><h3 id="3-1-它是什么"><a href="#3-1-它是什么" class="headerlink" title="3.1 它是什么"></a>3.1 它是什么</h3><p><code>advisory lock</code> 是 PG 提供的”应用自定义锁”：数据库不知道你锁的是什么，只保证<strong>同一个 key 在同一时刻只被一个会话（或事务）持有</strong>。key 是一个 <code>bigint</code>，或者两个 <code>int4</code>。</p>
+<table>
+<thead>
+<tr>
+<th>函数</th>
+<th>作用域</th>
+<th>是否自动释放</th>
+</tr>
+</thead>
+<tbody><tr>
+<td><code>pg_advisory_lock(k)</code></td>
+<td>会话级</td>
+<td>连接断开才释放</td>
+</tr>
+<tr>
+<td><code>pg_advisory_unlock(k)</code></td>
+<td>释放会话级</td>
+<td>—</td>
+</tr>
+<tr>
+<td><code>pg_try_advisory_lock(k)</code></td>
+<td>会话级，非阻塞</td>
+<td>连接断开才释放</td>
+</tr>
+<tr>
+<td><code>pg_advisory_xact_lock(k)</code></td>
+<td>事务级</td>
+<td>事务结束自动释放 ✅</td>
+</tr>
+<tr>
+<td><code>pg_try_advisory_xact_lock(k)</code></td>
+<td>事务级，非阻塞</td>
+<td>事务结束自动释放 ✅</td>
+</tr>
+</tbody></table>
+<h3 id="3-2-连接池陷阱（必须记住）"><a href="#3-2-连接池陷阱（必须记住）" class="headerlink" title="3.2 连接池陷阱（必须记住）"></a>3.2 连接池陷阱（必须记住）</h3><p>会话级 advisory lock <strong>绑定的是物理连接，不是请求</strong>。在 HikariCP 里，如果你写了：</p>
+<figure class="highlight java"><table><tr><td class="gutter"><pre><span class="line">1</span><br><span class="line">2</span><br><span class="line">3</span><br><span class="line">4</span><br></pre></td><td class="code"><pre><span class="line"><span class="comment">// ❌ 危险写法</span></span><br><span class="line">jdbcTemplate.execute(<span class="string">&quot;SELECT pg_advisory_lock(12345)&quot;</span>);</span><br><span class="line">doSomething();</span><br><span class="line">jdbcTemplate.execute(<span class="string">&quot;SELECT pg_advisory_unlock(12345)&quot;</span>);</span><br></pre></td></tr></table></figure>
+
+<p>只要 <code>doSomething()</code> 抛异常、或者代码走了 <code>finally</code> 之外的路径、或者连接被 <code>evict</code>，锁就永远留在那条连接上。更糟的是：连接归还池后<strong>下一个请求拿到这条连接</strong>，它莫名持有一个锁，而其它节点永远抢不到 —— 现象是”服务重启几天后，定时任务突然只在某台机器上不执行”。</p>
+<p>正确做法有两条：</p>
+<p><strong>优先用事务级锁</strong>，让事务边界负责释放：</p>
+<figure class="highlight java"><table><tr><td class="gutter"><pre><span class="line">1</span><br><span class="line">2</span><br><span class="line">3</span><br><span class="line">4</span><br><span class="line">5</span><br><span class="line">6</span><br><span class="line">7</span><br><span class="line">8</span><br><span class="line">9</span><br></pre></td><td class="code"><pre><span class="line"><span class="meta">@Transactional</span></span><br><span class="line"><span class="keyword">public</span> <span class="keyword">void</span> <span class="title function_">runOnce</span><span class="params">()</span> &#123;</span><br><span class="line">    <span class="type">Boolean</span> <span class="variable">got</span> <span class="operator">=</span> jdbcTemplate.queryForObject(</span><br><span class="line">        <span class="string">&quot;SELECT pg_try_advisory_xact_lock(?)&quot;</span>, Boolean.class, LOCK_KEY);</span><br><span class="line">    <span class="keyword">if</span> (!Boolean.TRUE.equals(got)) &#123;</span><br><span class="line">        <span class="keyword">return</span>; <span class="comment">// 别人在跑，直接退出</span></span><br><span class="line">    &#125;</span><br><span class="line">    <span class="comment">// ... 业务逻辑，与锁同生共死</span></span><br><span class="line">&#125;</span><br></pre></td></tr></table></figure>
+
+<p><strong>必须用会话级锁时</strong>，用 <code>try/finally</code> 且<strong>确保解锁与加锁走同一条连接</strong>（<code>Connection</code> 级别操作，不要用模板方法分别取连接）。同时给锁加”租约”字段，避免进程被 kill -9 后锁挂到连接超时才释放。</p>
+<h3 id="3-3-分布式互斥的完整实现"><a href="#3-3-分布式互斥的完整实现" class="headerlink" title="3.3 分布式互斥的完整实现"></a>3.3 分布式互斥的完整实现</h3><p>很多团队用 Redis 做分布式锁，但<strong>当你的业务数据本来就在 PG 里</strong>时，用 advisory lock 有独特优势：锁和业务数据在同一个事务里提交，天然没有”锁成功但业务失败”的不一致窗口，也少一个中间件依赖。</p>
+<figure class="highlight java"><table><tr><td class="gutter"><pre><span class="line">1</span><br><span class="line">2</span><br><span class="line">3</span><br><span class="line">4</span><br><span class="line">5</span><br><span class="line">6</span><br><span class="line">7</span><br><span class="line">8</span><br><span class="line">9</span><br><span class="line">10</span><br><span class="line">11</span><br><span class="line">12</span><br><span class="line">13</span><br><span class="line">14</span><br><span class="line">15</span><br><span class="line">16</span><br><span class="line">17</span><br><span class="line">18</span><br><span class="line">19</span><br><span class="line">20</span><br><span class="line">21</span><br><span class="line">22</span><br><span class="line">23</span><br><span class="line">24</span><br><span class="line">25</span><br><span class="line">26</span><br><span class="line">27</span><br><span class="line">28</span><br><span class="line">29</span><br><span class="line">30</span><br><span class="line">31</span><br><span class="line">32</span><br><span class="line">33</span><br><span class="line">34</span><br><span class="line">35</span><br><span class="line">36</span><br><span class="line">37</span><br><span class="line">38</span><br><span class="line">39</span><br><span class="line">40</span><br><span class="line">41</span><br><span class="line">42</span><br><span class="line">43</span><br><span class="line">44</span><br><span class="line">45</span><br><span class="line">46</span><br><span class="line">47</span><br><span class="line">48</span><br><span class="line">49</span><br><span class="line">50</span><br><span class="line">51</span><br><span class="line">52</span><br><span class="line">53</span><br><span class="line">54</span><br><span class="line">55</span><br><span class="line">56</span><br><span class="line">57</span><br></pre></td><td class="code"><pre><span class="line"><span class="meta">@Component</span></span><br><span class="line"><span class="keyword">public</span> <span class="keyword">class</span> <span class="title class_">PgMutex</span> &#123;</span><br><span class="line"></span><br><span class="line">    <span class="keyword">private</span> <span class="keyword">final</span> JdbcTemplate jdbc;</span><br><span class="line">    <span class="comment">/** 锁表：key -&gt; 持有者 + 到期时间，用于处理进程被 kill 的场景 */</span></span><br><span class="line">    <span class="keyword">private</span> <span class="keyword">final</span> <span class="type">Duration</span> <span class="variable">lease</span> <span class="operator">=</span> Duration.ofMinutes(<span class="number">5</span>);</span><br><span class="line"></span><br><span class="line">    <span class="keyword">public</span> <span class="title function_">PgMutex</span><span class="params">(JdbcTemplate jdbc)</span> &#123;</span><br><span class="line">        <span class="built_in">this</span>.jdbc = jdbc;</span><br><span class="line">    &#125;</span><br><span class="line"></span><br><span class="line">    <span class="comment">/**</span></span><br><span class="line"><span class="comment">     * 尝试获取互斥锁。key 建议用 (业务名, 分片号) 两段式，避免全局热点。</span></span><br><span class="line"><span class="comment">     */</span></span><br><span class="line">    <span class="keyword">public</span> <span class="type">boolean</span> <span class="title function_">tryLock</span><span class="params">(String biz, <span class="type">long</span> shard, String owner)</span> &#123;</span><br><span class="line">        <span class="type">Long</span> <span class="variable">key</span> <span class="operator">=</span> lockKey(biz, shard);</span><br><span class="line">        <span class="keyword">return</span> jdbc.execute((ConnectionCallback&lt;Boolean&gt;) con -&gt; &#123;</span><br><span class="line">            <span class="type">boolean</span> <span class="variable">autoCommit</span> <span class="operator">=</span> con.getAutoCommit();</span><br><span class="line">            con.setAutoCommit(<span class="literal">false</span>);          <span class="comment">// 手动控制事务边界</span></span><br><span class="line">            <span class="keyword">try</span> (<span class="type">PreparedStatement</span> <span class="variable">ps</span> <span class="operator">=</span> con.prepareStatement(</span><br><span class="line">                    <span class="string">&quot;SELECT pg_try_advisory_xact_lock(?)&quot;</span>)) &#123;</span><br><span class="line">                ps.setLong(<span class="number">1</span>, key);</span><br><span class="line">                <span class="keyword">try</span> (<span class="type">ResultSet</span> <span class="variable">rs</span> <span class="operator">=</span> ps.executeQuery()) &#123;</span><br><span class="line">                    rs.next();</span><br><span class="line">                    <span class="keyword">if</span> (!rs.getBoolean(<span class="number">1</span>)) &#123;</span><br><span class="line">                        con.rollback();</span><br><span class="line">                        <span class="keyword">return</span> <span class="literal">false</span>;</span><br><span class="line">                    &#125;</span><br><span class="line">                &#125;</span><br><span class="line">                <span class="comment">// 拿到锁后写入租约记录（同一事务，保证原子）</span></span><br><span class="line">                <span class="keyword">try</span> (<span class="type">PreparedStatement</span> <span class="variable">up</span> <span class="operator">=</span> con.prepareStatement(</span><br><span class="line">                        <span class="string">&quot;INSERT INTO mutex_lease(lock_key, owner, expire_at) &quot;</span> +</span><br><span class="line">                        <span class="string">&quot;VALUES (?,?, now() + ?::interval) &quot;</span> +</span><br><span class="line">                        <span class="string">&quot;ON CONFLICT (lock_key) DO UPDATE &quot;</span> +</span><br><span class="line">                        <span class="string">&quot;SET owner = excluded.owner, expire_at = excluded.expire_at&quot;</span>)) &#123;</span><br><span class="line">                    up.setLong(<span class="number">1</span>, key);</span><br><span class="line">                    up.setString(<span class="number">2</span>, owner);</span><br><span class="line">                    up.setString(<span class="number">3</span>, lease.toSeconds() + <span class="string">&quot; seconds&quot;</span>);</span><br><span class="line">                    up.executeUpdate();</span><br><span class="line">                &#125;</span><br><span class="line">                con.commit();</span><br><span class="line">                <span class="keyword">return</span> <span class="literal">true</span>;</span><br><span class="line">            &#125; <span class="keyword">catch</span> (SQLException e) &#123;</span><br><span class="line">                con.rollback();</span><br><span class="line">                <span class="keyword">throw</span> e;</span><br><span class="line">            &#125; <span class="keyword">finally</span> &#123;</span><br><span class="line">                con.setAutoCommit(autoCommit);</span><br><span class="line">            &#125;</span><br><span class="line">        &#125;);</span><br><span class="line">    &#125;</span><br><span class="line"></span><br><span class="line">    <span class="comment">/** 把 (biz, shard) 压成一个 bigint：高位放业务哈希，低位放分片 */</span></span><br><span class="line">    <span class="keyword">private</span> <span class="keyword">static</span> <span class="type">long</span> <span class="title function_">lockKey</span><span class="params">(String biz, <span class="type">long</span> shard)</span> &#123;</span><br><span class="line">        <span class="type">long</span> <span class="variable">h</span> <span class="operator">=</span> Integer.toUnsignedLong(biz.hashCode());</span><br><span class="line">        <span class="keyword">return</span> (h &lt;&lt; <span class="number">20</span>) | (shard &amp; <span class="number">0xFFFFF</span>);</span><br><span class="line">    &#125;</span><br><span class="line">&#125;</span><br></pre></td></tr></table></figure>
+
+<p>三个设计点值得说明：</p>
+<ol>
+<li><strong><code>pg_try_advisory_xact_lock</code> 在事务里，事务一提交锁就没了</strong> —— 所以上面这种”只用来做一次性决策”的写法适合”抢到就干活、干完提交”的短任务。如果要覆盖整个业务事务，把 <code>tryLock</code> 的 <code>SELECT</code> 放进业务事务开头即可。</li>
+<li><strong>租约表是给”进程被 kill -9”兜底的</strong>：advisory lock 靠连接断开释放，而 kill -9 后 TCP 要等 keepalive&#x2F;心跳才发现，可能几十秒到几分钟。租约让下游能判断”这个锁的主人已经死了”。</li>
+<li><strong>key 要分片</strong>。单 key 会让所有实例串行；按业务 + 分片号拆成多个 key，才能横向扩展。</li>
+</ol>
+<h3 id="3-4-advisory-lock-不该用来做什么"><a href="#3-4-advisory-lock-不该用来做什么" class="headerlink" title="3.4 advisory lock 不该用来做什么"></a>3.4 advisory lock 不该用来做什么</h3><ul>
+<li><strong>不要拿它做”分布式信号量”</strong>（需要计数）；PG 只有二值锁。</li>
+<li><strong>不要拿它做”公平队列”</strong>：多个等待者的唤醒顺序没有保证（虽然底层是 FIFO 等待队列，但超时、取消、重试会打乱）。</li>
+<li><strong>不要在锁持有期间做远程调用</strong>。锁的生命周期应该短于一次 HTTP 调用；否则连接被占住，池会被拖死。</li>
+<li><strong>不要用会话级锁跨多个连接池操作</strong>。同一逻辑里两次 <code>jdbcTemplate</code> 调用可能落到不同物理连接。</li>
+</ul>
+<hr>
+<h2 id="四、观测与调优清单"><a href="#四、观测与调优清单" class="headerlink" title="四、观测与调优清单"></a>四、观测与调优清单</h2><figure class="highlight sql"><table><tr><td class="gutter"><pre><span class="line">1</span><br><span class="line">2</span><br><span class="line">3</span><br><span class="line">4</span><br><span class="line">5</span><br><span class="line">6</span><br><span class="line">7</span><br><span class="line">8</span><br><span class="line">9</span><br><span class="line">10</span><br><span class="line">11</span><br><span class="line">12</span><br><span class="line">13</span><br><span class="line">14</span><br><span class="line">15</span><br></pre></td><td class="code"><pre><span class="line"><span class="comment">-- 当前所有未授予的锁请求，按等待时间排序</span></span><br><span class="line"><span class="keyword">SELECT</span> l.pid, l.locktype, l.mode, l.granted,</span><br><span class="line">       l.relation::regclass <span class="keyword">AS</span> rel,</span><br><span class="line">       a.state, now() <span class="operator">-</span> a.query_start <span class="keyword">AS</span> waited</span><br><span class="line"><span class="keyword">FROM</span> pg_locks l</span><br><span class="line"><span class="keyword">JOIN</span> pg_stat_activity a <span class="keyword">USING</span> (pid)</span><br><span class="line"><span class="keyword">WHERE</span> <span class="keyword">NOT</span> l.granted</span><br><span class="line"><span class="keyword">ORDER</span> <span class="keyword">BY</span> waited <span class="keyword">DESC</span>;</span><br><span class="line"></span><br><span class="line"><span class="comment">-- 表级锁持有情况（找谁挡住了 DDL）</span></span><br><span class="line"><span class="keyword">SELECT</span> relation::regclass, mode, <span class="built_in">count</span>(<span class="operator">*</span>)</span><br><span class="line"><span class="keyword">FROM</span> pg_locks</span><br><span class="line"><span class="keyword">WHERE</span> locktype <span class="operator">=</span> <span class="string">&#x27;relation&#x27;</span> <span class="keyword">AND</span> relation <span class="keyword">IS</span> <span class="keyword">NOT NULL</span></span><br><span class="line"><span class="keyword">GROUP</span> <span class="keyword">BY</span> <span class="number">1</span>, <span class="number">2</span></span><br><span class="line"><span class="keyword">ORDER</span> <span class="keyword">BY</span> <span class="number">3</span> <span class="keyword">DESC</span>;</span><br></pre></td></tr></table></figure>
+
+<p>关键参数：</p>
+<table>
+<thead>
+<tr>
+<th>参数</th>
+<th>默认</th>
+<th>建议</th>
+</tr>
+</thead>
+<tbody><tr>
+<td><code>deadlock_timeout</code></td>
+<td>1s</td>
+<td>保持默认；不要为了”更快发现”调到 100ms</td>
+</tr>
+<tr>
+<td><code>log_lock_waits</code></td>
+<td>off</td>
+<td>生产建议 on，配合 <code>log_min_duration_statement</code></td>
+</tr>
+<tr>
+<td><code>lock_timeout</code></td>
+<td>0（无限）</td>
+<td><strong>应用侧对 DDL &#x2F; 批处理必须显式设置</strong></td>
+</tr>
+<tr>
+<td><code>idle_in_transaction_session_timeout</code></td>
+<td>0</td>
+<td>建议 60s，专治”开了事务去调外部接口”</td>
+</tr>
+<tr>
+<td><code>max_locks_per_transaction</code></td>
+<td>64</td>
+<td>分区表多、批量 DDL 时需调大，否则 <code>out of shared memory</code></td>
+</tr>
+</tbody></table>
+<p>最后一行值得强调：<strong>分区表上一次性锁几百个分区</strong>会消耗大量锁槽位，报错是 <code>ERROR: out of shared memory / HINT: You might need to increase max_locks_per_transaction</code>。这个参数改完需要重启。</p>
+<hr>
+<h2 id="五、PG-vs-MySQL-锁模型对比"><a href="#五、PG-vs-MySQL-锁模型对比" class="headerlink" title="五、PG vs MySQL 锁模型对比"></a>五、PG vs MySQL 锁模型对比</h2><table>
+<thead>
+<tr>
+<th>维度</th>
+<th>PostgreSQL</th>
+<th>MySQL InnoDB</th>
+</tr>
+</thead>
+<tbody><tr>
+<td>行锁存储</td>
+<td>tuple 头 <code>xmax</code> + MultiXact</td>
+<td>内存中的锁结构，挂在索引记录上</td>
+</tr>
+<tr>
+<td>行锁内存开销</td>
+<td>几乎为 0（但写脏页）</td>
+<td>每行锁几十字节，锁多了会锁升级&#x2F;耗内存</td>
+</tr>
+<tr>
+<td>间隙锁</td>
+<td>无</td>
+<td>有（RR 隔离级别下防幻读）</td>
+</tr>
+<tr>
+<td>幻读防护</td>
+<td>SSI（可串行化快照隔离，需显式开启）</td>
+<td>间隙锁 + Next-Key Lock</td>
+</tr>
+<tr>
+<td>表级意向锁</td>
+<td>8 种模式，DML 之间不冲突</td>
+<td>意向共享&#x2F;排他，较粗</td>
+</tr>
+<tr>
+<td>死锁检测</td>
+<td>超时触发 DFS 检测，回滚一个事务</td>
+<td>后台线程定期构建等待图，通常回滚”代价小”的事务</td>
+</tr>
+<tr>
+<td>锁观测</td>
+<td><code>pg_locks</code>（看不到行锁）+ <code>pg_blocking_pids()</code></td>
+<td><code>performance_schema.data_locks</code>（能看到每行）</td>
+</tr>
+<tr>
+<td>应用自定义锁</td>
+<td><code>advisory lock</code>（原生支持）</td>
+<td><code>GET_LOCK()</code>（会话级，语义类似）</td>
+</tr>
+<tr>
+<td>队列消费</td>
+<td><code>FOR UPDATE SKIP LOCKED</code></td>
+<td><code>SKIP LOCKED</code>（8.0+）</td>
+</tr>
+</tbody></table>
+<hr>
+<h2 id="六、生产踩坑"><a href="#六、生产踩坑" class="headerlink" title="六、生产踩坑"></a>六、生产踩坑</h2><p><strong>坑 1：DDL 把整张表锁死。</strong><br><code>ALTER TABLE</code> 排在一个长事务后面，后续所有 <code>SELECT</code> 因为 FIFO 队列全部阻塞。必须给 DDL 配 <code>lock_timeout</code>，失败就重试，不要裸跑。</p>
+<p><strong>坑 2：<code>idle in transaction</code> 持有行锁。</strong><br>Service 里 <code>@Transactional</code> 包住了外部 RPC，RPC 超时 30s，这 30s 内行锁一直挂着，VACUUM 也清不掉。解法是 <code>idle_in_transaction_session_timeout</code> + 把外部调用移出事务。</p>
+<p><strong>坑 3：MultiXact 膨胀。</strong><br>大量并发 <code>FOR SHARE</code> 会让 <code>xmax</code> 变成 MultiXact，<code>pg_multixact</code> 目录暴涨，极端情况下触发 <code>multixact offset space exhausted</code>，只能停机清理。避免”给大批行加共享锁”。</p>
+<p><strong>坑 4：会话级 advisory lock 泄漏到连接池。</strong><br>前文已述，是最常见也最难查的一类。表现是”任务偶发不执行”，日志里毫无异常。</p>
+<p><strong>坑 5：<code>FOR UPDATE</code> 忘了加 <code>NOWAIT</code>&#x2F;<code>SKIP LOCKED</code>。</strong><br>用户点了两次按钮，两个事务互等 → 1s 后死锁检测 → 报错。API 场景要么 <code>NOWAIT</code> 快速失败，要么用乐观锁（<code>version</code> 字段）避免长事务。</p>
+<p><strong>坑 6：跨库分布式锁混用。</strong><br>同一个业务既用 Redis 锁又用 advisory lock，两把锁的持有者可以同时进入临界区。要么统一，要么明确分工（advisory lock 只保护 PG 内数据）。</p>
+<hr>
+<h2 id="七、面试追问"><a href="#七、面试追问" class="headerlink" title="七、面试追问"></a>七、面试追问</h2><p><strong>Q1：为什么 <code>pg_locks</code> 看不到行锁？</strong><br>因为 PG 的行锁不是锁管理器里的对象，而是 tuple 头部的 <code>xmax</code> 标记 + <code>HEAP_XMAX_LOCK_ONLY</code> 标志位。锁管理器只管表级&#x2F;对象级。代价是行锁会写脏页、产生 WAL，也会阻止 VACUUM 清理。</p>
+<p><strong>Q2：<code>FOR NO KEY UPDATE</code> 解决了什么问题？</strong><br>它把”改非键列”与”外键检查”解耦。外键检查只需要 <code>FOR KEY SHARE</code>，普通 UPDATE 只需 <code>FOR NO KEY UPDATE</code>，两者兼容，于是父表改余额不会阻塞子表插入。若统一用 <code>FOR UPDATE</code>，这两类操作会互相阻塞。</p>
+<p><strong>Q3：PG 为什么没有间隙锁还能防幻读？</strong><br>RR 级别下 PG 用快照隔离，读到的是一致快照，<code>SELECT</code> 本身不会看到新插入的行；但”先读后写”的写偏斜需要 SSI（<code>SERIALIZABLE</code>）才能防，SSI 通过跟踪 rw-antidependency 检测危险结构并回滚，而不是加间隙锁。</p>
+<p><strong>Q4：advisory lock 能替代 Redis 分布式锁吗？</strong><br>在”锁与被保护数据同在 PG”的场景下更好：同事务提交，无跨系统不一致窗口，少一个依赖。但它不擅长高 QPS 短临界区（每次都要一次 DB 往返），也不擅长需要公平队列&#x2F;计数的场景。跨系统资源（如调用第三方 API）应放在 Redis 或专门的协调服务。</p>
+<p><strong>Q5：死锁检测为什么要有 <code>deadlock_timeout</code> 延迟？</strong><br>因为检测本身要遍历等待图、持有锁管理器自旋锁，代价不低。而绝大多数锁等待都是短暂的，1s 后仍未获得才值得检测。把它设为 0 会让每次等待都触发检测，直接把锁管理器打爆。</p>
+<hr>
+<h2 id="总结"><a href="#总结" class="headerlink" title="总结"></a>总结</h2><ul>
+<li>PG 的锁分两层：<strong>表级 heavyweight lock（可见于 <code>pg_locks</code>）+ tuple 标记行锁（不可见、写脏页）</strong>。</li>
+<li>行锁有四种模式，<code>FOR NO KEY UPDATE</code> &#x2F; <code>FOR KEY SHARE</code> 的存在是为了减少与外键检查的冲突。</li>
+<li>死锁靠”超时触发 + DFS 检测 + 回滚牺牲者”，所以<strong>统一加锁顺序、缩短事务、用 <code>SKIP LOCKED</code> 分流</strong>才是正解。</li>
+<li><code>advisory lock</code> 很好用，但<strong>连接池 + 会话级锁 &#x3D; 泄漏</strong>，优先用 <code>pg_advisory_xact_lock</code>，并用租约兜底进程被强杀的场景。</li>
+<li>DDL 一定要配 <code>lock_timeout</code>，因为 PG 的锁队列严格 FIFO，一个小 DDL 能让整张表不可读。</li>
+</ul>
+</article><div class="post-copyright"><div class="post-copyright__author"><span class="post-copyright-meta"><i class="fas fa-circle-user fa-fw"></i>文章作者: </span><span class="post-copyright-info"><a href="https://jiweidong.github.io">东哥</a></span></div><div class="post-copyright__type"><span class="post-copyright-meta"><i class="fas fa-square-arrow-up-right fa-fw"></i>文章链接: </span><span class="post-copyright-info"><a href="https://jiweidong.github.io/2026/12/04/postgresql-lock-advisory-lock-deep-dive/">https://jiweidong.github.io/2026/12/04/postgresql-lock-advisory-lock-deep-dive/</a></span></div><div class="post-copyright__notice"><span class="post-copyright-meta"><i class="fas fa-circle-exclamation fa-fw"></i>版权声明: </span><span class="post-copyright-info">本博客所有文章除特别声明外，均采用 <a href="https://creativecommons.org/licenses/by-nc-sa/4.0/" target="_blank">CC BY-NC-SA 4.0</a> 许可协议。转载请注明来源 <a href="https://jiweidong.github.io" target="_blank">东哥的技术博客</a>！</span></div></div><div class="tag_share"><div class="post-meta__tag-list"><a class="post-meta__tags" href="/tags/%E9%9D%A2%E8%AF%95/">面试</a><a class="post-meta__tags" href="/tags/%E6%95%B0%E6%8D%AE%E5%BA%93/">数据库</a><a class="post-meta__tags" href="/tags/%E9%94%81/">锁</a><a class="post-meta__tags" href="/tags/PostgreSQL/">PostgreSQL</a></div><div class="post-share"><div class="social-share" data-image="/img/butterfly-icon.png" data-sites="facebook,x,wechat,weibo,qq"></div><link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/butterfly-extsrc@1.1.6/sharejs/dist/css/share.min.css" media="print" onload="this.media='all'"><script src="https://cdn.jsdelivr.net/npm/butterfly-extsrc@1.1.6/sharejs/dist/js/social-share.min.js" defer></script></div></div><nav class="pagination-post" id="pagination"><a class="pagination-related" href="/2026/12/04/tcp-retransmission-rto-sack-deep-dive/" title="【网络深挖】TCP 重传机制全解析：RTO 估算、SACK、RACK-TLP 与 Java 应用尾延迟治理"><div class="cover" style="background: var(--default-bg-color)"></div><div class="info"><div class="info-1"><div class="info-item-1">上一篇</div><div class="info-item-2">【网络深挖】TCP 重传机制全解析：RTO 估算、SACK、RACK-TLP 与 Java 应用尾延迟治理</div></div><div class="info-2"><div class="info-item-1">【网络深挖】TCP 重传机制全解析前言一个真实的问题：某 Java 服务平均响应 12ms，P99 是 210ms，P999 是 410ms。GC 正常、数据库正常、CPU 30%，火焰图上看不到热点。 答案往往藏在内核计数器里： 1234nstat -az | grep -E &quot;TcpRetransSegs|TCPTimeouts|TCPSynRetrans&quot;TcpRetransSegs                  4821      0.0TcpExtTCPTimeouts                391      0.0TcpExtTCPSynRetrans               12      0.0  391 次超时重传。Linux 的 TCP_RTO_MIN 是 200ms —— 一次 RTO 超时，就是 200ms 的停顿。270ms 的 P99 抖动、410ms 的 P999，和这个数字完全对得上。 重传不是”网络故障”，它是 TCP 的正常自愈机制。但它对尾延迟的伤害极大，而且绝大多数应用层监控看不见。这篇文章从 RTO 的...</div></div></div></a><a class="pagination-related" href="/2026/12/03/rag-multi-tenant-index-isolation-cost-allocation-deep-dive/" title="【系统设计】RAG 多租户索引隔离与成本分摊深度解析：共享索引、独立索引与分桶策略的取舍"><div class="cover" style="background: var(--default-bg-color)"></div><div class="info text-right"><div class="info-1"><div class="info-item-1">下一篇</div><div class="info-item-2">【系统设计】RAG 多租户索引隔离与成本分摊深度解析：共享索引、独立索引与分桶策略的取舍</div></div><div class="info-2"><div class="info-item-1">【系统设计】RAG 多租户索引隔离与成本分摊深度解析前言做企业知识库问答，第一版通常是「一个索引 + tenant_id 过滤」，跑得很好。等到第 200 个租户、单租户 500 万文档时，问题开始出现：  小租户搜出来的东西越来越差，因为 topK 被大租户的文档挤占； 某个租户批量导入，整个集群的 P99 从 80ms 涨到 900ms； 财务问「每个租户到底花了多少」，你只能摊手。  这篇文章讲 RAG 多租户在索引层的隔离拓扑与成本分摊。站内已有 java-rag-acl-permission-filter-deep-practice（逻辑权限过滤）、enterprise-ai-copilot-platform-system-design（平台分层与租户模型），本文专攻物理隔离选型、召回保护、索引生命周期与计费。 一、四种隔离拓扑   拓扑 数据隔离 召回质量 单租户成本 运维复杂度 适用规模    T1 共享索引 + 字段过滤 逻辑 差（互相干扰） 极低 低 长尾小租户   T2 共享集群 + 独立 collection&#x2F;index 物理（索引级） 好 中 中...</div></div></div></a></nav><div class="relatedPosts"><div class="headline"><i class="fas fa-thumbs-up fa-fw"></i><span>相关推荐</span></div><div class="relatedPosts-list"><a class="pagination-related" href="/2026/12/05/postgresql-wal-checkpoint-full-page-writes-deep-dive/" title="【PostgreSQL 深挖】WAL、Checkpoint 与全页写深度解析：一条 UPDATE 为什么写了 5 倍的数据"><div class="cover" style="background: var(--default-bg-color)"></div><div class="info text-center"><div class="info-1"><div class="info-item-1"><i class="far fa-calendar-alt fa-fw"></i> 2026-12-05</div><div class="info-item-2">【PostgreSQL 深挖】WAL、Checkpoint 与全页写深度解析：一条 UPDATE 为什么写了 5 倍的数据</div></div><div class="info-2"><div class="info-item-1">【PostgreSQL 深挖】WAL、Checkpoint 与全页写深度解析前言很多人第一次看 PostgreSQL 的磁盘写入量都会怀疑监控坏了：  业务侧明明只 UPDATE 了一行 200 字节的记录，pg_stat_wal.wal_bytes 却涨了 1KB 以上；再一看云盘 IO，写放大到了 4~6 倍。  这不是 bug，是 PostgreSQL 用磁盘写放大换崩溃一致性的结果。它由三件事叠加而成：  WAL 先写日志（Write-Ahead Logging）——数据页不能先落盘，日志必须先落盘； 全页写（full_page_writes）——checkpoint 之后每个数据页的第一次修改，要把整个 8KB 页写进 WAL，防止半写页（torn page）； checkpoint 刷脏 + WAL 回收——周期性地把共享缓冲区里的脏页刷到磁盘，并推进可回收的 WAL 位置。  这三件事互相耦合：checkpoint 越稀疏，崩溃恢复越慢、WAL 越多；checkpoint 越频繁，全页写越多、IO 尖刺越明显。调 PostgreSQL 的写性能，本质就是在”恢复时间...</div></div></div></a><a class="pagination-related" href="/2026/12/03/postgresql-index-types-gin-gist-brin-deep-dive/" title="【PostgreSQL 深挖】索引类型选型全解析：B-tree、GIN、GiST、BRIN 与部分&#x2F;表达式索引的 Java 落地"><div class="cover" style="background: var(--default-bg-color)"></div><div class="info text-center"><div class="info-1"><div class="info-item-1"><i class="far fa-calendar-alt fa-fw"></i> 2026-12-03</div><div class="info-item-2">【PostgreSQL 深挖】索引类型选型全解析：B-tree、GIN、GiST、BRIN 与部分&#x2F;表达式索引的 Java 落地</div></div><div class="info-2"><div class="info-item-1">【PostgreSQL 深挖】索引类型选型全解析：B-tree、GIN、GiST、BRIN 与部分&#x2F;表达式索引的 Java 落地前言MySQL 的索引世界基本围绕 B+ 树展开，而 PostgreSQL 把索引做成了可插拔的访问方法（Access Method）：B-tree 只是其中一种，此外还有 Hash、GIN、GiST、BRIN、SP-GiST。选错索引类型，轻则慢查询，重则写入放大十倍。 这篇文章解决三个问题：  五种索引各自适合什么数据与什么查询； 部分索引、表达式索引、INCLUDE 覆盖索引怎么用； Java（JPA &#x2F; MyBatis &#x2F; Flyway）落地时有哪些坑。  站内已有 postgresql-mvcc-autovacuum-bloat-deep-dive（MVCC 与膨胀）和 postgresql-performance-ha（高可用），本文专攻索引层，不重复。 一、五种索引访问方法对比   类型 结构 支持操作符 选择性 写入代价 典型场景    B-tree 平衡多路树 = &lt; &gt; BETWEEN IN、...</div></div></div></a><a class="pagination-related" href="/2026/08/24/java-spin-lock-deep-dive/" title="【并发编程】自旋锁深度解析：从 CAS 手写自旋到 CLH&#x2F;MCS 队列锁与自适应自旋"><div class="cover" style="background: var(--default-bg-color)"></div><div class="info text-center"><div class="info-1"><div class="info-item-1"><i class="far fa-calendar-alt fa-fw"></i> 2026-08-24</div><div class="info-item-2">【并发编程】自旋锁深度解析：从 CAS 手写自旋到 CLH&#x2F;MCS 队列锁与自适应自旋</div></div><div class="info-2"><div class="info-item-1">【并发编程】自旋锁深度解析：从 CAS 手写自旋到 CLH&#x2F;MCS 队列锁与自适应自旋面试官：为什么需要自旋锁？阻塞锁有什么问题？阻塞锁（synchronized 重量级锁、LockSupport.park()）在锁竞争时会让线程进入阻塞态，但阻塞和唤醒是有代价的：  线程状态切换需要上下文切换（内核态切换，约 1~10 微秒级开销）； 阻塞线程需要操作系统调度，唤醒还有排队延迟； 频繁的「竞争 → 阻塞 → 唤醒」在锁持有时间极短时，开销甚至超过临界区本身。  自旋锁的思路很简单：拿不到锁就不让出 CPU，原地空转（自旋）反复尝试，直到拿到锁。如果临界区代码很短（比如只是一个 count++），自旋等待的消耗远小于线程挂起&#x2F;唤醒的消耗。 123456// 自旋锁 vs 阻塞锁的核心区别// 阻塞：线程休眠，等唤醒（上下文切换）synchronized (lock) &#123; critical(); &#125;// 自旋：线程忙等，不停尝试while (!lock.tryAcquire()) &#123; /* 空转 */ &#125;  一句话总结：自...</div></div></div></a><a class="pagination-related" href="/2026/08/07/mybatis-lazy-loading-deep-dive/" title="【MyBatis 源码】MyBatis 延迟加载深度解析：Lazy Loading 原理与源码级分析"><div class="cover" style="background: var(--default-bg-color)"></div><div class="info text-center"><div class="info-1"><div class="info-item-1"><i class="far fa-calendar-alt fa-fw"></i> 2026-08-07</div><div class="info-item-2">【MyBatis 源码】MyBatis 延迟加载深度解析：Lazy Loading 原理与源码级分析</div></div><div class="info-2"><div class="info-item-1">【MyBatis 源码】MyBatis 延迟加载深度解析：Lazy Loading 原理与源码级分析面试官：MyBatis 的延迟加载是怎么实现的？和 Hibernate 的延迟加载有什么区别？很多同学配置过 &lt;association&gt;、&lt;collection&gt; 的 fetchType=&quot;lazy&quot;，但一问到”延迟加载底层是什么原理”，就卡住了。这篇文章从源码角度彻底拆解 MyBatis 延迟加载：代理对象怎么生成、SQL 什么时候触发、N+1 问题怎么来的。 一、延迟加载解决了什么问题？场景：查询订单要不要顺便查用户？1234// 需求：只查订单列表，展示订单号// 如果每条订单都 JOIN 查用户，纯属浪费SELECT * FROM orders;            -- 主 SQLSELECT * FROM users WHERE id=?;  -- 关联 SQL（可能 N 条）  不使用延迟加载：查询订单时，&lt;association&gt; 关联的用户立即执行第二条 SQL（或者用 JOIN 一次查出）。 使用延迟加载...</div></div></div></a><a class="pagination-related" href="/2026/08/06/mysql-table-design-best-practice/" title="【MySQL 实战】MySQL 表设计最佳实践：字段类型选型、范式与反范式、索引设计规范"><div class="cover" style="background: var(--default-bg-color)"></div><div class="info text-center"><div class="info-1"><div class="info-item-1"><i class="far fa-calendar-alt fa-fw"></i> 2026-08-06</div><div class="info-item-2">【MySQL 实战】MySQL 表设计最佳实践：字段类型选型、范式与反范式、索引设计规范</div></div><div class="info-2"><div class="info-item-1">【MySQL 实战】MySQL 表设计最佳实践：字段类型选型、范式与反范式、索引设计规范面试官：你做过数据库表设计吗？说一下你的设计规范？「表设计」是后端开发的基本功，也是面试中最容易暴露水平的环节——很多人上来就聊索引优化，但一问字段类型为什么选 varchar(255)、为什么用 bigint 不用 int，就答不上来了。 表设计做得好，后续的查询优化、扩展、迁移都顺；设计得烂，上线就是灾难。本文从字段类型选型 → 范式与反范式 → 索引设计 → 命名规范 → 实战案例五层，系统梳理 MySQL 表设计的最佳实践。  一、字段类型选型：这是表设计的第一关1. 整数类型怎么选？   类型 字节数 取值范围（有符号） 适用场景    TINYINT 1 -128 ~ 127 状态码、开关（0&#x2F;1）、枚举小值   SMALLINT 2 -32768 ~ 32767 较小数值、端口号   MEDIUMINT 3 -838万 ~ 838万 中量数值   INT 4 -21亿 ~ 21亿 常规数值   BIGINT 8 ±922亿亿 主键 ID、雪花 ID、订单号   最佳实践...</div></div></div></a><a class="pagination-related" href="/2026/09/01/mysql-partition-table-deep-dive/" title="【MySQL 进阶】MySQL 分区表深度解析：从 Range&#x2F;List&#x2F;Hash&#x2F;Key 分区原理到落地实践与避坑指南"><div class="cover" style="background: var(--default-bg-color)"></div><div class="info text-center"><div class="info-1"><div class="info-item-1"><i class="far fa-calendar-alt fa-fw"></i> 2026-09-01</div><div class="info-item-2">【MySQL 进阶】MySQL 分区表深度解析：从 Range&#x2F;List&#x2F;Hash&#x2F;Key 分区原理到落地实践与避坑指南</div></div><div class="info-2"><div class="info-item-1">【MySQL 进阶】MySQL 分区表深度解析：从 Range&#x2F;List&#x2F;Hash&#x2F;Key 分区原理到落地实践与避坑指南面试官：你们公司几千万行的表是怎么优化的？你会考虑分区表吗？很多同学一上来就说「分库分表」，但分库分表带来的分布式事务、跨库 JOIN、全局主键等问题，对于大部分业务来说其实是过度设计。在数据量还没到亿级、但单表已经明显变慢的阶段，MySQL 分区表（Partitioning） 是一个成本极低、效果直接的方案。 本文从分区表的底层原理讲起，对比四种分区类型，最后给出生产环境的落地实践与避坑指南。 一、分区表是什么？它到底解决了什么问题？1.1 逻辑上一张表，物理上是多个文件分区表在 SQL 层面和普通表完全一样，你照样 SELECT、INSERT、UPDATE、JOIN，但在存储层面，数据被拆散到多个物理文件中： 1234567# 未分区：一个表一个文件（假设 MyISAM/独立表空间）order.ibd# 按年份 Range 分区：一个分区一个文件order#P#p2023.ibdorder#P#p2024.ibdorder#P#...</div></div></div></a></div></div></div><div class="aside-content" id="aside-content"><div class="card-widget card-info text-center"><div class="avatar-img"><img src="/img/butterfly-icon.png" onerror="this.onerror=null;this.src='/img/friend_404.gif'" alt="avatar"/></div><div class="author-info-name">东哥</div><div class="author-info-description">Java、SpringBoot、后端技术分享</div><div class="site-data"><a href="/archives/"><div class="headline">文章</div><div class="length-num">1027</div></a><a href="/tags/"><div class="headline">标签</div><div class="length-num">1115</div></a><a href="/categories/"><div class="headline">分类</div><div class="length-num">257</div></a></div><a id="card-info-btn" target="_blank" rel="noopener" href="https://github.com/jiweidong"><i class="fab fa-github"></i><span>关注我</span></a><div class="card-info-social-icons"><a class="social-icon" href="https://github.com/jiweidong" target="_blank" title="GitHub"><i class="fab fa-github" style="color: #24292e;"></i></a></div></div><div class="card-widget card-announcement"><div class="item-headline"><i class="fas fa-bullhorn fa-shake"></i><span>公告</span></div><div class="announcement_content">欢迎来到我的博客！分享技术和生活。</div></div><div class="sticky_layout"><div class="card-widget" id="card-toc"><div class="item-headline"><i class="fas fa-stream"></i><span>目录</span><span class="toc-percentage"></span></div><div class="toc-content"><ol class="toc"><li class="toc-item toc-level-1"><a class="toc-link" href="#%E3%80%90PostgreSQL-%E6%B7%B1%E6%8C%96%E3%80%91%E9%94%81%E4%BD%93%E7%B3%BB%E4%B8%8E-advisory-lock-%E6%B7%B1%E5%BA%A6%E8%A7%A3%E6%9E%90"><span class="toc-number">1.</span> <span class="toc-text">【PostgreSQL 深挖】锁体系与 advisory lock 深度解析</span></a><ol class="toc-child"><li class="toc-item toc-level-2"><a class="toc-link" href="#%E5%89%8D%E8%A8%80"><span class="toc-number">1.1.</span> <span class="toc-text">前言</span></a></li><li class="toc-item toc-level-2"><a class="toc-link" href="#%E4%B8%80%E3%80%81PG-%E7%9A%84%E9%94%81%E5%88%86%E4%B8%A4%E5%B1%82%EF%BC%9Aheavyweight-%E4%B8%8E-tuple-%E6%A0%87%E8%AE%B0"><span class="toc-number">1.2.</span> <span class="toc-text">一、PG 的锁分两层：heavyweight 与 tuple 标记</span></a><ol class="toc-child"><li class="toc-item toc-level-3"><a class="toc-link" href="#1-1-heavyweight-lock%EF%BC%88%E9%87%8D%E9%87%8F%E7%BA%A7%E9%94%81%EF%BC%89"><span class="toc-number">1.2.1.</span> <span class="toc-text">1.1 heavyweight lock（重量级锁）</span></a></li><li class="toc-item toc-level-3"><a class="toc-link" href="#1-2-tuple-%E7%BA%A7%E6%A0%87%E8%AE%B0%EF%BC%88%E8%A1%8C%E9%94%81%EF%BC%89"><span class="toc-number">1.2.2.</span> <span class="toc-text">1.2 tuple 级标记（行锁）</span></a></li><li class="toc-item toc-level-3"><a class="toc-link" href="#1-3-%E5%9B%9B%E7%A7%8D%E8%A1%8C%E9%94%81%E6%A8%A1%E5%BC%8F"><span class="toc-number">1.2.3.</span> <span class="toc-text">1.3 四种行锁模式</span></a></li></ol></li><li class="toc-item toc-level-2"><a class="toc-link" href="#%E4%BA%8C%E3%80%81%E9%94%81%E7%AD%89%E5%BE%85%E4%B8%8E%E6%AD%BB%E9%94%81%E6%A3%80%E6%B5%8B"><span class="toc-number">1.3.</span> <span class="toc-text">二、锁等待与死锁检测</span></a><ol class="toc-child"><li class="toc-item toc-level-3"><a class="toc-link" href="#2-1-%E9%94%81%E7%AD%89%E5%BE%85%E6%80%8E%E4%B9%88%E7%9C%8B"><span class="toc-number">1.3.1.</span> <span class="toc-text">2.1 锁等待怎么看</span></a></li><li class="toc-item toc-level-3"><a class="toc-link" href="#2-2-%E6%AD%BB%E9%94%81%E6%A3%80%E6%B5%8B"><span class="toc-number">1.3.2.</span> <span class="toc-text">2.2 死锁检测</span></a></li><li class="toc-item toc-level-3"><a class="toc-link" href="#2-3-%E9%98%9F%E5%88%97%E6%B6%88%E8%B4%B9%E7%9A%84%E6%A0%87%E5%87%86%E5%86%99%E6%B3%95"><span class="toc-number">1.3.3.</span> <span class="toc-text">2.3 队列消费的标准写法</span></a></li></ol></li><li class="toc-item toc-level-2"><a class="toc-link" href="#%E4%B8%89%E3%80%81advisory-lock%EF%BC%9A%E5%BA%94%E7%94%A8%E5%B1%82%E4%BA%92%E6%96%A5%E7%9A%84%E6%AD%A3%E7%A1%AE%E7%94%A8%E6%B3%95"><span class="toc-number">1.4.</span> <span class="toc-text">三、advisory lock：应用层互斥的正确用法</span></a><ol class="toc-child"><li class="toc-item toc-level-3"><a class="toc-link" href="#3-1-%E5%AE%83%E6%98%AF%E4%BB%80%E4%B9%88"><span class="toc-number">1.4.1.</span> <span class="toc-text">3.1 它是什么</span></a></li><li class="toc-item toc-level-3"><a class="toc-link" href="#3-2-%E8%BF%9E%E6%8E%A5%E6%B1%A0%E9%99%B7%E9%98%B1%EF%BC%88%E5%BF%85%E9%A1%BB%E8%AE%B0%E4%BD%8F%EF%BC%89"><span class="toc-number">1.4.2.</span> <span class="toc-text">3.2 连接池陷阱（必须记住）</span></a></li><li class="toc-item toc-level-3"><a class="toc-link" href="#3-3-%E5%88%86%E5%B8%83%E5%BC%8F%E4%BA%92%E6%96%A5%E7%9A%84%E5%AE%8C%E6%95%B4%E5%AE%9E%E7%8E%B0"><span class="toc-number">1.4.3.</span> <span class="toc-text">3.3 分布式互斥的完整实现</span></a></li><li class="toc-item toc-level-3"><a class="toc-link" href="#3-4-advisory-lock-%E4%B8%8D%E8%AF%A5%E7%94%A8%E6%9D%A5%E5%81%9A%E4%BB%80%E4%B9%88"><span class="toc-number">1.4.4.</span> <span class="toc-text">3.4 advisory lock 不该用来做什么</span></a></li></ol></li><li class="toc-item toc-level-2"><a class="toc-link" href="#%E5%9B%9B%E3%80%81%E8%A7%82%E6%B5%8B%E4%B8%8E%E8%B0%83%E4%BC%98%E6%B8%85%E5%8D%95"><span class="toc-number">1.5.</span> <span class="toc-text">四、观测与调优清单</span></a></li><li class="toc-item toc-level-2"><a class="toc-link" href="#%E4%BA%94%E3%80%81PG-vs-MySQL-%E9%94%81%E6%A8%A1%E5%9E%8B%E5%AF%B9%E6%AF%94"><span class="toc-number">1.6.</span> <span class="toc-text">五、PG vs MySQL 锁模型对比</span></a></li><li class="toc-item toc-level-2"><a class="toc-link" href="#%E5%85%AD%E3%80%81%E7%94%9F%E4%BA%A7%E8%B8%A9%E5%9D%91"><span class="toc-number">1.7.</span> <span class="toc-text">六、生产踩坑</span></a></li><li class="toc-item toc-level-2"><a class="toc-link" href="#%E4%B8%83%E3%80%81%E9%9D%A2%E8%AF%95%E8%BF%BD%E9%97%AE"><span class="toc-number">1.8.</span> <span class="toc-text">七、面试追问</span></a></li><li class="toc-item toc-level-2"><a class="toc-link" href="#%E6%80%BB%E7%BB%93"><span class="toc-number">1.9.</span> <span class="toc-text">总结</span></a></li></ol></li></ol></div></div><div class="card-widget card-recent-post"><div class="item-headline"><i class="fas fa-history"></i><span>最新文章</span></div><div class="aside-list"><div class="aside-list-item no-cover"><div class="content"><a class="title" href="/2026/12/05/few-shot-example-selection-dynamic-prompt-deep-dive/" title="【AI 工程化】Few-shot 示例选择深度解析：动态检索、顺序偏差与 Token 预算分配">【AI 工程化】Few-shot 示例选择深度解析：动态检索、顺序偏差与 Token 预算分配</a><time datetime="2026-12-05T00:40:00.000Z" title="发表于 2026-12-05 08:40:00">2026-12-05</time></div></div><div class="aside-list-item no-cover"><div class="content"><a class="title" href="/2026/12/05/java-mcp-sampling-elicitation-resources-deep-practice/" title="【Java AI】MCP 反向通道深度实战：Sampling、Elicitation、Progress 与 Resources 订阅的 Java 落地">【Java AI】MCP 反向通道深度实战：Sampling、Elicitation、Progress 与 Resources 订阅的 Java 落地</a><time datetime="2026-12-05T00:30:00.000Z" title="发表于 2026-12-05 08:30:00">2026-12-05</time></div></div><div class="aside-list-item no-cover"><div class="content"><a class="title" href="/2026/12/05/linux-cpu-affinity-cpuset-irq-isolation-deep-dive/" title="【性能调优】CPU 亲和性、cpuset 与中断隔离深度解析：从 taskset 到 Java 线程绑核">【性能调优】CPU 亲和性、cpuset 与中断隔离深度解析：从 taskset 到 Java 线程绑核</a><time datetime="2026-12-05T00:20:00.000Z" title="发表于 2026-12-05 08:20:00">2026-12-05</time></div></div><div class="aside-list-item no-cover"><div class="content"><a class="title" href="/2026/12/05/kubernetes-resourcequota-limitrange-governance-deep-practice/" title="【云原生】ResourceQuota 与 LimitRange 深度实战：配额、默认值注入与多租户容量治理">【云原生】ResourceQuota 与 LimitRange 深度实战：配额、默认值注入与多租户容量治理</a><time datetime="2026-12-05T00:10:00.000Z" title="发表于 2026-12-05 08:10:00">2026-12-05</time></div></div><div class="aside-list-item no-cover"><div class="content"><a class="title" href="/2026/12/05/postgresql-wal-checkpoint-full-page-writes-deep-dive/" title="【PostgreSQL 深挖】WAL、Checkpoint 与全页写深度解析：一条 UPDATE 为什么写了 5 倍的数据">【PostgreSQL 深挖】WAL、Checkpoint 与全页写深度解析：一条 UPDATE 为什么写了 5 倍的数据</a><time datetime="2026-12-05T00:00:00.000Z" title="发表于 2026-12-05 08:00:00">2026-12-05</time></div></div></div></div></div></div></main><footer id="footer"><div class="footer-other"><div class="footer-copyright"><span class="copyright">&copy;&nbsp;2025 - 2026 By 东哥</span></div><div class="footer_custom_text"><div style="line-height: 1.8;">
+  <span>❤️ 分享Java、SpringBoot、后端技术</span><br>
+  <span><a href="https://github.com/jiweidong/" target="_blank" rel="noopener">京ICP备2026000001号</a></span><br>
+  <span><a href="https://github.com/jiweidong" target="_blank" rel="noopener">GitHub</a> | 
+  <a href="/sitemap.xml" target="_blank">站点地图</a></span>
+</div>
+</div></div></footer></div><div id="rightside"><div id="rightside-config-hide"><button id="readmode" type="button" title="阅读模式"><i class="fas fa-book-open"></i></button><button id="darkmode" type="button" title="日间和夜间模式切换"><i class="fas fa-adjust"></i></button><button id="hide-aside-btn" type="button" title="单栏和双栏切换"><i class="fas fa-arrows-alt-h"></i></button></div><div id="rightside-config-show"><button id="rightside-config" type="button" title="设置"><i class="fas fa-cog fa-spin"></i></button><button class="close" id="mobile-toc-button" type="button" title="目录"><i class="fas fa-list-ul"></i></button><button id="go-up" type="button" title="回到顶部"><span class="scroll-percent"></span><i class="fas fa-arrow-up"></i></button></div></div><div><script src="/js/utils.js?v=5.6.1"></script><script src="/js/main.js?v=5.6.1"></script><div class="js-pjax"></div><script async data-pjax src="//busuanzi.ibruce.info/busuanzi/2.3/busuanzi.pure.mini.js"></script></div></body></html>

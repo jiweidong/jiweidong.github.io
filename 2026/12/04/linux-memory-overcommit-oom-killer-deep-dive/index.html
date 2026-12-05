@@ -1,0 +1,464 @@
+<!DOCTYPE html><html lang="zh-CN" data-theme="light"><head><meta charset="UTF-8"><meta http-equiv="X-UA-Compatible" content="IE=edge"><meta name="viewport" content="width=device-width, initial-scale=1.0,viewport-fit=cover"><title>【性能调优】Linux 内存超售与 OOM 裁决深度解析：Commit 记账、oom_score_adj 与 JVM 为何被杀 | 东哥的技术博客</title><meta name="author" content="东哥"><meta name="copyright" content="东哥"><meta name="format-detection" content="telephone=no"><meta name="theme-color" content="#ffffff"><meta name="description" content="【性能调优】Linux 内存超售与 OOM 裁决深度解析前言凌晨三点，告警响了：服务 exit code 137，容器 OOMKilled，但 JVM 的 hs_err_pid.log 一个都没有，堆 dump 也没生成，应用日志最后一行是正常的业务请求。 这是最让人抓狂的一类”OOM”：不是 Java 堆溢出，而是操作系统把进程杀了。 JVM 的 OutOfMemoryError 和内核的 OO">
+<meta property="og:type" content="article">
+<meta property="og:title" content="【性能调优】Linux 内存超售与 OOM 裁决深度解析：Commit 记账、oom_score_adj 与 JVM 为何被杀">
+<meta property="og:url" content="https://jiweidong.github.io/2026/12/04/linux-memory-overcommit-oom-killer-deep-dive/index.html">
+<meta property="og:site_name" content="东哥的技术博客">
+<meta property="og:description" content="【性能调优】Linux 内存超售与 OOM 裁决深度解析前言凌晨三点，告警响了：服务 exit code 137，容器 OOMKilled，但 JVM 的 hs_err_pid.log 一个都没有，堆 dump 也没生成，应用日志最后一行是正常的业务请求。 这是最让人抓狂的一类”OOM”：不是 Java 堆溢出，而是操作系统把进程杀了。 JVM 的 OutOfMemoryError 和内核的 OO">
+<meta property="og:locale" content="zh_CN">
+<meta property="og:image" content="https://jiweidong.github.io/img/butterfly-icon.png">
+<meta property="article:published_time" content="2026-12-04T00:20:00.000Z">
+<meta property="article:modified_time" content="2026-12-04T00:04:41.438Z">
+<meta property="article:author" content="东哥">
+<meta property="article:tag" content="JVM">
+<meta property="article:tag" content="Linux">
+<meta property="article:tag" content="OOM">
+<meta property="article:tag" content="内存">
+<meta name="twitter:card" content="summary">
+<meta name="twitter:image" content="https://jiweidong.github.io/img/butterfly-icon.png"><script type="application/ld+json">{
+  "@context": "https://schema.org",
+  "@type": "BlogPosting",
+  "headline": "【性能调优】Linux 内存超售与 OOM 裁决深度解析：Commit 记账、oom_score_adj 与 JVM 为何被杀",
+  "url": "https://jiweidong.github.io/2026/12/04/linux-memory-overcommit-oom-killer-deep-dive/",
+  "image": "https://jiweidong.github.io/img/butterfly-icon.png",
+  "datePublished": "2026-12-04T00:20:00.000Z",
+  "dateModified": "2026-12-04T00:04:41.438Z",
+  "author": [
+    {
+      "@type": "Person",
+      "name": "东哥",
+      "url": "https://jiweidong.github.io"
+    }
+  ]
+}</script><link rel="shortcut icon" href="/img/favicon.png"><link rel="canonical" href="https://jiweidong.github.io/2026/12/04/linux-memory-overcommit-oom-killer-deep-dive/index.html"><link rel="preconnect" href="//cdn.jsdelivr.net"/><link rel="preconnect" href="//busuanzi.ibruce.info"/><link rel="stylesheet" href="/css/index.css?v=5.6.1"><link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/@fortawesome/fontawesome-free@7.3.1/css/all.min.css"><script>
+    (() => {
+      
+    const saveToLocal = {
+      set: (key, value, ttl) => {
+        const data = { value }
+
+        if (ttl != null) {
+          data.expiry = Date.now() + ttl * 86400000
+        }
+
+        localStorage.setItem(key, JSON.stringify(data))
+      },
+      get: key => {
+        const itemStr = localStorage.getItem(key)
+        if (!itemStr) return
+
+        try {
+          const data = JSON.parse(itemStr)
+
+          if (data.expiry && Date.now() > data.expiry) {
+            localStorage.removeItem(key)
+            return
+          }
+
+          return data.value
+        } catch {
+          localStorage.removeItem(key)
+        }
+      }
+    }
+
+    const scriptCache = new Map()
+    const cssCache = new Map()
+    window.btf = {
+      saveToLocal,
+      getScript: (url, attr = {}) => {
+        if (scriptCache.has(url)) {
+          return scriptCache.get(url)
+        }
+
+        const promise = new Promise((resolve, reject) => {
+          const script = document.createElement('script')
+
+          script.src = url
+          script.async = true
+
+          for (const key in attr) {
+            script.setAttribute(key, attr[key])
+          }
+
+          script.onload = resolve
+          script.onerror = reject
+
+          document.head.appendChild(script)
+        })
+
+        scriptCache.set(url, promise)
+
+        return promise
+      },
+      getCSS: (url, id) => {
+        if (cssCache.has(url)) {
+          return cssCache.get(url)
+        }
+
+        const promise = new Promise((resolve, reject) => {
+          const link = document.createElement('link')
+
+          link.rel = 'stylesheet'
+          link.href = url
+
+          if (id) {
+            link.id = id
+          }
+
+          link.onload = resolve
+          link.onerror = reject
+
+          document.head.appendChild(link)
+        })
+
+        cssCache.set(url, promise)
+
+        return promise
+      },
+      addGlobalFn: (key, fn, name = false, parent = window) => {
+        if (!false && key.startsWith('pjax')) return
+        const globalFn = parent.globalFn || {}
+        globalFn[key] = globalFn[key] || {}
+        globalFn[key][name || Object.keys(globalFn[key]).length] = fn
+        parent.globalFn = globalFn
+      }
+    }
+  
+      
+      const metaThemeColor = document.querySelector('meta[name="theme-color"]')
+      const activateDarkMode = () => {
+        document.documentElement.dataset.theme = 'dark'
+        if (metaThemeColor !== null) {
+          metaThemeColor.setAttribute('content', '#0d0d0d')
+        }
+      }
+      const activateLightMode = () => {
+        document.documentElement.dataset.theme = 'light'
+        if (metaThemeColor !== null) {
+          metaThemeColor.setAttribute('content', '#ffffff')
+        }
+      }
+
+      btf.activateDarkMode = activateDarkMode
+      btf.activateLightMode = activateLightMode
+
+      const theme = saveToLocal.get('theme')
+    
+          theme === 'dark' ? activateDarkMode() : theme === 'light' ? activateLightMode() : null
+        
+      
+      const asideStatus = saveToLocal.get('aside-status')
+      if (asideStatus !== undefined) {
+        document.documentElement.classList.toggle('hide-aside', asideStatus === 'hide')
+      }
+    
+      
+    const detectApple = () => {
+      if (/iPad|iPhone|iPod|Macintosh/.test(navigator.userAgent)) {
+        document.documentElement.classList.add('apple')
+      }
+    }
+    detectApple()
+  
+    })()
+  </script><script>const GLOBAL_CONFIG = {
+  root: '/',
+  algolia: undefined,
+  localSearch: undefined,
+  translate: undefined,
+  highlight: {"plugin":"highlight.js","highlightCopy":true,"highlightLang":true,"highlightHeightLimit":false,"highlightFullpage":false,"highlightMacStyle":false},
+  copy: {
+    success: '复制成功',
+    error: '复制失败',
+    noSupport: '浏览器不支持'
+  },
+  relativeDate: {
+    homepage: false,
+    post: false
+  },
+  runtime: '',
+  dateSuffix: {
+    just: '刚刚',
+    min: '分钟前',
+    hour: '小时前',
+    day: '天前',
+    month: '个月前'
+  },
+  copyright: undefined,
+  lightbox: 'null',
+  Snackbar: undefined,
+  infinitegrid: {
+    js: 'https://cdn.jsdelivr.net/npm/@egjs/infinitegrid@4.13.0/dist/infinitegrid.min.js',
+    buttonText: '加载更多'
+  },
+  isPhotoFigcaption: false,
+  islazyloadPlugin: false,
+  isAnchor: false,
+  percent: {
+    toc: true,
+    rightside: false,
+  },
+  autoDarkmode: false
+}</script><script id="config-diff">var GLOBAL_CONFIG_SITE = {
+  title: '【性能调优】Linux 内存超售与 OOM 裁决深度解析：Commit 记账、oom_score_adj 与 JVM 为何被杀',
+  isHighlightShrink: false,
+  isToc: true,
+  pageType: 'post'
+}</script><link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/font-awesome/6.0.0-beta3/css/all.min.css"><meta name="generator" content="Hexo 8.1.2"></head><body><div id="sidebar"><div id="menu-mask"></div><div id="sidebar-menus"><div class="avatar-img text-center"><img src="/img/butterfly-icon.png" onerror="this.onerror=null;this.src='/img/friend_404.gif'" alt="avatar"/></div><div class="site-data text-center"><a href="/archives/"><div class="headline">文章</div><div class="length-num">1027</div></a><a href="/tags/"><div class="headline">标签</div><div class="length-num">1115</div></a><a href="/categories/"><div class="headline">分类</div><div class="length-num">257</div></a></div><div class="menus_items"><div class="menus_item"><a class="site-page" href="/"><i class="fa-fw fas fa-home"></i><span> 首页</span></a></div><div class="menus_item"><a class="site-page" href="/archives/"><i class="fa-fw fas fa-archive"></i><span> 归档</span></a></div><div class="menus_item"><a class="site-page" href="/categories/"><i class="fa-fw fas fa-folder-open"></i><span> 分类</span></a></div><div class="menus_item"><a class="site-page" href="/tags/"><i class="fa-fw fas fa-tags"></i><span> 标签</span></a></div><div class="menus_item"><a class="site-page" href="/about/"><i class="fa-fw fas fa-heart"></i><span> 关于</span></a></div></div></div></div><div class="post" id="body-wrap"><header class="post-bg" id="page-header"><nav id="nav"><span id="blog-info"><a class="nav-site-title" href="/"><span class="site-name">东哥的技术博客</span></a><a class="nav-page-title" href="/"><span class="site-name">【性能调优】Linux 内存超售与 OOM 裁决深度解析：Commit 记账、oom_score_adj 与 JVM 为何被杀</span><span class="site-name"><i class="fa-solid fa-circle-arrow-left"></i><span>  返回首页</span></span></a></span><div id="menus"><div class="menus_items"><div class="menus_item"><a class="site-page" href="/"><i class="fa-fw fas fa-home"></i><span> 首页</span></a></div><div class="menus_item"><a class="site-page" href="/archives/"><i class="fa-fw fas fa-archive"></i><span> 归档</span></a></div><div class="menus_item"><a class="site-page" href="/categories/"><i class="fa-fw fas fa-folder-open"></i><span> 分类</span></a></div><div class="menus_item"><a class="site-page" href="/tags/"><i class="fa-fw fas fa-tags"></i><span> 标签</span></a></div><div class="menus_item"><a class="site-page" href="/about/"><i class="fa-fw fas fa-heart"></i><span> 关于</span></a></div></div><div id="toggle-menu"><span class="site-page"><i class="fas fa-bars fa-fw"></i></span></div></div></nav><div id="post-info"><h1 class="post-title">【性能调优】Linux 内存超售与 OOM 裁决深度解析：Commit 记账、oom_score_adj 与 JVM 为何被杀</h1><div id="post-meta"><div class="meta-firstline"><span class="post-meta-date"><i class="far fa-calendar-alt fa-fw post-meta-icon"></i><span class="post-meta-label">发表于</span><time class="post-meta-date-created" datetime="2026-12-04T00:20:00.000Z" title="发表于 2026-12-04 08:20:00">2026-12-04</time><span class="post-meta-separator">|</span><i class="fas fa-history fa-fw post-meta-icon"></i><span class="post-meta-label">更新于</span><time class="post-meta-date-updated" datetime="2026-12-04T00:04:41.438Z" title="更新于 2026-12-04 08:04:41">2026-12-04</time></span><span class="post-meta-categories"><span class="post-meta-separator">|</span><i class="fas fa-inbox fa-fw post-meta-icon"></i><a class="post-meta-categories" href="/categories/%E6%80%A7%E8%83%BD%E8%B0%83%E4%BC%98/">性能调优</a></span></div><div class="meta-secondline"><span class="post-meta-separator">|</span><span class="post-meta-pv-cv" id="" data-flag-title=""><i class="far fa-eye fa-fw post-meta-icon"></i><span class="post-meta-label">浏览量:</span><span id="busuanzi_value_page_pv"><i class="fa-solid fa-spinner fa-spin"></i></span></span></div></div></div></header><main class="layout" id="content-inner"><div id="post"><article class="container post-content" id="article-container"><h1 id="【性能调优】Linux-内存超售与-OOM-裁决深度解析"><a href="#【性能调优】Linux-内存超售与-OOM-裁决深度解析" class="headerlink" title="【性能调优】Linux 内存超售与 OOM 裁决深度解析"></a>【性能调优】Linux 内存超售与 OOM 裁决深度解析</h1><h2 id="前言"><a href="#前言" class="headerlink" title="前言"></a>前言</h2><p>凌晨三点，告警响了：服务 <code>exit code 137</code>，容器 <code>OOMKilled</code>，但 JVM 的 <code>hs_err_pid.log</code> 一个都没有，堆 dump 也没生成，应用日志最后一行是正常的业务请求。</p>
+<p>这是最让人抓狂的一类”OOM”：<strong>不是 Java 堆溢出，而是操作系统把进程杀了。</strong></p>
+<p>JVM 的 <code>OutOfMemoryError</code> 和内核的 OOM Killer 是两件完全不同的事：</p>
+<table>
+<thead>
+<tr>
+<th>现象</th>
+<th>触发者</th>
+<th>有无 Java 堆栈</th>
+<th>典型日志</th>
+</tr>
+</thead>
+<tbody><tr>
+<td><code>java.lang.OutOfMemoryError: Java heap space</code></td>
+<td>JVM</td>
+<td>有，能 dump</td>
+<td><code>java_pid.hprof</code></td>
+</tr>
+<tr>
+<td><code>OutOfMemoryError: Metaspace</code></td>
+<td>JVM</td>
+<td>有</td>
+<td><code>-XX:+HeapDumpOnOutOfMemoryError</code> 可能不生效</td>
+</tr>
+<tr>
+<td>进程被 <code>SIGKILL</code>（137）</td>
+<td>内核 OOM Killer</td>
+<td><strong>无</strong></td>
+<td><code>dmesg</code> &#x2F; <code>kubectl describe</code> 的 <code>OOMKilled</code></td>
+</tr>
+<tr>
+<td>容器被 cgroup OOM 杀</td>
+<td>内核 memcg</td>
+<td><strong>无</strong></td>
+<td><code>memory.events</code> 的 <code>oom_kill</code></td>
+</tr>
+</tbody></table>
+<p>本文讲清楚三件事：<strong>Linux 为什么会”允许”内存超售、内核在内存真的不够时按什么规则挑人杀、以及 Java 应用怎么把这场博弈打好。</strong></p>
+<hr>
+<h2 id="一、Commit-记账：内核的”账本”和”钱包”是分开的"><a href="#一、Commit-记账：内核的”账本”和”钱包”是分开的" class="headerlink" title="一、Commit 记账：内核的”账本”和”钱包”是分开的"></a>一、Commit 记账：内核的”账本”和”钱包”是分开的</h2><h3 id="1-1-虚拟内存不等于物理内存"><a href="#1-1-虚拟内存不等于物理内存" class="headerlink" title="1.1 虚拟内存不等于物理内存"></a>1.1 虚拟内存不等于物理内存</h3><p><code>malloc(1GB)</code> 在 Linux 上通常<strong>立即成功</strong>，但一个字节的物理页都不会分配。真正分配发生在<strong>第一次写</strong>（缺页异常 → 分配物理页）。这个”延迟分配”（lazy allocation）是超售的基础。</p>
+<p>内核维护两个概念：</p>
+<ul>
+<li><strong>CommitLimit</strong>：账本上允诺出去的总量上限；</li>
+<li><strong>Committed_AS</strong>：已经允诺出去的总量（Address Space）。</li>
+</ul>
+<figure class="highlight bash"><table><tr><td class="gutter"><pre><span class="line">1</span><br><span class="line">2</span><br><span class="line">3</span><br></pre></td><td class="code"><pre><span class="line">grep -E <span class="string">&quot;CommitLimit|Committed_AS&quot;</span> /proc/meminfo</span><br><span class="line"><span class="comment"># CommitLimit:    3931548 kB</span></span><br><span class="line"><span class="comment"># Committed_AS:   6812340 kB   ← 已经超过限额，因为 overcommit_memory=0</span></span><br></pre></td></tr></table></figure>
+
+<h3 id="1-2-vm-overcommit-memory-三档"><a href="#1-2-vm-overcommit-memory-三档" class="headerlink" title="1.2 vm.overcommit_memory 三档"></a>1.2 <code>vm.overcommit_memory</code> 三档</h3><table>
+<thead>
+<tr>
+<th>值</th>
+<th>语义</th>
+<th>行为</th>
+</tr>
+</thead>
+<tbody><tr>
+<td>0</td>
+<td>启发式（默认）</td>
+<td>明显不合理的请求才拒绝；允许 Committed_AS 超限</td>
+</tr>
+<tr>
+<td>1</td>
+<td>总是允许</td>
+<td>从不拒绝，直到物理内存+swap 真的耗尽 → OOM</td>
+</tr>
+<tr>
+<td>2</td>
+<td>严格记账</td>
+<td>拒绝任何让 Committed_AS 超过 <code>CommitLimit</code> 的请求</td>
+</tr>
+</tbody></table>
+<p><code>CommitLimit = swap + RAM × overcommit_ratio%</code>（<code>overcommit_kbytes</code> 优先于 ratio）。</p>
+<p>三档的实际区别：</p>
+<ul>
+<li><code>0</code>：<code>malloc</code> 基本都能成功，风险是”记账时没问题，真用时 OOM”。大多数发行版默认。</li>
+<li><code>1</code>：适合 Redis 这类会 fork 子进程做 RDB 快照的场景（fork 需要复制页表，严格记账会失败），但把风险完全推给运行时。</li>
+<li><code>2</code>：最安全，但要注意 <strong>JVM 的 <code>-Xmx</code> 在启动时不一定 commit</strong>（除非 <code>AlwaysPreTouch</code>），所以它拦不住”启动时正常、运行中 OOM”。</li>
+</ul>
+<h3 id="1-3-RSS-里到底有什么"><a href="#1-3-RSS-里到底有什么" class="headerlink" title="1.3 RSS 里到底有什么"></a>1.3 RSS 里到底有什么</h3><figure class="highlight bash"><table><tr><td class="gutter"><pre><span class="line">1</span><br></pre></td><td class="code"><pre><span class="line">grep -E <span class="string">&quot;VmRSS|RssAnon|RssFile|RssShmem&quot;</span> /proc/&lt;pid&gt;/status</span><br></pre></td></tr></table></figure>
+
+<table>
+<thead>
+<tr>
+<th>字段</th>
+<th>含义</th>
+<th>可回收性</th>
+</tr>
+</thead>
+<tbody><tr>
+<td><code>RssAnon</code></td>
+<td>匿名页（堆、栈、DirectByteBuffer）</td>
+<td>只能 swap，不能丢</td>
+</tr>
+<tr>
+<td><code>RssFile</code></td>
+<td>文件映射页（jar、mmap 文件、page cache）</td>
+<td><strong>可直接丢弃，需要时重读</strong></td>
+</tr>
+<tr>
+<td><code>RssShmem</code></td>
+<td>共享内存（tmpfs、shm）</td>
+<td>依赖 backing</td>
+</tr>
+</tbody></table>
+<p>这解释了一个常见困惑：<strong>Java 进程 RSS 远大于 <code>-Xmx</code>，但不一定是泄漏</strong>。堆外有：</p>
+<ul>
+<li>Metaspace &#x2F; CodeCache &#x2F; 线程栈（<code>-Xss × 线程数</code>）；</li>
+<li><code>DirectByteBuffer</code>（Netty 的 pooled direct buffer 常占几百 MB）；</li>
+<li>GC 自身的元数据（G1 的 card table、ZGC 的 forwarding table）；</li>
+<li>glibc malloc arena（多线程下每个线程可能有一个 64MB 的 arena，<code>MALLOC_ARENA_MAX</code> 可限制）；</li>
+<li>JNI&#x2F;native 库（压缩库、加解密、ONNX Runtime）。</li>
+</ul>
+<hr>
+<h2 id="二、OOM-裁决：内核怎么挑人"><a href="#二、OOM-裁决：内核怎么挑人" class="headerlink" title="二、OOM 裁决：内核怎么挑人"></a>二、OOM 裁决：内核怎么挑人</h2><h3 id="2-1-badness-打分"><a href="#2-1-badness-打分" class="headerlink" title="2.1 badness 打分"></a>2.1 badness 打分</h3><p>当内存回收（直接回收 + kswapd）都无法满足分配时，内核调用 <code>out_of_memory()</code>，对每个进程算一个 <strong>badness 分数（0~1000）</strong>：</p>
+<figure class="highlight plaintext"><table><tr><td class="gutter"><pre><span class="line">1</span><br><span class="line">2</span><br></pre></td><td class="code"><pre><span class="line">badness ≈ (进程 RSS + swap + page_table) / 总可用内存 × 1000</span><br><span class="line">          × oom_score_adj 调整</span><br></pre></td></tr></table></figure>
+
+<p>实际公式（<code>oom_badness</code>）：</p>
+<figure class="highlight plaintext"><table><tr><td class="gutter"><pre><span class="line">1</span><br><span class="line">2</span><br><span class="line">3</span><br><span class="line">4</span><br></pre></td><td class="code"><pre><span class="line">points = get_mm_rss(mm) + get_mm_counter(mm, MM_SWAPENTS) + mm_pgtables_bytes(mm)/PAGE_SIZE</span><br><span class="line">points = points * 1000 / totalpages</span><br><span class="line">points += oom_score_adj * totalpages / 1000</span><br><span class="line">若进程有 CAP_SYS_ADMIN 或为 root，points 打 3% 折扣（历史行为，现已弱化）</span><br></pre></td></tr></table></figure>
+
+<p>关键结论：</p>
+<ol>
+<li><strong>谁占得多，谁先死</strong>；</li>
+<li><strong><code>oom_score_adj</code> 可以强行干预</strong>，范围 <code>-1000</code>（永不被杀）到 <code>1000</code>（优先被杀）；</li>
+<li>打分为 0 的进程（几乎不占内存）不会优先被杀，但<strong>如果所有进程都是 0，内核只能按顺序杀</strong>，此时”杀谁”是随机的。</li>
+</ol>
+<h3 id="2-2-一个真实的反例"><a href="#2-2-一个真实的反例" class="headerlink" title="2.2 一个真实的反例"></a>2.2 一个真实的反例</h3><p>线上常见配置：</p>
+<figure class="highlight bash"><table><tr><td class="gutter"><pre><span class="line">1</span><br><span class="line">2</span><br></pre></td><td class="code"><pre><span class="line"><span class="comment"># 有人抄来的&quot;优化&quot;</span></span><br><span class="line"><span class="built_in">echo</span> -1000 &gt; /proc/$(pgrep -f myapp)/oom_score_adj</span><br></pre></td></tr></table></figure>
+
+<p>结果是：Java 进程永不被杀，<strong>内核转而去杀 sshd、监控 agent、甚至 systemd</strong>，机器彻底失联。<code>-1000</code> 只应该给”绝对不能死、且不会泄漏”的关键进程（比如 kubelet 的某些组件），绝不能给业务 JVM。</p>
+<p>正确姿势是<strong>相对调整</strong>：</p>
+<figure class="highlight bash"><table><tr><td class="gutter"><pre><span class="line">1</span><br><span class="line">2</span><br></pre></td><td class="code"><pre><span class="line"><span class="comment"># 业务 JVM 略高，让它在同等条件下优先被牺牲</span></span><br><span class="line"><span class="built_in">echo</span> 200 &gt; /proc/$(pgrep -f myapp)/oom_score_adj</span><br></pre></td></tr></table></figure>
+
+<h3 id="2-3-cgroup-v2-的-memcg-OOM"><a href="#2-3-cgroup-v2-的-memcg-OOM" class="headerlink" title="2.3 cgroup v2 的 memcg OOM"></a>2.3 cgroup v2 的 memcg OOM</h3><p>容器里有两套 OOM：</p>
+<table>
+<thead>
+<tr>
+<th>类型</th>
+<th>触发条件</th>
+<th>影响范围</th>
+<th>观测</th>
+</tr>
+</thead>
+<tbody><tr>
+<td><strong>memcg OOM</strong></td>
+<td>cgroup 的 <code>memory.max</code> 被打满且回收失败</td>
+<td>只杀本 cgroup 内的进程</td>
+<td><code>memory.events</code> 的 <code>oom</code>&#x2F;<code>oom_kill</code></td>
+</tr>
+<tr>
+<td><strong>global OOM</strong></td>
+<td>整机内存耗尽</td>
+<td>可能杀任何进程</td>
+<td><code>dmesg</code> 的 <code>Out of memory: Killed process</code></td>
+</tr>
+</tbody></table>
+<p>容器里最常见的是 memcg OOM，表现是 <code>exit 137</code>（128 + SIGKILL 9），<code>kubectl describe pod</code> 显示 <code>Last State: Terminated, Reason: OOMKilled</code>。</p>
+<figure class="highlight bash"><table><tr><td class="gutter"><pre><span class="line">1</span><br><span class="line">2</span><br><span class="line">3</span><br><span class="line">4</span><br><span class="line">5</span><br><span class="line">6</span><br><span class="line">7</span><br></pre></td><td class="code"><pre><span class="line"><span class="comment"># 容器内确认</span></span><br><span class="line"><span class="built_in">cat</span> /sys/fs/cgroup/memory.events</span><br><span class="line"><span class="comment"># low 0</span></span><br><span class="line"><span class="comment"># high 12</span></span><br><span class="line"><span class="comment"># max 340</span></span><br><span class="line"><span class="comment"># oom 3</span></span><br><span class="line"><span class="comment"># oom_kill 3      ← 被杀了 3 次</span></span><br></pre></td></tr></table></figure>
+
+<p><code>memory.high</code> 是”软限”，超过后进程被限流（throttle）而不是杀；<code>memory.max</code> 是硬限，超过就 OOM。<strong><code>high</code> 大量增长说明已经贴边运行</strong>，是比 <code>oom_kill</code> 更早的预警信号。</p>
+<h3 id="2-4-memory-oom-group：整组一起死"><a href="#2-4-memory-oom-group：整组一起死" class="headerlink" title="2.4 memory.oom.group：整组一起死"></a>2.4 <code>memory.oom.group</code>：整组一起死</h3><p>cgroup v2 新增 <code>memory.oom.group=1</code>：OOM 时杀掉 cgroup 内<strong>所有</strong>进程，而不是挑一个。这对”多进程协作”的容器（sidecar + 主进程）很重要 —— 否则主进程被杀、sidecar 还在，会不断重启、不断失败。</p>
+<hr>
+<h2 id="三、JVM-与内核的博弈"><a href="#三、JVM-与内核的博弈" class="headerlink" title="三、JVM 与内核的博弈"></a>三、JVM 与内核的博弈</h2><h3 id="3-1-堆大小怎么定"><a href="#3-1-堆大小怎么定" class="headerlink" title="3.1 堆大小怎么定"></a>3.1 堆大小怎么定</h3><p>容器的资源限制和 JVM 的认知经常对不上：</p>
+<figure class="highlight bash"><table><tr><td class="gutter"><pre><span class="line">1</span><br><span class="line">2</span><br><span class="line">3</span><br><span class="line">4</span><br></pre></td><td class="code"><pre><span class="line"><span class="comment"># K8s</span></span><br><span class="line">resources:</span><br><span class="line">  requests: &#123; memory: <span class="string">&quot;2Gi&quot;</span> &#125;</span><br><span class="line">  limits:   &#123; memory: <span class="string">&quot;2Gi&quot;</span> &#125;</span><br></pre></td></tr></table></figure>
+
+<p>在 JDK 10+ 的 <code>UseContainerSupport</code> 下，JVM 读 <code>memory.max</code>，默认 <code>MaxHeapSize = 容器内存 × 1/4</code>。2Gi 容器 → 堆 512MB。这通常<strong>太小</strong>，因为堆外还要几百 MB。</p>
+<p>推荐显式设定：</p>
+<figure class="highlight bash"><table><tr><td class="gutter"><pre><span class="line">1</span><br><span class="line">2</span><br><span class="line">3</span><br><span class="line">4</span><br><span class="line">5</span><br></pre></td><td class="code"><pre><span class="line">-XX:MaxRAMPercentage=65.0     <span class="comment"># 堆占容器内存 65%</span></span><br><span class="line">-XX:InitialRAMPercentage=65.0</span><br><span class="line">-XX:+AlwaysPreTouch           <span class="comment"># 启动时预触，把 commit 落到实处</span></span><br><span class="line">-XX:MaxDirectMemorySize=256m  <span class="comment"># 显式限制堆外</span></span><br><span class="line">-XX:+ExitOnOutOfMemoryError   <span class="comment"># 堆溢出时主动退出，别留半死不活的进程</span></span><br></pre></td></tr></table></figure>
+
+<p>为什么是 65% 而不是 80%？因为剩下 35% 要装：Metaspace（100~300MB）、CodeCache（240MB 上限）、线程栈（500 线程 × 1MB &#x3D; 500MB）、DirectBuffer、GC 元数据、glibc arena、JNI。</p>
+<h3 id="3-2-AlwaysPreTouch-是双刃剑"><a href="#3-2-AlwaysPreTouch-是双刃剑" class="headerlink" title="3.2 AlwaysPreTouch 是双刃剑"></a>3.2 <code>AlwaysPreTouch</code> 是双刃剑</h3><p><code>-XX:+AlwaysPreTouch</code> 在启动时把整个堆的每一页都写一遍，好处是：</p>
+<ul>
+<li>运行期不再有缺页中断，延迟更稳；</li>
+<li>commit 落到实处，<code>overcommit_memory=2</code> 时能在启动阶段就暴露配置问题。</li>
+</ul>
+<p>坏处是：</p>
+<ul>
+<li><strong>启动变慢</strong>（8GB 堆要写 8GB，云盘上可能几十秒）；</li>
+<li><strong>RSS 立刻等于 Xmx</strong>，容器内存瞬时打满，滚动发布时容易触发驱逐；</li>
+<li>与 <code>zram/zswap</code> 配合时，会提前把大量页压进 swap，得不偿失。</li>
+</ul>
+<p>建议：延迟敏感的核心服务开，批处理&#x2F;弹性伸缩的服务不开。</p>
+<h3 id="3-3-堆外内存才是真凶"><a href="#3-3-堆外内存才是真凶" class="headerlink" title="3.3 堆外内存才是真凶"></a>3.3 堆外内存才是真凶</h3><p>一个典型的”堆很健康但容器一直 OOM”的案例：</p>
+<figure class="highlight bash"><table><tr><td class="gutter"><pre><span class="line">1</span><br><span class="line">2</span><br><span class="line">3</span><br><span class="line">4</span><br><span class="line">5</span><br><span class="line">6</span><br><span class="line">7</span><br><span class="line">8</span><br><span class="line">9</span><br></pre></td><td class="code"><pre><span class="line"><span class="comment"># 容器 4Gi，堆 2.5Gi，RSS 3.9Gi 且持续上涨</span></span><br><span class="line">jcmd 1 VM.native_memory summary</span><br><span class="line"><span class="comment"># Total: reserved=4100MB, committed=3800MB</span></span><br><span class="line"><span class="comment">#   Java Heap: 2560MB</span></span><br><span class="line"><span class="comment">#   Class:      180MB</span></span><br><span class="line"><span class="comment">#   Thread:     320MB   ← 640 个线程</span></span><br><span class="line"><span class="comment">#   Code:       240MB</span></span><br><span class="line"><span class="comment">#   GC:         210MB</span></span><br><span class="line"><span class="comment">#   Internal:   290MB   ← DirectByteBuffer 池</span></span><br></pre></td></tr></table></figure>
+
+<p>定位手段：</p>
+<figure class="highlight bash"><table><tr><td class="gutter"><pre><span class="line">1</span><br><span class="line">2</span><br><span class="line">3</span><br><span class="line">4</span><br><span class="line">5</span><br><span class="line">6</span><br><span class="line">7</span><br></pre></td><td class="code"><pre><span class="line"><span class="comment"># 1. 打开 NMT（需重启）</span></span><br><span class="line">-XX:NativeMemoryTracking=summary</span><br><span class="line"><span class="comment"># 2. 对比基线</span></span><br><span class="line">jcmd 1 VM.native_memory baseline</span><br><span class="line">jcmd 1 VM.native_memory summary.diff</span><br><span class="line"><span class="comment"># 3. 看 DirectBuffer</span></span><br><span class="line">jcmd 1 VM.native_memory detail | grep -A3 <span class="string">&quot;Other&quot;</span></span><br></pre></td></tr></table></figure>
+
+<p>Netty 的 <code>PlatformDependent.maxDirectMemory()</code> 默认等于 <code>-Xmx</code>，也就是说<strong>堆外可能再吃一份和堆一样大的内存</strong>。生产必须显式 <code>-Dio.netty.maxDirectMemory</code> 或 <code>-XX:MaxDirectMemorySize</code>。</p>
+<hr>
+<h2 id="四、治理：从”被杀”到”提前预警”"><a href="#四、治理：从”被杀”到”提前预警”" class="headerlink" title="四、治理：从”被杀”到”提前预警”"></a>四、治理：从”被杀”到”提前预警”</h2><h3 id="4-1-用-PSI-做早期预警"><a href="#4-1-用-PSI-做早期预警" class="headerlink" title="4.1 用 PSI 做早期预警"></a>4.1 用 PSI 做早期预警</h3><p><code>/proc/pressure/memory</code> 给出”因为内存压力而 stall 的时间占比”：</p>
+<figure class="highlight bash"><table><tr><td class="gutter"><pre><span class="line">1</span><br><span class="line">2</span><br><span class="line">3</span><br></pre></td><td class="code"><pre><span class="line"><span class="built_in">cat</span> /proc/pressure/memory</span><br><span class="line"><span class="comment"># some avg10=12.34 avg60=8.21 avg300=4.02 total=12345678</span></span><br><span class="line"><span class="comment"># full avg10=3.11  avg60=1.92 avg300=0.88 total=3456789</span></span><br></pre></td></tr></table></figure>
+
+<p><code>full</code> 表示<strong>所有任务都被阻塞</strong>（真的没内存了），比 RSS 更能反映”用户感知到的卡顿”。基于 PSI 的守护进程（<code>systemd-oomd</code>、<code>earlyoom</code>）会在真正 OOM 前主动杀进程，避免内核在”最坏时刻”随机挑人。</p>
+<figure class="highlight bash"><table><tr><td class="gutter"><pre><span class="line">1</span><br><span class="line">2</span><br></pre></td><td class="code"><pre><span class="line"><span class="comment"># earlyoom：可用内存低于 10% 且 swap 低于 10% 时，杀 oom_score 最高的进程</span></span><br><span class="line">earlyoom -m 10 -s 10 --avoid <span class="string">&#x27;(^|/)(sshd|systemd)$&#x27;</span> --prefer <span class="string">&#x27;(^|/)java$&#x27;</span></span><br></pre></td></tr></table></figure>
+
+<p>这比内核 OOM 好在：<strong>它有时间选，而且可以配置偏好</strong>。</p>
+<h3 id="4-2-分层设限"><a href="#4-2-分层设限" class="headerlink" title="4.2 分层设限"></a>4.2 分层设限</h3><figure class="highlight plaintext"><table><tr><td class="gutter"><pre><span class="line">1</span><br><span class="line">2</span><br><span class="line">3</span><br><span class="line">4</span><br><span class="line">5</span><br></pre></td><td class="code"><pre><span class="line">节点层：systemd-oomd 保底，防止整机失联</span><br><span class="line">  └─ Pod 层：requests=limits（Guaranteed QoS，最后被驱逐）</span><br><span class="line">       └─ 容器层：memory.max 硬限 + memory.high 软限（提前限流）</span><br><span class="line">            └─ JVM 层：MaxRAMPercentage 65% + MaxDirectMemorySize</span><br><span class="line">                 └─ 应用层：有界队列、连接池上限、缓存容量上限</span><br></pre></td></tr></table></figure>
+
+<p>任何一层缺失，压力都会穿透到下一层，最后以”进程被杀”的形式爆发。</p>
+<h3 id="4-3-一个可复现的实验"><a href="#4-3-一个可复现的实验" class="headerlink" title="4.3 一个可复现的实验"></a>4.3 一个可复现的实验</h3><figure class="highlight bash"><table><tr><td class="gutter"><pre><span class="line">1</span><br><span class="line">2</span><br><span class="line">3</span><br><span class="line">4</span><br><span class="line">5</span><br><span class="line">6</span><br><span class="line">7</span><br><span class="line">8</span><br><span class="line">9</span><br><span class="line">10</span><br><span class="line">11</span><br><span class="line">12</span><br><span class="line">13</span><br><span class="line">14</span><br><span class="line">15</span><br><span class="line">16</span><br><span class="line">17</span><br><span class="line">18</span><br><span class="line">19</span><br></pre></td><td class="code"><pre><span class="line"><span class="comment"># 1. 起一个 512Mi 限制的容器</span></span><br><span class="line">docker run -d --name oomtest --memory=512m --memory-swap=512m \</span><br><span class="line">  eclipse-temurin:21-jre <span class="built_in">sleep</span> infinity</span><br><span class="line"></span><br><span class="line"><span class="comment"># 2. 里面跑一个不断分配堆外内存的 Java 程序（不受 -Xmx 限制）</span></span><br><span class="line">docker <span class="built_in">exec</span> oomtest sh -c <span class="string">&#x27;cat &gt; /tmp/Hog.java &lt;&lt;EOF</span></span><br><span class="line"><span class="string">public class Hog &#123;</span></span><br><span class="line"><span class="string">  public static void main(String[] a) throws Exception &#123;</span></span><br><span class="line"><span class="string">    var list = new java.util.ArrayList&lt;byte[]&gt;();</span></span><br><span class="line"><span class="string">    while (true) &#123; list.add(new byte[1024*1024]); Thread.sleep(50); &#125;</span></span><br><span class="line"><span class="string">  &#125;</span></span><br><span class="line"><span class="string">&#125;</span></span><br><span class="line"><span class="string">EOF</span></span><br><span class="line"><span class="string">java /tmp/Hog.java&#x27;</span></span><br><span class="line"></span><br><span class="line"><span class="comment"># 3. 观察</span></span><br><span class="line">docker inspect oomtest --format <span class="string">&#x27;&#123;&#123;.State.OOMKilled&#125;&#125;&#x27;</span></span><br><span class="line"><span class="built_in">cat</span> /sys/fs/cgroup/system.slice/docker-*.scope/memory.events</span><br><span class="line">dmesg | <span class="built_in">tail</span> -5</span><br></pre></td></tr></table></figure>
+
+<p>你会看到：<strong>没有 <code>OutOfMemoryError</code>，没有堆栈，进程直接消失，退出码 137</strong>。这就是”内核 OOM”和”JVM OOM”的区别。</p>
+<hr>
+<h2 id="五、与内存回收机制的边界"><a href="#五、与内存回收机制的边界" class="headerlink" title="五、与内存回收机制的边界"></a>五、与内存回收机制的边界</h2><p>站内已有三篇相邻文章，此处明确分工，避免混淆：</p>
+<table>
+<thead>
+<tr>
+<th>文章</th>
+<th>关注点</th>
+</tr>
+</thead>
+<tbody><tr>
+<td><code>linux-memory-reclaim-watermark-kswapd-deep-dive</code></td>
+<td>水位线、kswapd、直接回收 —— <strong>“内存怎么被回收”</strong></td>
+</tr>
+<tr>
+<td><code>jvm-container-cgroup-memory-deep-dive</code></td>
+<td>cgroup 限制、<code>UseContainerSupport</code>、K8s OOMKilled 排查 —— <strong>“JVM 怎么看容器”</strong></td>
+</tr>
+<tr>
+<td><code>k8s-pod-eviction-jvm-memory-governance</code></td>
+<td>QoS、驱逐、<code>memory.high</code> —— <strong>“K8s 怎么赶人”</strong></td>
+</tr>
+<tr>
+<td><strong>本篇</strong></td>
+<td>commit 记账、overcommit 三档、badness 打分 —— <strong>“内核按什么规则挑人杀”</strong></td>
+</tr>
+</tbody></table>
+<p>四篇连起来才是完整链路：<strong>回收失败 → 触发 OOM → 打分裁决 → 进程消失</strong>。</p>
+<hr>
+<h2 id="六、生产踩坑"><a href="#六、生产踩坑" class="headerlink" title="六、生产踩坑"></a>六、生产踩坑</h2><p><strong>坑 1：以为 <code>-Xmx</code> 就是内存上限。</strong><br>容器 4Gi、堆 3.5Gi，看起来”还有 500MB”，实际 Metaspace + 线程栈 + DirectBuffer 轻松超 800MB。堆占比别超过 70%。</p>
+<p><strong>坑 2：<code>oom_score_adj=-1000</code> 给业务进程。</strong><br>结果内核去杀 sshd&#x2F;监控 agent，机器失联、指标断掉，故障持续时间翻倍。</p>
+<p><strong>坑 3：<code>overcommit_memory=2</code> 后 Redis fork 失败。</strong><br>RDB 快照时 <code>fork</code> 需要复制页表，严格记账下 <code>Committed_AS</code> 已经贴顶，fork 直接失败。要么给足 swap，要么保持 0。</p>
+<p><strong>坑 4：<code>requests</code> 远小于 <code>limits</code>，QoS 是 Burstable。</strong><br>节点压力大时，这类 Pod 是第一批被驱逐的。核心服务用 Guaranteed（requests &#x3D;&#x3D; limits），并且 <code>memory.max</code> 要留出堆外余量。</p>
+<p><strong>坑 5：<code>AlwaysPreTouch</code> + 滚动发布。</strong><br>新 Pod 启动瞬间 RSS 打满，节点来不及驱逐，直接触发整机 OOM。要么预触期间放宽限制，要么用 <code>-XX:+UseTransparentHugePages</code> + 分批发布。</p>
+<p><strong>坑 6：没有 <code>hs_err</code> 就等于”没有线索”。</strong><br>内核 OOM 不会留 Java 日志，必须靠 <code>dmesg</code>、<code>memory.events</code>、<code>kubectl describe</code>、以及应用侧的 RSS&#x2F;堆外指标。<strong>没有监控就等于没有现场</strong>。</p>
+<hr>
+<h2 id="七、面试追问"><a href="#七、面试追问" class="headerlink" title="七、面试追问"></a>七、面试追问</h2><p><strong>Q1：为什么 <code>malloc</code> 成功了还会 OOM？</strong><br>因为 <code>malloc</code> 只分配虚拟地址空间（记账），物理页在第一次写时才分配。<code>overcommit_memory=0/1</code> 下内核允许”允诺超过实际”，等到真的不够时只能杀进程。这是设计取舍：让”申请大内存但只用一点”的程序能跑。</p>
+<p><strong>Q2：RSS 比 <code>-Xmx</code> 大很多，是内存泄漏吗？</strong><br>不一定。堆外有 Metaspace、CodeCache、线程栈、DirectBuffer、GC 元数据、glibc arena、JNI。要看 NMT 的 <code>committed</code> 分布，以及 <code>RssAnon</code> 是否随时间单调上涨。<strong>稳定在高位是正常，持续上涨才是泄漏</strong>。</p>
+<p><strong>Q3：<code>memory.high</code> 和 <code>memory.max</code> 的区别？</strong><br><code>high</code> 是软限：超过后内核会限流（让分配变慢）并积极回收，但不杀进程；<code>max</code> 是硬限：超过且回收失败就 OOM。生产建议设 <code>high = max × 0.9</code>，让限流先发生。</p>
+<p><strong>Q4：为什么 OOM Killer 有时会杀”最无辜”的进程？</strong><br>badness 打分只在”有内存”的进程间比较；如果候选进程的分数都接近（比如都是刚启动的小进程），内核按遍历顺序杀，表现为随机。<code>oom_score_adj</code> 是唯一能稳定干预的手段。</p>
+<p><strong>Q5：<code>-XX:+ExitOnOutOfMemoryError</code> 有什么用？</strong><br>JVM 堆 OOM 后，进程往往”半死不活”（线程死掉、连接不断、健康检查还通过），流量继续打进来。这个参数让 JVM 立即退出，交给编排系统重启，缩短故障窗口。注意它<strong>对内核 OOM 无效</strong> —— 那种情况进程已经被 SIGKILL 了。</p>
+<p><strong>Q6：容器里 <code>free</code> 显示内存充足，为什么还被 OOMKilled？</strong><br><code>free</code> 看的是宿主或 netns 的全局内存，不看 cgroup 限额。容器要读 <code>/sys/fs/cgroup/memory.current</code> 与 <code>memory.max</code>。这是最常见的误判来源。</p>
+<hr>
+<h2 id="总结"><a href="#总结" class="headerlink" title="总结"></a>总结</h2><ul>
+<li>Linux 的”虚拟内存”和”物理内存”是两本账，<code>overcommit_memory</code> 决定允许多大缺口。</li>
+<li>内核 OOM 按 badness 打分挑人，<code>oom_score_adj</code> 是唯一稳定的干预手段，但<strong>别给业务进程 -1000</strong>。</li>
+<li>容器里 memcg OOM 与全局 OOM 要分开看；<code>memory.high</code> 是比 <code>oom_kill</code> 更早的预警。</li>
+<li>JVM 侧要把堆控制在容器内存的 65% 左右，显式限制 DirectMemory，用 NMT 定位堆外增长。</li>
+<li>治理的关键不是”调大内存”，而是<strong>分层设限 + PSI 预警 + 有界队列</strong>，让压力在变成 SIGKILL 之前被消化掉。</li>
+</ul>
+</article><div class="post-copyright"><div class="post-copyright__author"><span class="post-copyright-meta"><i class="fas fa-circle-user fa-fw"></i>文章作者: </span><span class="post-copyright-info"><a href="https://jiweidong.github.io">东哥</a></span></div><div class="post-copyright__type"><span class="post-copyright-meta"><i class="fas fa-square-arrow-up-right fa-fw"></i>文章链接: </span><span class="post-copyright-info"><a href="https://jiweidong.github.io/2026/12/04/linux-memory-overcommit-oom-killer-deep-dive/">https://jiweidong.github.io/2026/12/04/linux-memory-overcommit-oom-killer-deep-dive/</a></span></div><div class="post-copyright__notice"><span class="post-copyright-meta"><i class="fas fa-circle-exclamation fa-fw"></i>版权声明: </span><span class="post-copyright-info">本博客所有文章除特别声明外，均采用 <a href="https://creativecommons.org/licenses/by-nc-sa/4.0/" target="_blank">CC BY-NC-SA 4.0</a> 许可协议。转载请注明来源 <a href="https://jiweidong.github.io" target="_blank">东哥的技术博客</a>！</span></div></div><div class="tag_share"><div class="post-meta__tag-list"><a class="post-meta__tags" href="/tags/JVM/">JVM</a><a class="post-meta__tags" href="/tags/Linux/">Linux</a><a class="post-meta__tags" href="/tags/%E5%86%85%E5%AD%98/">内存</a><a class="post-meta__tags" href="/tags/OOM/">OOM</a></div><div class="post-share"><div class="social-share" data-image="/img/butterfly-icon.png" data-sites="facebook,x,wechat,weibo,qq"></div><link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/butterfly-extsrc@1.1.6/sharejs/dist/css/share.min.css" media="print" onload="this.media='all'"><script src="https://cdn.jsdelivr.net/npm/butterfly-extsrc@1.1.6/sharejs/dist/js/social-share.min.js" defer></script></div></div><nav class="pagination-post" id="pagination"><a class="pagination-related" href="/2026/12/04/java-llm-conversation-affinity-sticky-routing-deep-practice/" title="【Java AI】有状态对话服务的会话亲和与路由深度实战：粘性、前缀缓存局部性与优雅摘流"><div class="cover" style="background: var(--default-bg-color)"></div><div class="info"><div class="info-1"><div class="info-item-1">上一篇</div><div class="info-item-2">【Java AI】有状态对话服务的会话亲和与路由深度实战：粘性、前缀缓存局部性与优雅摘流</div></div><div class="info-2"><div class="info-item-1">【Java AI】有状态对话服务的会话亲和与路由深度实战前言所有”AI 应用是无状态的”这句话，在流量上来之后都会被打脸。 一个典型的 LLM 对话服务，看起来只是”收请求 → 拼 prompt → 调模型 → 流式返回”，无状态、可随意扩缩容。但真跑起来你会发现三个东西把它变成了事实上的有状态服务：  会话历史：多轮对话要带上下文，历史存在哪、谁能读到； 前缀缓存（Prompt Caching）：模型侧对相同前缀有缓存，请求落到不同副本，命中率断崖式下跌； 流式长连接：一次 SSE 可能持续 30~120 秒，扩缩容时不能说断就断。  本文讲怎么在 Java 侧把这三点处理好：用一致性哈希 + 会话路由表实现亲和，用优雅摘流保护长连接，并用指标证明”亲和确实带来了收益”。  一、先分清：哪些状态必须亲和，哪些不必不要一上来就做”全站粘性”。粘性是负载不均的温床。先按状态的性质分四层：    层 状态 存放位置 是否需要亲和    L1 会话历史 消息列表、工具调用记录 Redis &#x2F; PG（共享） 不需要，任何副本都能读   L2 会话运行态 正在生成的流、取消信号、...</div></div></div></a><a class="pagination-related" href="/2026/12/04/tcp-retransmission-rto-sack-deep-dive/" title="【网络深挖】TCP 重传机制全解析：RTO 估算、SACK、RACK-TLP 与 Java 应用尾延迟治理"><div class="cover" style="background: var(--default-bg-color)"></div><div class="info text-right"><div class="info-1"><div class="info-item-1">下一篇</div><div class="info-item-2">【网络深挖】TCP 重传机制全解析：RTO 估算、SACK、RACK-TLP 与 Java 应用尾延迟治理</div></div><div class="info-2"><div class="info-item-1">【网络深挖】TCP 重传机制全解析前言一个真实的问题：某 Java 服务平均响应 12ms，P99 是 210ms，P999 是 410ms。GC 正常、数据库正常、CPU 30%，火焰图上看不到热点。 答案往往藏在内核计数器里： 1234nstat -az | grep -E &quot;TcpRetransSegs|TCPTimeouts|TCPSynRetrans&quot;TcpRetransSegs                  4821      0.0TcpExtTCPTimeouts                391      0.0TcpExtTCPSynRetrans               12      0.0  391 次超时重传。Linux 的 TCP_RTO_MIN 是 200ms —— 一次 RTO 超时，就是 200ms 的停顿。270ms 的 P99 抖动、410ms 的 P999，和这个数字完全对得上。 重传不是”网络故障”，它是 TCP 的正常自愈机制。但它对尾延迟的伤害极大，而且绝大多数应用层监控看不见。这篇文章从 RTO 的...</div></div></div></a></nav><div class="relatedPosts"><div class="headline"><i class="fas fa-thumbs-up fa-fw"></i><span>相关推荐</span></div><div class="relatedPosts-list"><a class="pagination-related" href="/2026/12/03/linux-zram-zswap-memory-compression-deep-dive/" title="【性能调优】zram 与 zswap 内存压缩深度解析：为什么 Java 堆一旦换页，GC 停顿就会翻十倍"><div class="cover" style="background: var(--default-bg-color)"></div><div class="info text-center"><div class="info-1"><div class="info-item-1"><i class="far fa-calendar-alt fa-fw"></i> 2026-12-03</div><div class="info-item-2">【性能调优】zram 与 zswap 内存压缩深度解析：为什么 Java 堆一旦换页，GC 停顿就会翻十倍</div></div><div class="info-2"><div class="info-item-1">【性能调优】zram 与 zswap 内存压缩深度解析：为什么 Java 堆一旦换页，GC 停顿就会翻十倍前言内存不够时，Linux 有两条路：换出（swap） 和 压缩（zram&#x2F;zswap）。很多团队的做法是「直接关掉 swap」，但在容器密度高、内存超卖的机器上，关掉 swap 会让 OOM Killer 来得更早。 更麻烦的是 Java：堆被换出后，一次 Full GC 可能要把几个 GB 的页从 swap 拉回来，停顿从 50ms 变成 5 秒。这篇文章把 zram、zswap 的原理、参数、与 JVM 的交互讲清楚，并给出一套可落地的决策树。 站内已有 linux-memory-reclaim-watermark-kswapd-deep-dive（回收与水位）、jvm-container-cgroup-memory-deep-dive（cgroup 内存记账），本文专攻内存压缩层，不重复水位与 OOM 记账。 一、zram 与 zswap 是两条不同的路   维度 zram zswap    本质 内存中的块设备，当 swap 用 swap 的前端压缩缓存 ...</div></div></div></a><a class="pagination-related" href="/2026/08/12/jvm-metaspace-method-area-deep-dive/" title="【JVM 底层】方法区与元空间深度解析：从 PermGen 到 Metaspace 的演进与内存调优"><div class="cover" style="background: var(--default-bg-color)"></div><div class="info text-center"><div class="info-1"><div class="info-item-1"><i class="far fa-calendar-alt fa-fw"></i> 2026-08-12</div><div class="info-item-2">【JVM 底层】方法区与元空间深度解析：从 PermGen 到 Metaspace 的演进与内存调优</div></div><div class="info-2"><div class="info-item-1">【JVM 底层】方法区与元空间深度解析：从 PermGen 到 Metaspace 的演进与内存调优面试官：JDK 8 为什么要用 Metaspace 替换 PermGen？两者到底有什么区别？候选人：因为 PermGen 会 OOM，Metaspace 用的是本地内存…… 面试官：“那 Metaspace 会 OOM 吗？什么情况下会？” 这个问题背后是 JVM 内存区域中最”抽象”的一块——方法区。它存什么、什么时候分配、什么时候回收、为什么从堆搬到本地内存，今天一次讲透。  一、方法区（Method Area）：规范与实现1.1 规范层面JVM 规范定义：方法区是所有线程共享的内存区域，存储：  类的结构信息（字段、方法、接口、常量池等） 运行时常量池（Runtime Constant Pool，Class 文件常量池的运行态版本） 类变量（static 字段，JDK 7 后随对象移到堆） 方法字节码、JIT 编译后的机器码等  注意：方法区是 JVM 规范里的逻辑概念，不是具体实现。 1.2 实现层面（重点）   版本 实现 位置 默认上限    JDK 7 及之前 Pe...</div></div></div></a><a class="pagination-related" href="/2026/06/17/jvm-production-tuning-practice/" title="JVM 生产环境性能调优实战：案例、工具与参数精讲"><div class="cover" style="background: var(--default-bg-color)"></div><div class="info text-center"><div class="info-1"><div class="info-item-1"><i class="far fa-calendar-alt fa-fw"></i> 2026-06-17</div><div class="info-item-2">JVM 生产环境性能调优实战：案例、工具与参数精讲</div></div><div class="info-2"><div class="info-item-1">JVM 生产环境性能调优实战：案例、工具与参数精讲一、JVM 调优的本质JVM 调优的核心目标不是”把 GC 延迟降到 0”——这是不可能的。真正的目标是在可用资源范围内，找到 GC 频率、GC 停顿时间和吞吐量之间的最优平衡。 1.1 调优三角12345678910111213      吞吐量      ▲     /|\    / | \   /  |  \  /   |   \ /    |    \────────────► 低延迟      \       \        \         ▼       内存占用  三种指标互斥：不能既要吞吐高、又要延迟低、还要内存省。    场景 优先级排序 调优方向    在线交易系统 延迟 &gt; 吞吐 &gt; 内存 G1 &#x2F; ZGC，减少 STW   批处理系统 吞吐 &gt; 内存 &gt; 延迟 Parallel GC，拉大堆内存   流式计算 吞吐 &gt; 延迟 &gt; 内存 G1 &#x2F; Parallel，调优新生代   微服务（边缘） 内存 &gt; 延迟 &gt; 吞吐 减小堆内存，Z...</div></div></div></a><a class="pagination-related" href="/2026/08/25/jvm-object-lifecycle-full-journey-deep-dive/" title="【JVM 实战】对象的一生：从栈上分配到老年代晋升的完整路径与 GC 触发时机"><div class="cover" style="background: var(--default-bg-color)"></div><div class="info text-center"><div class="info-1"><div class="info-item-1"><i class="far fa-calendar-alt fa-fw"></i> 2026-08-25</div><div class="info-item-2">【JVM 实战】对象的一生：从栈上分配到老年代晋升的完整路径与 GC 触发时机</div></div><div class="info-2"><div class="info-item-1">【JVM 实战】对象的一生：从栈上分配到老年代晋升的完整路径与 GC 触发时机面试官：new 出来的对象一定在堆上吗？什么情况下对象直接进老年代？很多人以为 new Object() 就是”堆里分配一块内存”——太天真了。一个对象从诞生到被回收，要经过”栈上分配 → TLAB → Eden → Survivor → 老年代”的层层关卡，每一关都有 JVM 的参数和策略在把关。本文完整梳理一个对象的”一生”，顺便把面试里所有”什么对象进老年代”的问题一网打尽。 一、对象的诞生：创建流程四步走1Object obj = new Object();  这行代码在 JVM 里经历四步： 123451. 类加载检查：检查 Object 类是否已加载、解析、初始化（没有则触发类加载）2. 分配内存：在堆上（或栈上）划一块空间3. 初始化零值：把内存空间置零（obj 的字段默认值：0 / null / false）4. 设置对象头 + 执行构造方法：设置 Mark Word（哈希码、GC 分代年龄、锁状态）、   Klass Pointer（指向类元数据），然后调用 &lt;init&gt; ...</div></div></div></a><a class="pagination-related" href="/2026/11/11/linux-transparent-hugepage-jvm-deep-dive/" title="【性能调优】透明大页（THP）与 JVM 深度解析：延迟尖刺、khugepaged 与容器配置"><div class="cover" style="background: var(--default-bg-color)"></div><div class="info text-center"><div class="info-1"><div class="info-item-1"><i class="far fa-calendar-alt fa-fw"></i> 2026-11-11</div><div class="info-item-2">【性能调优】透明大页（THP）与 JVM 深度解析：延迟尖刺、khugepaged 与容器配置</div></div><div class="info-2"><div class="info-item-1">【性能调优】透明大页（THP）与 JVM 深度解析：延迟尖刺、khugepaged 与容器配置前言有一个很典型的线上现象：Java 服务 CPU、GC、QPS 全部正常，但 P99.9 每隔几十秒就冒出一个 200~800ms 的尖刺；抓 GC 日志没有长停顿，抓线程栈也看不到锁竞争，iostat 只有轻微波动。最后发现是宿主机 transparent_hugepage/enabled=always，khugepaged 在后台做页合并时抢了内存管理锁。 THP（Transparent Huge Pages）是一个”看起来只有收益、实际上经常带来延迟抖动”的内核特性。它对 JVM 的影响有三个层面：TLB 命中率（性能收益）、内存分配路径（compact 与 direct reclaim）、以及容器环境下的 RSS 计量与 OOM 判定。本文把这三点拆开讲清楚，并给出一套可验证的配置与观测方法。  一、为什么需要大页：TLB 与页表走查x86-64 默认页大小 4KB，虚拟地址到物理地址的翻译靠页表，页表项缓存就是 TLB：    页大小 覆盖 8GB 堆所需页数 TLB 条目需...</div></div></div></a><a class="pagination-related" href="/2026/11/16/k8s-pod-eviction-jvm-memory-governance-deep-dive/" title="【云原生】Kubernetes Pod 驱逐与 JVM 内存治理深度解析：QoS、memory.high 与 OOM 边界"><div class="cover" style="background: var(--default-bg-color)"></div><div class="info text-center"><div class="info-1"><div class="info-item-1"><i class="far fa-calendar-alt fa-fw"></i> 2026-11-16</div><div class="info-item-2">【云原生】Kubernetes Pod 驱逐与 JVM 内存治理深度解析：QoS、memory.high 与 OOM 边界</div></div><div class="info-2"><div class="info-item-1">【云原生】Kubernetes Pod 驱逐与 JVM 内存治理深度解析一、前言把 Java 应用搬进 Kubernetes 之后，很多团队都遇到过这样的怪事：容器退出码 137，但翻遍应用日志找不到 OutOfMemoryError；明明堆只用了 60%，Pod 却被反复驱逐；调大了 -Xmx，重启反而更频繁。 根因是：容器里的内存死亡路径不止一条。JVM 堆 OOM、cgroup OOM Kill、kubelet 驱逐、节点内核 OOM Killer，四条路径的触发者、判断依据、退出表现都不一样。只盯着 -Xmx 调参，等于在四条并行的高速公路上只修了一条。 本文按「谁在什么条件下杀进程」这条主线，把 Pod 驱逐与 JVM 内存治理拆开讲清楚，并给出可直接落地的配置模板与 Java 侧代码。   二、四条内存死亡路径2.1 全景对比   路径 触发者 判断依据 进程信号 K8s 侧表现 应用日志    JVM 堆 OOM JVM 自身 堆&#x2F;元空间&#x2F;直接内存超限 抛 OutOfMemoryError 可能仍 Running，随后崩溃 有明确异常栈   cg...</div></div></div></a></div></div></div><div class="aside-content" id="aside-content"><div class="card-widget card-info text-center"><div class="avatar-img"><img src="/img/butterfly-icon.png" onerror="this.onerror=null;this.src='/img/friend_404.gif'" alt="avatar"/></div><div class="author-info-name">东哥</div><div class="author-info-description">Java、SpringBoot、后端技术分享</div><div class="site-data"><a href="/archives/"><div class="headline">文章</div><div class="length-num">1027</div></a><a href="/tags/"><div class="headline">标签</div><div class="length-num">1115</div></a><a href="/categories/"><div class="headline">分类</div><div class="length-num">257</div></a></div><a id="card-info-btn" target="_blank" rel="noopener" href="https://github.com/jiweidong"><i class="fab fa-github"></i><span>关注我</span></a><div class="card-info-social-icons"><a class="social-icon" href="https://github.com/jiweidong" target="_blank" title="GitHub"><i class="fab fa-github" style="color: #24292e;"></i></a></div></div><div class="card-widget card-announcement"><div class="item-headline"><i class="fas fa-bullhorn fa-shake"></i><span>公告</span></div><div class="announcement_content">欢迎来到我的博客！分享技术和生活。</div></div><div class="sticky_layout"><div class="card-widget" id="card-toc"><div class="item-headline"><i class="fas fa-stream"></i><span>目录</span><span class="toc-percentage"></span></div><div class="toc-content"><ol class="toc"><li class="toc-item toc-level-1"><a class="toc-link" href="#%E3%80%90%E6%80%A7%E8%83%BD%E8%B0%83%E4%BC%98%E3%80%91Linux-%E5%86%85%E5%AD%98%E8%B6%85%E5%94%AE%E4%B8%8E-OOM-%E8%A3%81%E5%86%B3%E6%B7%B1%E5%BA%A6%E8%A7%A3%E6%9E%90"><span class="toc-number">1.</span> <span class="toc-text">【性能调优】Linux 内存超售与 OOM 裁决深度解析</span></a><ol class="toc-child"><li class="toc-item toc-level-2"><a class="toc-link" href="#%E5%89%8D%E8%A8%80"><span class="toc-number">1.1.</span> <span class="toc-text">前言</span></a></li><li class="toc-item toc-level-2"><a class="toc-link" href="#%E4%B8%80%E3%80%81Commit-%E8%AE%B0%E8%B4%A6%EF%BC%9A%E5%86%85%E6%A0%B8%E7%9A%84%E2%80%9D%E8%B4%A6%E6%9C%AC%E2%80%9D%E5%92%8C%E2%80%9D%E9%92%B1%E5%8C%85%E2%80%9D%E6%98%AF%E5%88%86%E5%BC%80%E7%9A%84"><span class="toc-number">1.2.</span> <span class="toc-text">一、Commit 记账：内核的”账本”和”钱包”是分开的</span></a><ol class="toc-child"><li class="toc-item toc-level-3"><a class="toc-link" href="#1-1-%E8%99%9A%E6%8B%9F%E5%86%85%E5%AD%98%E4%B8%8D%E7%AD%89%E4%BA%8E%E7%89%A9%E7%90%86%E5%86%85%E5%AD%98"><span class="toc-number">1.2.1.</span> <span class="toc-text">1.1 虚拟内存不等于物理内存</span></a></li><li class="toc-item toc-level-3"><a class="toc-link" href="#1-2-vm-overcommit-memory-%E4%B8%89%E6%A1%A3"><span class="toc-number">1.2.2.</span> <span class="toc-text">1.2 vm.overcommit_memory 三档</span></a></li><li class="toc-item toc-level-3"><a class="toc-link" href="#1-3-RSS-%E9%87%8C%E5%88%B0%E5%BA%95%E6%9C%89%E4%BB%80%E4%B9%88"><span class="toc-number">1.2.3.</span> <span class="toc-text">1.3 RSS 里到底有什么</span></a></li></ol></li><li class="toc-item toc-level-2"><a class="toc-link" href="#%E4%BA%8C%E3%80%81OOM-%E8%A3%81%E5%86%B3%EF%BC%9A%E5%86%85%E6%A0%B8%E6%80%8E%E4%B9%88%E6%8C%91%E4%BA%BA"><span class="toc-number">1.3.</span> <span class="toc-text">二、OOM 裁决：内核怎么挑人</span></a><ol class="toc-child"><li class="toc-item toc-level-3"><a class="toc-link" href="#2-1-badness-%E6%89%93%E5%88%86"><span class="toc-number">1.3.1.</span> <span class="toc-text">2.1 badness 打分</span></a></li><li class="toc-item toc-level-3"><a class="toc-link" href="#2-2-%E4%B8%80%E4%B8%AA%E7%9C%9F%E5%AE%9E%E7%9A%84%E5%8F%8D%E4%BE%8B"><span class="toc-number">1.3.2.</span> <span class="toc-text">2.2 一个真实的反例</span></a></li><li class="toc-item toc-level-3"><a class="toc-link" href="#2-3-cgroup-v2-%E7%9A%84-memcg-OOM"><span class="toc-number">1.3.3.</span> <span class="toc-text">2.3 cgroup v2 的 memcg OOM</span></a></li><li class="toc-item toc-level-3"><a class="toc-link" href="#2-4-memory-oom-group%EF%BC%9A%E6%95%B4%E7%BB%84%E4%B8%80%E8%B5%B7%E6%AD%BB"><span class="toc-number">1.3.4.</span> <span class="toc-text">2.4 memory.oom.group：整组一起死</span></a></li></ol></li><li class="toc-item toc-level-2"><a class="toc-link" href="#%E4%B8%89%E3%80%81JVM-%E4%B8%8E%E5%86%85%E6%A0%B8%E7%9A%84%E5%8D%9A%E5%BC%88"><span class="toc-number">1.4.</span> <span class="toc-text">三、JVM 与内核的博弈</span></a><ol class="toc-child"><li class="toc-item toc-level-3"><a class="toc-link" href="#3-1-%E5%A0%86%E5%A4%A7%E5%B0%8F%E6%80%8E%E4%B9%88%E5%AE%9A"><span class="toc-number">1.4.1.</span> <span class="toc-text">3.1 堆大小怎么定</span></a></li><li class="toc-item toc-level-3"><a class="toc-link" href="#3-2-AlwaysPreTouch-%E6%98%AF%E5%8F%8C%E5%88%83%E5%89%91"><span class="toc-number">1.4.2.</span> <span class="toc-text">3.2 AlwaysPreTouch 是双刃剑</span></a></li><li class="toc-item toc-level-3"><a class="toc-link" href="#3-3-%E5%A0%86%E5%A4%96%E5%86%85%E5%AD%98%E6%89%8D%E6%98%AF%E7%9C%9F%E5%87%B6"><span class="toc-number">1.4.3.</span> <span class="toc-text">3.3 堆外内存才是真凶</span></a></li></ol></li><li class="toc-item toc-level-2"><a class="toc-link" href="#%E5%9B%9B%E3%80%81%E6%B2%BB%E7%90%86%EF%BC%9A%E4%BB%8E%E2%80%9D%E8%A2%AB%E6%9D%80%E2%80%9D%E5%88%B0%E2%80%9D%E6%8F%90%E5%89%8D%E9%A2%84%E8%AD%A6%E2%80%9D"><span class="toc-number">1.5.</span> <span class="toc-text">四、治理：从”被杀”到”提前预警”</span></a><ol class="toc-child"><li class="toc-item toc-level-3"><a class="toc-link" href="#4-1-%E7%94%A8-PSI-%E5%81%9A%E6%97%A9%E6%9C%9F%E9%A2%84%E8%AD%A6"><span class="toc-number">1.5.1.</span> <span class="toc-text">4.1 用 PSI 做早期预警</span></a></li><li class="toc-item toc-level-3"><a class="toc-link" href="#4-2-%E5%88%86%E5%B1%82%E8%AE%BE%E9%99%90"><span class="toc-number">1.5.2.</span> <span class="toc-text">4.2 分层设限</span></a></li><li class="toc-item toc-level-3"><a class="toc-link" href="#4-3-%E4%B8%80%E4%B8%AA%E5%8F%AF%E5%A4%8D%E7%8E%B0%E7%9A%84%E5%AE%9E%E9%AA%8C"><span class="toc-number">1.5.3.</span> <span class="toc-text">4.3 一个可复现的实验</span></a></li></ol></li><li class="toc-item toc-level-2"><a class="toc-link" href="#%E4%BA%94%E3%80%81%E4%B8%8E%E5%86%85%E5%AD%98%E5%9B%9E%E6%94%B6%E6%9C%BA%E5%88%B6%E7%9A%84%E8%BE%B9%E7%95%8C"><span class="toc-number">1.6.</span> <span class="toc-text">五、与内存回收机制的边界</span></a></li><li class="toc-item toc-level-2"><a class="toc-link" href="#%E5%85%AD%E3%80%81%E7%94%9F%E4%BA%A7%E8%B8%A9%E5%9D%91"><span class="toc-number">1.7.</span> <span class="toc-text">六、生产踩坑</span></a></li><li class="toc-item toc-level-2"><a class="toc-link" href="#%E4%B8%83%E3%80%81%E9%9D%A2%E8%AF%95%E8%BF%BD%E9%97%AE"><span class="toc-number">1.8.</span> <span class="toc-text">七、面试追问</span></a></li><li class="toc-item toc-level-2"><a class="toc-link" href="#%E6%80%BB%E7%BB%93"><span class="toc-number">1.9.</span> <span class="toc-text">总结</span></a></li></ol></li></ol></div></div><div class="card-widget card-recent-post"><div class="item-headline"><i class="fas fa-history"></i><span>最新文章</span></div><div class="aside-list"><div class="aside-list-item no-cover"><div class="content"><a class="title" href="/2026/12/05/few-shot-example-selection-dynamic-prompt-deep-dive/" title="【AI 工程化】Few-shot 示例选择深度解析：动态检索、顺序偏差与 Token 预算分配">【AI 工程化】Few-shot 示例选择深度解析：动态检索、顺序偏差与 Token 预算分配</a><time datetime="2026-12-05T00:40:00.000Z" title="发表于 2026-12-05 08:40:00">2026-12-05</time></div></div><div class="aside-list-item no-cover"><div class="content"><a class="title" href="/2026/12/05/java-mcp-sampling-elicitation-resources-deep-practice/" title="【Java AI】MCP 反向通道深度实战：Sampling、Elicitation、Progress 与 Resources 订阅的 Java 落地">【Java AI】MCP 反向通道深度实战：Sampling、Elicitation、Progress 与 Resources 订阅的 Java 落地</a><time datetime="2026-12-05T00:30:00.000Z" title="发表于 2026-12-05 08:30:00">2026-12-05</time></div></div><div class="aside-list-item no-cover"><div class="content"><a class="title" href="/2026/12/05/linux-cpu-affinity-cpuset-irq-isolation-deep-dive/" title="【性能调优】CPU 亲和性、cpuset 与中断隔离深度解析：从 taskset 到 Java 线程绑核">【性能调优】CPU 亲和性、cpuset 与中断隔离深度解析：从 taskset 到 Java 线程绑核</a><time datetime="2026-12-05T00:20:00.000Z" title="发表于 2026-12-05 08:20:00">2026-12-05</time></div></div><div class="aside-list-item no-cover"><div class="content"><a class="title" href="/2026/12/05/kubernetes-resourcequota-limitrange-governance-deep-practice/" title="【云原生】ResourceQuota 与 LimitRange 深度实战：配额、默认值注入与多租户容量治理">【云原生】ResourceQuota 与 LimitRange 深度实战：配额、默认值注入与多租户容量治理</a><time datetime="2026-12-05T00:10:00.000Z" title="发表于 2026-12-05 08:10:00">2026-12-05</time></div></div><div class="aside-list-item no-cover"><div class="content"><a class="title" href="/2026/12/05/postgresql-wal-checkpoint-full-page-writes-deep-dive/" title="【PostgreSQL 深挖】WAL、Checkpoint 与全页写深度解析：一条 UPDATE 为什么写了 5 倍的数据">【PostgreSQL 深挖】WAL、Checkpoint 与全页写深度解析：一条 UPDATE 为什么写了 5 倍的数据</a><time datetime="2026-12-05T00:00:00.000Z" title="发表于 2026-12-05 08:00:00">2026-12-05</time></div></div></div></div></div></div></main><footer id="footer"><div class="footer-other"><div class="footer-copyright"><span class="copyright">&copy;&nbsp;2025 - 2026 By 东哥</span></div><div class="footer_custom_text"><div style="line-height: 1.8;">
+  <span>❤️ 分享Java、SpringBoot、后端技术</span><br>
+  <span><a href="https://github.com/jiweidong/" target="_blank" rel="noopener">京ICP备2026000001号</a></span><br>
+  <span><a href="https://github.com/jiweidong" target="_blank" rel="noopener">GitHub</a> | 
+  <a href="/sitemap.xml" target="_blank">站点地图</a></span>
+</div>
+</div></div></footer></div><div id="rightside"><div id="rightside-config-hide"><button id="readmode" type="button" title="阅读模式"><i class="fas fa-book-open"></i></button><button id="darkmode" type="button" title="日间和夜间模式切换"><i class="fas fa-adjust"></i></button><button id="hide-aside-btn" type="button" title="单栏和双栏切换"><i class="fas fa-arrows-alt-h"></i></button></div><div id="rightside-config-show"><button id="rightside-config" type="button" title="设置"><i class="fas fa-cog fa-spin"></i></button><button class="close" id="mobile-toc-button" type="button" title="目录"><i class="fas fa-list-ul"></i></button><button id="go-up" type="button" title="回到顶部"><span class="scroll-percent"></span><i class="fas fa-arrow-up"></i></button></div></div><div><script src="/js/utils.js?v=5.6.1"></script><script src="/js/main.js?v=5.6.1"></script><div class="js-pjax"></div><script async data-pjax src="//busuanzi.ibruce.info/busuanzi/2.3/busuanzi.pure.mini.js"></script></div></body></html>
