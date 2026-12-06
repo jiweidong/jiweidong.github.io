@@ -1,0 +1,601 @@
+<!DOCTYPE html><html lang="zh-CN" data-theme="light"><head><meta charset="UTF-8"><meta http-equiv="X-UA-Compatible" content="IE=edge"><meta name="viewport" content="width=device-width, initial-scale=1.0,viewport-fit=cover"><title>【JVM 底层】PerfData 与 hsperfdata 深度解析：jps/jstat 背后的共享内存文件 | 东哥的技术博客</title><meta name="author" content="东哥"><meta name="copyright" content="东哥"><meta name="format-detection" content="telephone=no"><meta name="theme-color" content="#ffffff"><meta name="description" content="【JVM 底层】PerfData 与 hsperfdata 深度解析：jps&#x2F;jstat 背后的共享内存文件前言线上排障时，我们习惯性敲下 jps -l、jstat -gcutil &lt;pid&gt; 1000。这两个命令几乎从不失手，于是很少有人追问一句：jps 是怎么“发现”JVM 的？jstat 又是从哪里读到堆使用率的？ 答案不是 JMX，也不是 attach API，而是一">
+<meta property="og:type" content="article">
+<meta property="og:title" content="【JVM 底层】PerfData 与 hsperfdata 深度解析：jps&#x2F;jstat 背后的共享内存文件">
+<meta property="og:url" content="https://jiweidong.github.io/2026/12/06/jvm-perfdata-hsperfdata-shared-memory-deep-dive/index.html">
+<meta property="og:site_name" content="东哥的技术博客">
+<meta property="og:description" content="【JVM 底层】PerfData 与 hsperfdata 深度解析：jps&#x2F;jstat 背后的共享内存文件前言线上排障时，我们习惯性敲下 jps -l、jstat -gcutil &lt;pid&gt; 1000。这两个命令几乎从不失手，于是很少有人追问一句：jps 是怎么“发现”JVM 的？jstat 又是从哪里读到堆使用率的？ 答案不是 JMX，也不是 attach API，而是一">
+<meta property="og:locale" content="zh_CN">
+<meta property="og:image" content="https://jiweidong.github.io/img/butterfly-icon.png">
+<meta property="article:published_time" content="2026-12-06T00:00:00.000Z">
+<meta property="article:modified_time" content="2026-12-06T00:01:48.521Z">
+<meta property="article:author" content="东哥">
+<meta property="article:tag" content="JVM">
+<meta property="article:tag" content="Java">
+<meta property="article:tag" content="PerfData">
+<meta property="article:tag" content="jstat">
+<meta property="article:tag" content="性能诊断">
+<meta name="twitter:card" content="summary">
+<meta name="twitter:image" content="https://jiweidong.github.io/img/butterfly-icon.png"><script type="application/ld+json">{
+  "@context": "https://schema.org",
+  "@type": "BlogPosting",
+  "headline": "【JVM 底层】PerfData 与 hsperfdata 深度解析：jps/jstat 背后的共享内存文件",
+  "url": "https://jiweidong.github.io/2026/12/06/jvm-perfdata-hsperfdata-shared-memory-deep-dive/",
+  "image": "https://jiweidong.github.io/img/butterfly-icon.png",
+  "datePublished": "2026-12-06T00:00:00.000Z",
+  "dateModified": "2026-12-06T00:01:48.521Z",
+  "author": [
+    {
+      "@type": "Person",
+      "name": "东哥",
+      "url": "https://jiweidong.github.io"
+    }
+  ]
+}</script><link rel="shortcut icon" href="/img/favicon.png"><link rel="canonical" href="https://jiweidong.github.io/2026/12/06/jvm-perfdata-hsperfdata-shared-memory-deep-dive/index.html"><link rel="preconnect" href="//cdn.jsdelivr.net"/><link rel="preconnect" href="//busuanzi.ibruce.info"/><link rel="stylesheet" href="/css/index.css?v=5.6.1"><link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/@fortawesome/fontawesome-free@7.3.1/css/all.min.css"><script>
+    (() => {
+      
+    const saveToLocal = {
+      set: (key, value, ttl) => {
+        const data = { value }
+
+        if (ttl != null) {
+          data.expiry = Date.now() + ttl * 86400000
+        }
+
+        localStorage.setItem(key, JSON.stringify(data))
+      },
+      get: key => {
+        const itemStr = localStorage.getItem(key)
+        if (!itemStr) return
+
+        try {
+          const data = JSON.parse(itemStr)
+
+          if (data.expiry && Date.now() > data.expiry) {
+            localStorage.removeItem(key)
+            return
+          }
+
+          return data.value
+        } catch {
+          localStorage.removeItem(key)
+        }
+      }
+    }
+
+    const scriptCache = new Map()
+    const cssCache = new Map()
+    window.btf = {
+      saveToLocal,
+      getScript: (url, attr = {}) => {
+        if (scriptCache.has(url)) {
+          return scriptCache.get(url)
+        }
+
+        const promise = new Promise((resolve, reject) => {
+          const script = document.createElement('script')
+
+          script.src = url
+          script.async = true
+
+          for (const key in attr) {
+            script.setAttribute(key, attr[key])
+          }
+
+          script.onload = resolve
+          script.onerror = reject
+
+          document.head.appendChild(script)
+        })
+
+        scriptCache.set(url, promise)
+
+        return promise
+      },
+      getCSS: (url, id) => {
+        if (cssCache.has(url)) {
+          return cssCache.get(url)
+        }
+
+        const promise = new Promise((resolve, reject) => {
+          const link = document.createElement('link')
+
+          link.rel = 'stylesheet'
+          link.href = url
+
+          if (id) {
+            link.id = id
+          }
+
+          link.onload = resolve
+          link.onerror = reject
+
+          document.head.appendChild(link)
+        })
+
+        cssCache.set(url, promise)
+
+        return promise
+      },
+      addGlobalFn: (key, fn, name = false, parent = window) => {
+        if (!false && key.startsWith('pjax')) return
+        const globalFn = parent.globalFn || {}
+        globalFn[key] = globalFn[key] || {}
+        globalFn[key][name || Object.keys(globalFn[key]).length] = fn
+        parent.globalFn = globalFn
+      }
+    }
+  
+      
+      const metaThemeColor = document.querySelector('meta[name="theme-color"]')
+      const activateDarkMode = () => {
+        document.documentElement.dataset.theme = 'dark'
+        if (metaThemeColor !== null) {
+          metaThemeColor.setAttribute('content', '#0d0d0d')
+        }
+      }
+      const activateLightMode = () => {
+        document.documentElement.dataset.theme = 'light'
+        if (metaThemeColor !== null) {
+          metaThemeColor.setAttribute('content', '#ffffff')
+        }
+      }
+
+      btf.activateDarkMode = activateDarkMode
+      btf.activateLightMode = activateLightMode
+
+      const theme = saveToLocal.get('theme')
+    
+          theme === 'dark' ? activateDarkMode() : theme === 'light' ? activateLightMode() : null
+        
+      
+      const asideStatus = saveToLocal.get('aside-status')
+      if (asideStatus !== undefined) {
+        document.documentElement.classList.toggle('hide-aside', asideStatus === 'hide')
+      }
+    
+      
+    const detectApple = () => {
+      if (/iPad|iPhone|iPod|Macintosh/.test(navigator.userAgent)) {
+        document.documentElement.classList.add('apple')
+      }
+    }
+    detectApple()
+  
+    })()
+  </script><script>const GLOBAL_CONFIG = {
+  root: '/',
+  algolia: undefined,
+  localSearch: undefined,
+  translate: undefined,
+  highlight: {"plugin":"highlight.js","highlightCopy":true,"highlightLang":true,"highlightHeightLimit":false,"highlightFullpage":false,"highlightMacStyle":false},
+  copy: {
+    success: '复制成功',
+    error: '复制失败',
+    noSupport: '浏览器不支持'
+  },
+  relativeDate: {
+    homepage: false,
+    post: false
+  },
+  runtime: '',
+  dateSuffix: {
+    just: '刚刚',
+    min: '分钟前',
+    hour: '小时前',
+    day: '天前',
+    month: '个月前'
+  },
+  copyright: undefined,
+  lightbox: 'null',
+  Snackbar: undefined,
+  infinitegrid: {
+    js: 'https://cdn.jsdelivr.net/npm/@egjs/infinitegrid@4.13.0/dist/infinitegrid.min.js',
+    buttonText: '加载更多'
+  },
+  isPhotoFigcaption: false,
+  islazyloadPlugin: false,
+  isAnchor: false,
+  percent: {
+    toc: true,
+    rightside: false,
+  },
+  autoDarkmode: false
+}</script><script id="config-diff">var GLOBAL_CONFIG_SITE = {
+  title: '【JVM 底层】PerfData 与 hsperfdata 深度解析：jps/jstat 背后的共享内存文件',
+  isHighlightShrink: false,
+  isToc: true,
+  pageType: 'post'
+}</script><link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/font-awesome/6.0.0-beta3/css/all.min.css"><meta name="generator" content="Hexo 8.1.2"></head><body><div id="sidebar"><div id="menu-mask"></div><div id="sidebar-menus"><div class="avatar-img text-center"><img src="/img/butterfly-icon.png" onerror="this.onerror=null;this.src='/img/friend_404.gif'" alt="avatar"/></div><div class="site-data text-center"><a href="/archives/"><div class="headline">文章</div><div class="length-num">1032</div></a><a href="/tags/"><div class="headline">标签</div><div class="length-num">1121</div></a><a href="/categories/"><div class="headline">分类</div><div class="length-num">257</div></a></div><div class="menus_items"><div class="menus_item"><a class="site-page" href="/"><i class="fa-fw fas fa-home"></i><span> 首页</span></a></div><div class="menus_item"><a class="site-page" href="/archives/"><i class="fa-fw fas fa-archive"></i><span> 归档</span></a></div><div class="menus_item"><a class="site-page" href="/categories/"><i class="fa-fw fas fa-folder-open"></i><span> 分类</span></a></div><div class="menus_item"><a class="site-page" href="/tags/"><i class="fa-fw fas fa-tags"></i><span> 标签</span></a></div><div class="menus_item"><a class="site-page" href="/about/"><i class="fa-fw fas fa-heart"></i><span> 关于</span></a></div></div></div></div><div class="post" id="body-wrap"><header class="post-bg" id="page-header"><nav id="nav"><span id="blog-info"><a class="nav-site-title" href="/"><span class="site-name">东哥的技术博客</span></a><a class="nav-page-title" href="/"><span class="site-name">【JVM 底层】PerfData 与 hsperfdata 深度解析：jps/jstat 背后的共享内存文件</span><span class="site-name"><i class="fa-solid fa-circle-arrow-left"></i><span>  返回首页</span></span></a></span><div id="menus"><div class="menus_items"><div class="menus_item"><a class="site-page" href="/"><i class="fa-fw fas fa-home"></i><span> 首页</span></a></div><div class="menus_item"><a class="site-page" href="/archives/"><i class="fa-fw fas fa-archive"></i><span> 归档</span></a></div><div class="menus_item"><a class="site-page" href="/categories/"><i class="fa-fw fas fa-folder-open"></i><span> 分类</span></a></div><div class="menus_item"><a class="site-page" href="/tags/"><i class="fa-fw fas fa-tags"></i><span> 标签</span></a></div><div class="menus_item"><a class="site-page" href="/about/"><i class="fa-fw fas fa-heart"></i><span> 关于</span></a></div></div><div id="toggle-menu"><span class="site-page"><i class="fas fa-bars fa-fw"></i></span></div></div></nav><div id="post-info"><h1 class="post-title">【JVM 底层】PerfData 与 hsperfdata 深度解析：jps/jstat 背后的共享内存文件</h1><div id="post-meta"><div class="meta-firstline"><span class="post-meta-date"><i class="far fa-calendar-alt fa-fw post-meta-icon"></i><span class="post-meta-label">发表于</span><time class="post-meta-date-created" datetime="2026-12-06T00:00:00.000Z" title="发表于 2026-12-06 08:00:00">2026-12-06</time><span class="post-meta-separator">|</span><i class="fas fa-history fa-fw post-meta-icon"></i><span class="post-meta-label">更新于</span><time class="post-meta-date-updated" datetime="2026-12-06T00:01:48.521Z" title="更新于 2026-12-06 08:01:48">2026-12-06</time></span><span class="post-meta-categories"><span class="post-meta-separator">|</span><i class="fas fa-inbox fa-fw post-meta-icon"></i><a class="post-meta-categories" href="/categories/JVM-%E5%BA%95%E5%B1%82/">JVM 底层</a></span></div><div class="meta-secondline"><span class="post-meta-separator">|</span><span class="post-meta-pv-cv" id="" data-flag-title=""><i class="far fa-eye fa-fw post-meta-icon"></i><span class="post-meta-label">浏览量:</span><span id="busuanzi_value_page_pv"><i class="fa-solid fa-spinner fa-spin"></i></span></span></div></div></div></header><main class="layout" id="content-inner"><div id="post"><article class="container post-content" id="article-container"><h1 id="【JVM-底层】PerfData-与-hsperfdata-深度解析：jps-jstat-背后的共享内存文件"><a href="#【JVM-底层】PerfData-与-hsperfdata-深度解析：jps-jstat-背后的共享内存文件" class="headerlink" title="【JVM 底层】PerfData 与 hsperfdata 深度解析：jps&#x2F;jstat 背后的共享内存文件"></a>【JVM 底层】PerfData 与 hsperfdata 深度解析：jps&#x2F;jstat 背后的共享内存文件</h1><h2 id="前言"><a href="#前言" class="headerlink" title="前言"></a>前言</h2><p>线上排障时，我们习惯性敲下 <code>jps -l</code>、<code>jstat -gcutil &lt;pid&gt; 1000</code>。这两个命令几乎从不失手，于是很少有人追问一句：<strong>jps 是怎么“发现”JVM 的？jstat 又是从哪里读到堆使用率的？</strong></p>
+<p>答案不是 JMX，也不是 attach API，而是一个经常被忽略的机制：<strong>PerfData</strong>。JVM 在启动时会在 <code>/tmp/hsperfdata_&lt;user&gt;/&lt;pid&gt;</code> 创建一个内存映射文件，把线程数、堆使用量、GC 次数和耗时、JIT 编译统计等计数器写进去。jps、jstat、jcmd 的很多只读指标，都是直接读这个文件。</p>
+<p>理解它有三个直接收益：</p>
+<ol>
+<li><strong>排障不再玄学</strong>：<code>jps</code> 看不到进程、<code>jstat</code> 报 “not found”，你能立刻判断是 PID namespace、权限、<code>/tmp</code> 挂载还是 <code>PerfDisableSharedMem</code> 的问题。</li>
+<li><strong>知道性能代价</strong>：PerfData 文件在 <code>/tmp</code> 上，如果 <code>/tmp</code> 是慢盘或网络盘，JVM 写计数器会产生可观测的抖动。</li>
+<li><strong>面试加分</strong>：这是“JDK 工具链原理”里区分度很高的一层，能讲清的人不多。</li>
+</ol>
+<p>本文从文件布局讲到 Java 解析代码，再讲容器与生产环境的坑。</p>
+<hr>
+<h2 id="一、PerfData-到底是什么"><a href="#一、PerfData-到底是什么" class="headerlink" title="一、PerfData 到底是什么"></a>一、PerfData 到底是什么</h2><p>JVM 内部维护一组<strong>性能计数器（performance counter）</strong>，分两类：</p>
+<table>
+<thead>
+<tr>
+<th>类型</th>
+<th>更新方式</th>
+<th>例子</th>
+<th>读取开销</th>
+</tr>
+</thead>
+<tbody><tr>
+<td>常量&#x2F;单调计数</td>
+<td>事件发生时累加</td>
+<td><code>java.class.loaded</code>、<code>sun.gc.collector.0.invocations</code></td>
+<td>极低，一次内存写</td>
+</tr>
+<tr>
+<td>变量&#x2F;采样值</td>
+<td>周期性或读取时更新</td>
+<td><code>java.heap.used</code>、<code>java.threads.live</code></td>
+<td>低，读取共享内存</td>
+</tr>
+<tr>
+<td>字节码&#x2F;编译器统计</td>
+<td>JIT 线程更新</td>
+<td><code>sun.ci.*</code>、编译时间</td>
+<td>低</td>
+</tr>
+</tbody></table>
+<p>这些计数器不是放在 Java 堆里，而是放在一块<strong>进程间共享的内存区域</strong>。HotSpot 的实现是：</p>
+<ul>
+<li>在 <code>/tmp/hsperfdata_&lt;用户名&gt;/</code> 下创建一个以 PID 命名的文件；</li>
+<li>用 <code>mmap(MAP_SHARED)</code> 把文件映射进 JVM 地址空间；</li>
+<li>文件头部是 <strong>Prologue</strong>，后面是一串 <strong>Entry</strong>，每个 Entry 对应一个计数器；</li>
+<li>JVM 运行时直接改映射内存，内核负责把脏页回写；</li>
+<li>JVM 正常退出时删除文件，<code>kill -9</code> 或崩溃时文件可能残留。</li>
+</ul>
+<p>所以 <code>jstat</code> 根本不需要跟 JVM 通信：它只是<strong>打开同一个文件、按同样的二进制格式解析</strong>。这也是为什么 jstat 在 JVM 完全卡死（比如 STW 很久、线程全部阻塞）时仍然能工作——只要进程还在，共享内存就还在。</p>
+<blockquote>
+<p>一句话总结：<strong>PerfData 是 JVM 暴露给外部工具的一块只读（对工具而言）共享内存，jps&#x2F;jstat 是它的解析器。</strong></p>
+</blockquote>
+<hr>
+<h2 id="二、文件布局：Prologue-与-Entry"><a href="#二、文件布局：Prologue-与-Entry" class="headerlink" title="二、文件布局：Prologue 与 Entry"></a>二、文件布局：Prologue 与 Entry</h2><h3 id="2-1-目录与文件名"><a href="#2-1-目录与文件名" class="headerlink" title="2.1 目录与文件名"></a>2.1 目录与文件名</h3><p>默认路径：</p>
+<figure class="highlight text"><table><tr><td class="gutter"><pre><span class="line">1</span><br></pre></td><td class="code"><pre><span class="line">/tmp/hsperfdata_&lt;user&gt;/&lt;pid&gt;</span><br></pre></td></tr></table></figure>
+
+<p>例如：</p>
+<figure class="highlight text"><table><tr><td class="gutter"><pre><span class="line">1</span><br></pre></td><td class="code"><pre><span class="line">/tmp/hsperfdata_app/12345</span><br></pre></td></tr></table></figure>
+
+<p>几个细节：</p>
+<ul>
+<li><code>&lt;user&gt;</code> 是<strong>启动 JVM 的操作系统用户名</strong>，不是应用名；</li>
+<li>目录权限通常是 <code>rwxr-xr-x</code>，文件权限 <code>rw-r--r--</code>，所以<strong>同机其他用户可以读</strong>（这也是信息泄露面）；</li>
+<li>PID 是<strong>当前 PID namespace 内的 PID</strong>；</li>
+<li>可以通过 <code>-XX:PerfDataSaveFile=&lt;path&gt;</code> 改变保存路径（配合 <code>-XX:+PerfDataSaveToFile</code> 在退出时落盘）；</li>
+<li><code>-XX:+PerfDisableSharedMem</code> 会关闭共享内存文件，jps&#x2F;jstat 就读不到了。</li>
+</ul>
+<h3 id="2-2-Prologue-结构"><a href="#2-2-Prologue-结构" class="headerlink" title="2.2 Prologue 结构"></a>2.2 Prologue 结构</h3><p>Prologue 是一个固定头部，关键字段如下（HotSpot 的 <code>PerfDataPrologue</code>）：</p>
+<table>
+<thead>
+<tr>
+<th>字段</th>
+<th>类型</th>
+<th>含义</th>
+</tr>
+</thead>
+<tbody><tr>
+<td><code>magic</code></td>
+<td>int</td>
+<td>魔数 <code>0xcafec0c0</code>，用于识别文件</td>
+</tr>
+<tr>
+<td><code>byte_order</code></td>
+<td>byte</td>
+<td>字节序标记（大端&#x2F;小端）</td>
+</tr>
+<tr>
+<td><code>major_version</code></td>
+<td>byte</td>
+<td>主版本</td>
+</tr>
+<tr>
+<td><code>minor_version</code></td>
+<td>byte</td>
+<td>次版本</td>
+</tr>
+<tr>
+<td><code>accessible</code></td>
+<td>byte</td>
+<td>是否可访问</td>
+</tr>
+<tr>
+<td><code>used</code></td>
+<td>int</td>
+<td>已使用字节数</td>
+</tr>
+<tr>
+<td><code>overflow</code></td>
+<td>int</td>
+<td>是否发生过溢出</td>
+</tr>
+<tr>
+<td><code>mod_time_stamp</code></td>
+<td>long</td>
+<td>最后修改时间戳</td>
+</tr>
+<tr>
+<td><code>entry_offset</code></td>
+<td>int</td>
+<td>第一个 Entry 的偏移</td>
+</tr>
+<tr>
+<td><code>num_entries</code></td>
+<td>int</td>
+<td>Entry 数量</td>
+</tr>
+</tbody></table>
+<h3 id="2-3-Entry-结构"><a href="#2-3-Entry-结构" class="headerlink" title="2.3 Entry 结构"></a>2.3 Entry 结构</h3><p>每个 Entry 大致是：</p>
+<table>
+<thead>
+<tr>
+<th>字段</th>
+<th>类型</th>
+<th>含义</th>
+</tr>
+</thead>
+<tbody><tr>
+<td><code>entry_length</code></td>
+<td>int</td>
+<td>本条目的总长度</td>
+</tr>
+<tr>
+<td><code>name_offset</code></td>
+<td>int</td>
+<td>名称字符串相对本条目起点的偏移</td>
+</tr>
+<tr>
+<td><code>vector_length</code></td>
+<td>int</td>
+<td>向量长度（标量为 0）</td>
+</tr>
+<tr>
+<td><code>data_type</code></td>
+<td>byte</td>
+<td><code>B</code>&#x3D;byte、<code>I</code>&#x3D;int、<code>J</code>&#x3D;long</td>
+</tr>
+<tr>
+<td><code>flags</code></td>
+<td>byte</td>
+<td>是否有单位、是否可采样等</td>
+</tr>
+<tr>
+<td><code>data_units</code></td>
+<td>byte</td>
+<td>单位（<code>B</code>&#x2F;<code>K</code>&#x2F;<code>M</code>&#x2F;<code>T</code>、<code>ns</code> 等）</td>
+</tr>
+<tr>
+<td><code>data_variability</code></td>
+<td>byte</td>
+<td><code>C</code>&#x3D;常量、<code>M</code>&#x3D;单调、<code>V</code>&#x3D;可变</td>
+</tr>
+<tr>
+<td><code>data_offset</code></td>
+<td>int</td>
+<td>数据区相对本条目起点的偏移</td>
+</tr>
+</tbody></table>
+<p>名称和单位是变长字符串，所以 Entry 不是定长结构，解析时必须按 <code>entry_length</code> 步进，不能假设固定大小。</p>
+<h3 id="2-4-常见计数器名称"><a href="#2-4-常见计数器名称" class="headerlink" title="2.4 常见计数器名称"></a>2.4 常见计数器名称</h3><table>
+<thead>
+<tr>
+<th>计数器</th>
+<th>含义</th>
+</tr>
+</thead>
+<tbody><tr>
+<td><code>java.threads.live</code></td>
+<td>当前存活线程数</td>
+</tr>
+<tr>
+<td><code>java.threads.daemon</code></td>
+<td>守护线程数</td>
+</tr>
+<tr>
+<td><code>java.threads.started</code></td>
+<td>累计启动线程数</td>
+</tr>
+<tr>
+<td><code>java.class.loaded</code></td>
+<td>累计加载类数</td>
+</tr>
+<tr>
+<td><code>java.class.unloaded</code></td>
+<td>累计卸载类数</td>
+</tr>
+<tr>
+<td><code>java.heap.used</code></td>
+<td>堆已用字节</td>
+</tr>
+<tr>
+<td><code>java.heap.committed</code></td>
+<td>堆已提交字节</td>
+</tr>
+<tr>
+<td><code>java.heap.max</code></td>
+<td>堆最大字节</td>
+</tr>
+<tr>
+<td><code>java.nonheap.used</code></td>
+<td>非堆已用</td>
+</tr>
+<tr>
+<td><code>sun.gc.collector.0.invocations</code></td>
+<td>第 0 个收集器次数</td>
+</tr>
+<tr>
+<td><code>sun.gc.collector.0.time</code></td>
+<td>第 0 个收集器累计耗时（ns）</td>
+</tr>
+<tr>
+<td><code>sun.gc.generation.0.space.0.used</code></td>
+<td>新生代 Eden 使用量</td>
+</tr>
+<tr>
+<td><code>sun.rt.createVmBeginTime</code></td>
+<td>JVM 创建开始时间（ms）</td>
+</tr>
+</tbody></table>
+<p><code>jstat -gc</code> 的绝大多数列，都能在这些计数器里找到对应项。</p>
+<hr>
+<h2 id="三、jps-与-jstat-的读取流程"><a href="#三、jps-与-jstat-的读取流程" class="headerlink" title="三、jps 与 jstat 的读取流程"></a>三、jps 与 jstat 的读取流程</h2><h3 id="3-1-jps-如何发现-JVM"><a href="#3-1-jps-如何发现-JVM" class="headerlink" title="3.1 jps 如何发现 JVM"></a>3.1 jps 如何发现 JVM</h3><p><code>jps</code> 的大致流程：</p>
+<ol>
+<li>扫描 <code>/tmp/hsperfdata_&lt;当前用户&gt;/</code> 目录；</li>
+<li>文件名必须是纯数字（PID）；</li>
+<li>打开文件，校验 <code>magic</code>、<code>byte_order</code>、版本号；</li>
+<li>判断进程是否仍存活（进程存在性检查）；</li>
+<li>读取 Entry，找出 <code>sun.rt.javaCommand</code> 之类的条目，得到主类&#x2F;命令行；</li>
+<li>输出 PID 与类名。</li>
+</ol>
+<p>关键结论：<strong>jps 只看当前用户的目录</strong>。所以：</p>
+<ul>
+<li><code>sudo -u app jps</code> 能看到 app 用户的 JVM，root 直接 <code>jps</code> 不一定能看到；</li>
+<li>容器里 <code>jps</code> 只看到本 PID namespace 内的 JVM；</li>
+<li><code>jps</code> 看不到进程，不一定是 JVM 没启动，可能只是 PerfData 文件没创建成功。</li>
+</ul>
+<h3 id="3-2-jstat-如何读指标"><a href="#3-2-jstat-如何读指标" class="headerlink" title="3.2 jstat 如何读指标"></a>3.2 jstat 如何读指标</h3><p><code>jstat</code> 的流程更简单：</p>
+<ol>
+<li>拼出 <code>/tmp/hsperfdata_&lt;user&gt;/&lt;pid&gt;</code>；</li>
+<li>解析 Prologue 和 Entry；</li>
+<li>按 <code>-gc</code>、<code>-gcutil</code>、<code>-class</code>、<code>-compiler</code> 等选项取对应计数器；</li>
+<li>按固定间隔重复读取，打印差值或比率。</li>
+</ol>
+<p>它不需要 attach，不需要 JVM 配合，所以对应用几乎零侵入。代价是：<strong>只能读计数器，不能执行命令</strong>。要执行 <code>jcmd GC.heap_dump</code> 这类操作，仍然要走 attach 机制。</p>
+<hr>
+<h2 id="四、Java-代码：手写一个-PerfData-解析器"><a href="#四、Java-代码：手写一个-PerfData-解析器" class="headerlink" title="四、Java 代码：手写一个 PerfData 解析器"></a>四、Java 代码：手写一个 PerfData 解析器</h2><p>下面代码演示如何读取本机某个 PID 的 PerfData 文件，解析出所有计数器的名称、类型和值。生产环境建议只做只读诊断，不要写入。</p>
+<figure class="highlight java"><table><tr><td class="gutter"><pre><span class="line">1</span><br><span class="line">2</span><br><span class="line">3</span><br><span class="line">4</span><br><span class="line">5</span><br><span class="line">6</span><br><span class="line">7</span><br><span class="line">8</span><br><span class="line">9</span><br><span class="line">10</span><br><span class="line">11</span><br><span class="line">12</span><br><span class="line">13</span><br><span class="line">14</span><br><span class="line">15</span><br><span class="line">16</span><br><span class="line">17</span><br><span class="line">18</span><br><span class="line">19</span><br><span class="line">20</span><br><span class="line">21</span><br><span class="line">22</span><br><span class="line">23</span><br><span class="line">24</span><br><span class="line">25</span><br><span class="line">26</span><br><span class="line">27</span><br><span class="line">28</span><br><span class="line">29</span><br><span class="line">30</span><br><span class="line">31</span><br><span class="line">32</span><br><span class="line">33</span><br><span class="line">34</span><br><span class="line">35</span><br><span class="line">36</span><br><span class="line">37</span><br><span class="line">38</span><br><span class="line">39</span><br><span class="line">40</span><br><span class="line">41</span><br><span class="line">42</span><br><span class="line">43</span><br><span class="line">44</span><br><span class="line">45</span><br><span class="line">46</span><br><span class="line">47</span><br><span class="line">48</span><br><span class="line">49</span><br><span class="line">50</span><br><span class="line">51</span><br><span class="line">52</span><br><span class="line">53</span><br><span class="line">54</span><br><span class="line">55</span><br><span class="line">56</span><br><span class="line">57</span><br><span class="line">58</span><br><span class="line">59</span><br><span class="line">60</span><br><span class="line">61</span><br><span class="line">62</span><br><span class="line">63</span><br><span class="line">64</span><br><span class="line">65</span><br><span class="line">66</span><br><span class="line">67</span><br><span class="line">68</span><br><span class="line">69</span><br><span class="line">70</span><br><span class="line">71</span><br><span class="line">72</span><br><span class="line">73</span><br><span class="line">74</span><br><span class="line">75</span><br><span class="line">76</span><br><span class="line">77</span><br><span class="line">78</span><br><span class="line">79</span><br><span class="line">80</span><br><span class="line">81</span><br><span class="line">82</span><br><span class="line">83</span><br><span class="line">84</span><br><span class="line">85</span><br><span class="line">86</span><br><span class="line">87</span><br><span class="line">88</span><br><span class="line">89</span><br><span class="line">90</span><br><span class="line">91</span><br><span class="line">92</span><br><span class="line">93</span><br><span class="line">94</span><br><span class="line">95</span><br><span class="line">96</span><br></pre></td><td class="code"><pre><span class="line"><span class="keyword">import</span> java.io.IOException;</span><br><span class="line"><span class="keyword">import</span> java.nio.ByteBuffer;</span><br><span class="line"><span class="keyword">import</span> java.nio.ByteOrder;</span><br><span class="line"><span class="keyword">import</span> java.nio.MappedByteBuffer;</span><br><span class="line"><span class="keyword">import</span> java.nio.channels.FileChannel;</span><br><span class="line"><span class="keyword">import</span> java.nio.charset.StandardCharsets;</span><br><span class="line"><span class="keyword">import</span> java.nio.file.*;</span><br><span class="line"><span class="keyword">import</span> java.util.LinkedHashMap;</span><br><span class="line"><span class="keyword">import</span> java.util.Map;</span><br><span class="line"></span><br><span class="line"><span class="keyword">public</span> <span class="keyword">final</span> <span class="keyword">class</span> <span class="title class_">PerfDataReader</span> &#123;</span><br><span class="line"></span><br><span class="line">    <span class="keyword">private</span> <span class="keyword">static</span> <span class="keyword">final</span> <span class="type">int</span> <span class="variable">MAGIC</span> <span class="operator">=</span> <span class="number">0xcafec0c0</span>;</span><br><span class="line"></span><br><span class="line">    <span class="keyword">public</span> <span class="keyword">static</span> Map&lt;String, String&gt; <span class="title function_">read</span><span class="params">(<span class="type">long</span> pid)</span> <span class="keyword">throws</span> IOException &#123;</span><br><span class="line">        <span class="type">String</span> <span class="variable">user</span> <span class="operator">=</span> System.getProperty(<span class="string">&quot;user.name&quot;</span>);</span><br><span class="line">        <span class="type">Path</span> <span class="variable">file</span> <span class="operator">=</span> Paths.get(<span class="string">&quot;/tmp&quot;</span>, <span class="string">&quot;hsperfdata_&quot;</span> + user, Long.toString(pid));</span><br><span class="line">        <span class="keyword">if</span> (!Files.isReadable(file)) &#123;</span><br><span class="line">            <span class="keyword">throw</span> <span class="keyword">new</span> <span class="title class_">IOException</span>(<span class="string">&quot;perfdata not readable: &quot;</span> + file);</span><br><span class="line">        &#125;</span><br><span class="line"></span><br><span class="line">        <span class="keyword">try</span> (<span class="type">FileChannel</span> <span class="variable">ch</span> <span class="operator">=</span> FileChannel.open(file, StandardOpenOption.READ)) &#123;</span><br><span class="line">            <span class="type">MappedByteBuffer</span> <span class="variable">buf</span> <span class="operator">=</span> ch.map(FileChannel.MapMode.READ_ONLY, <span class="number">0</span>, ch.size());</span><br><span class="line">            buf.order(ByteOrder.nativeOrder());</span><br><span class="line"></span><br><span class="line">            <span class="type">int</span> <span class="variable">magic</span> <span class="operator">=</span> buf.getInt(<span class="number">0</span>);</span><br><span class="line">            <span class="keyword">if</span> (magic != MAGIC) &#123;</span><br><span class="line">                <span class="keyword">throw</span> <span class="keyword">new</span> <span class="title class_">IOException</span>(<span class="string">&quot;bad magic: 0x&quot;</span> + Integer.toHexString(magic));</span><br><span class="line">            &#125;</span><br><span class="line"></span><br><span class="line">            <span class="type">byte</span> <span class="variable">byteOrder</span> <span class="operator">=</span> buf.get(<span class="number">4</span>);</span><br><span class="line">            <span class="type">ByteOrder</span> <span class="variable">order</span> <span class="operator">=</span> (byteOrder == <span class="number">0</span>) ? ByteOrder.BIG_ENDIAN : ByteOrder.LITTLE_ENDIAN;</span><br><span class="line">            buf.order(order);</span><br><span class="line"></span><br><span class="line">            <span class="type">int</span> <span class="variable">entryOffset</span> <span class="operator">=</span> buf.getInt(<span class="number">24</span>);</span><br><span class="line">            <span class="type">int</span> <span class="variable">numEntries</span> <span class="operator">=</span> buf.getInt(<span class="number">28</span>);</span><br><span class="line"></span><br><span class="line">            Map&lt;String, String&gt; result = <span class="keyword">new</span> <span class="title class_">LinkedHashMap</span>&lt;&gt;();</span><br><span class="line">            <span class="type">int</span> <span class="variable">pos</span> <span class="operator">=</span> entryOffset;</span><br><span class="line">            <span class="keyword">for</span> (<span class="type">int</span> <span class="variable">i</span> <span class="operator">=</span> <span class="number">0</span>; i &lt; numEntries; i++) &#123;</span><br><span class="line">                <span class="type">int</span> <span class="variable">entryLength</span> <span class="operator">=</span> buf.getInt(pos);</span><br><span class="line">                <span class="type">int</span> <span class="variable">nameOffset</span> <span class="operator">=</span> buf.getInt(pos + <span class="number">4</span>);</span><br><span class="line">                <span class="type">int</span> <span class="variable">vectorLength</span> <span class="operator">=</span> buf.getInt(pos + <span class="number">8</span>);</span><br><span class="line">                <span class="type">byte</span> <span class="variable">dataType</span> <span class="operator">=</span> buf.get(pos + <span class="number">12</span>);</span><br><span class="line">                <span class="type">byte</span> <span class="variable">flags</span> <span class="operator">=</span> buf.get(pos + <span class="number">13</span>);</span><br><span class="line">                <span class="type">byte</span> <span class="variable">units</span> <span class="operator">=</span> buf.get(pos + <span class="number">14</span>);</span><br><span class="line">                <span class="type">byte</span> <span class="variable">variability</span> <span class="operator">=</span> buf.get(pos + <span class="number">15</span>);</span><br><span class="line">                <span class="type">int</span> <span class="variable">dataOffset</span> <span class="operator">=</span> buf.getInt(pos + <span class="number">16</span>);</span><br><span class="line"></span><br><span class="line">                <span class="type">String</span> <span class="variable">name</span> <span class="operator">=</span> readString(buf, pos + nameOffset);</span><br><span class="line">                <span class="type">String</span> <span class="variable">unit</span> <span class="operator">=</span> ((flags &amp; <span class="number">0x01</span>) != <span class="number">0</span>) ? readString(buf, pos + units) : <span class="string">&quot;&quot;</span>;</span><br><span class="line">                <span class="type">String</span> <span class="variable">value</span> <span class="operator">=</span> readValue(buf, pos + dataOffset, vectorLength, dataType);</span><br><span class="line"></span><br><span class="line">                result.put(name, value + (unit.isEmpty() ? <span class="string">&quot;&quot;</span> : <span class="string">&quot; &quot;</span> + unit));</span><br><span class="line">                pos += entryLength;</span><br><span class="line">            &#125;</span><br><span class="line">            <span class="keyword">return</span> result;</span><br><span class="line">        &#125;</span><br><span class="line">    &#125;</span><br><span class="line"></span><br><span class="line">    <span class="keyword">private</span> <span class="keyword">static</span> String <span class="title function_">readString</span><span class="params">(ByteBuffer buf, <span class="type">int</span> offset)</span> &#123;</span><br><span class="line">        <span class="type">int</span> <span class="variable">end</span> <span class="operator">=</span> offset;</span><br><span class="line">        <span class="keyword">while</span> (buf.get(end) != <span class="number">0</span>) &#123;</span><br><span class="line">            end++;</span><br><span class="line">        &#125;</span><br><span class="line">        <span class="type">byte</span>[] bytes = <span class="keyword">new</span> <span class="title class_">byte</span>[end - offset];</span><br><span class="line">        <span class="keyword">for</span> (<span class="type">int</span> <span class="variable">i</span> <span class="operator">=</span> <span class="number">0</span>; i &lt; bytes.length; i++) &#123;</span><br><span class="line">            bytes[i] = buf.get(offset + i);</span><br><span class="line">        &#125;</span><br><span class="line">        <span class="keyword">return</span> <span class="keyword">new</span> <span class="title class_">String</span>(bytes, StandardCharsets.UTF_8);</span><br><span class="line">    &#125;</span><br><span class="line"></span><br><span class="line">    <span class="keyword">private</span> <span class="keyword">static</span> String <span class="title function_">readValue</span><span class="params">(ByteBuffer buf, <span class="type">int</span> offset, <span class="type">int</span> vectorLength, <span class="type">byte</span> type)</span> &#123;</span><br><span class="line">        <span class="type">int</span> <span class="variable">len</span> <span class="operator">=</span> Math.max(vectorLength, <span class="number">1</span>);</span><br><span class="line">        <span class="type">StringBuilder</span> <span class="variable">sb</span> <span class="operator">=</span> <span class="keyword">new</span> <span class="title class_">StringBuilder</span>();</span><br><span class="line">        <span class="keyword">for</span> (<span class="type">int</span> <span class="variable">i</span> <span class="operator">=</span> <span class="number">0</span>; i &lt; len; i++) &#123;</span><br><span class="line">            <span class="keyword">if</span> (i &gt; <span class="number">0</span>) sb.append(<span class="string">&#x27;,&#x27;</span>);</span><br><span class="line">            <span class="keyword">switch</span> (type) &#123;</span><br><span class="line">                <span class="keyword">case</span> <span class="string">&#x27;J&#x27;</span> -&gt; sb.append(buf.getLong(offset + i * <span class="number">8</span>));</span><br><span class="line">                <span class="keyword">case</span> <span class="string">&#x27;I&#x27;</span> -&gt; sb.append(buf.getInt(offset + i * <span class="number">4</span>));</span><br><span class="line">                <span class="keyword">case</span> <span class="string">&#x27;B&#x27;</span> -&gt; sb.append(buf.get(offset + i));</span><br><span class="line">                <span class="keyword">default</span> -&gt; sb.append(<span class="string">&#x27;?&#x27;</span>);</span><br><span class="line">            &#125;</span><br><span class="line">        &#125;</span><br><span class="line">        <span class="keyword">return</span> sb.toString();</span><br><span class="line">    &#125;</span><br><span class="line"></span><br><span class="line">    <span class="keyword">public</span> <span class="keyword">static</span> <span class="keyword">void</span> <span class="title function_">main</span><span class="params">(String[] args)</span> <span class="keyword">throws</span> Exception &#123;</span><br><span class="line">        <span class="type">long</span> <span class="variable">pid</span> <span class="operator">=</span> Long.parseLong(args[<span class="number">0</span>]);</span><br><span class="line">        read(pid).forEach((k, v) -&gt; &#123;</span><br><span class="line">            <span class="keyword">if</span> (k.startsWith(<span class="string">&quot;java.&quot;</span>) || k.startsWith(<span class="string">&quot;sun.gc&quot;</span>)) &#123;</span><br><span class="line">                System.out.printf(<span class="string">&quot;%-45s %s%n&quot;</span>, k, v);</span><br><span class="line">            &#125;</span><br><span class="line">        &#125;);</span><br><span class="line">    &#125;</span><br><span class="line">&#125;</span><br></pre></td></tr></table></figure>
+
+<p>几个实现要点：</p>
+<ul>
+<li><code>entry_length</code> 是唯一的步进依据，不能用固定结构体大小；</li>
+<li>字符串以 <code>\0</code> 结尾，必须按字节读，不能按字符；</li>
+<li><code>vector_length &gt; 0</code> 表示数组型计数器，要循环读；</li>
+<li><code>flags</code> 的最低位表示是否有单位字符串；</li>
+<li>字节序要按 Prologue 的 <code>byte_order</code> 设置，跨架构（x86&#x2F;ARM）时尤其重要。</li>
+</ul>
+<hr>
+<h2 id="五、生产环境的六个坑"><a href="#五、生产环境的六个坑" class="headerlink" title="五、生产环境的六个坑"></a>五、生产环境的六个坑</h2><h3 id="坑-1：容器里-tmp-不可写，PerfData-创建失败"><a href="#坑-1：容器里-tmp-不可写，PerfData-创建失败" class="headerlink" title="坑 1：容器里 /tmp 不可写，PerfData 创建失败"></a>坑 1：容器里 <code>/tmp</code> 不可写，PerfData 创建失败</h3><p>如果容器根文件系统只读，或者 <code>/tmp</code> 被挂载为只读，JVM 启动时会报：</p>
+<figure class="highlight text"><table><tr><td class="gutter"><pre><span class="line">1</span><br></pre></td><td class="code"><pre><span class="line">Cannot create perf memory file: /tmp/hsperfdata_app/1</span><br></pre></td></tr></table></figure>
+
+<p>表现是：应用能启动，但 <code>jps</code>&#x2F;<code>jstat</code> 看不到。解决方式是挂一个可写的 <code>emptyDir</code> 到 <code>/tmp</code>，或者接受“工具不可用”的事实并改用 JMX&#x2F;Actuator。</p>
+<h3 id="坑-2：PID-namespace-导致“PID-对不上”"><a href="#坑-2：PID-namespace-导致“PID-对不上”" class="headerlink" title="坑 2：PID namespace 导致“PID 对不上”"></a>坑 2：PID namespace 导致“PID 对不上”</h3><p>容器内 <code>jps</code> 看到的是容器内 PID，宿主机 <code>jps</code> 看到的是宿主机 PID。宿主机上执行：</p>
+<figure class="highlight bash"><table><tr><td class="gutter"><pre><span class="line">1</span><br></pre></td><td class="code"><pre><span class="line">jcmd &lt;host-pid&gt; GC.heap_info</span><br></pre></td></tr></table></figure>
+
+<p>可以工作，但前提是 attach 机制能访问到目标进程的 <code>/proc/&lt;pid&gt;</code>，并且用户一致、<code>/tmp</code> 路径可见。K8s 里最常见的做法是 <code>kubectl exec</code> 进容器执行，而不是在宿主机上猜 PID。</p>
+<h3 id="坑-3：PerfDisableSharedMem-让工具全部失效"><a href="#坑-3：PerfDisableSharedMem-让工具全部失效" class="headerlink" title="坑 3：PerfDisableSharedMem 让工具全部失效"></a>坑 3：<code>PerfDisableSharedMem</code> 让工具全部失效</h3><p>低延迟服务常加：</p>
+<figure class="highlight bash"><table><tr><td class="gutter"><pre><span class="line">1</span><br></pre></td><td class="code"><pre><span class="line">-XX:+PerfDisableSharedMem</span><br></pre></td></tr></table></figure>
+
+<p>它能避免 PerfData 文件脏页回写带来的抖动，但代价是 <code>jps</code>、<code>jstat</code> 以及部分 <code>jcmd</code> 只读指标不可用。建议：</p>
+<ul>
+<li>延迟敏感的核心服务开启，同时保证有 JMX&#x2F;Prometheus 指标兜底；</li>
+<li>普通业务服务不要盲目开启，否则排障时少一件趁手工具。</li>
+</ul>
+<h3 id="坑-4：-tmp-是网络盘或慢盘"><a href="#坑-4：-tmp-是网络盘或慢盘" class="headerlink" title="坑 4：/tmp 是网络盘或慢盘"></a>坑 4：<code>/tmp</code> 是网络盘或慢盘</h3><p>PerfData 是 <code>mmap</code> 的共享文件，脏页回写由内核决定。如果 <code>/tmp</code> 挂载在 NFS、云盘或高负载的本地盘上，JVM 写计数器可能触发<strong>同步回写或 page fault 抖动</strong>。典型现象是：</p>
+<ul>
+<li>应用 P99 偶发尖刺，GC 日志正常；</li>
+<li><code>iostat</code> 看到 <code>/tmp</code> 所在设备有周期性小写入；</li>
+<li>把 <code>/tmp</code> 换成 tmpfs 后尖刺消失。</li>
+</ul>
+<p>容器环境通常 <code>/tmp</code> 是 tmpfs，问题不大；物理机&#x2F;虚机要检查挂载。</p>
+<h3 id="坑-5：kill-9-留下僵尸文件"><a href="#坑-5：kill-9-留下僵尸文件" class="headerlink" title="坑 5：kill -9 留下僵尸文件"></a>坑 5：<code>kill -9</code> 留下僵尸文件</h3><p>JVM 被 <code>SIGKILL</code> 后不会删除 PerfData 文件，<code>/tmp/hsperfdata_&lt;user&gt;/</code> 下会残留 PID 文件。<code>jps</code> 通常会通过进程存在性检查过滤掉，但：</p>
+<ul>
+<li>PID 被复用后，可能出现“同名文件但内容属于旧进程”的误读；</li>
+<li>大量残留文件会占用 inode（每个文件很小，但数量可能上万）。</li>
+</ul>
+<p>治理方式：定期清理超过 N 天且对应 PID 不存在的文件；不要直接 <code>rm -rf /tmp/hsperfdata_*</code>，避免误删正在运行的 JVM。</p>
+<h3 id="坑-6：信息泄露"><a href="#坑-6：信息泄露" class="headerlink" title="坑 6：信息泄露"></a>坑 6：信息泄露</h3><p>PerfData 文件默认对其他用户可读，里面包含：</p>
+<ul>
+<li>主类名、JVM 参数（可能含密码、Token）；</li>
+<li>堆大小、GC 配置；</li>
+<li>线程数、类加载数。</li>
+</ul>
+<p>在多租户物理机上，这是实打实的信息泄露面。建议：</p>
+<ul>
+<li>用独立用户运行 JVM；</li>
+<li>目录权限收紧到 <code>700</code>；</li>
+<li>不要把敏感参数放在命令行（用环境变量或配置中心，虽然环境变量也能被读，但至少不进 <code>sun.rt.javaCommand</code>）。</li>
+</ul>
+<hr>
+<h2 id="六、和-JMX、attach、JFR-的分工"><a href="#六、和-JMX、attach、JFR-的分工" class="headerlink" title="六、和 JMX、attach、JFR 的分工"></a>六、和 JMX、attach、JFR 的分工</h2><table>
+<thead>
+<tr>
+<th>机制</th>
+<th>数据来源</th>
+<th>是否需要 JVM 配合</th>
+<th>典型用途</th>
+</tr>
+</thead>
+<tbody><tr>
+<td>PerfData</td>
+<td>共享内存文件</td>
+<td>否（只读）</td>
+<td>jps&#x2F;jstat 快速看 GC、堆、线程</td>
+</tr>
+<tr>
+<td>JMX</td>
+<td>MBeanServer RMI</td>
+<td>是</td>
+<td>应用指标、连接池、自定义 MBean</td>
+</tr>
+<tr>
+<td>attach</td>
+<td>动态加载 agent</td>
+<td>是</td>
+<td>jcmd、Arthas、JFR 启停、堆转储</td>
+</tr>
+<tr>
+<td>JFR</td>
+<td>环形缓冲区</td>
+<td>是</td>
+<td>低开销事件记录、在线分析</td>
+</tr>
+</tbody></table>
+<p>一个实用的排障顺序：</p>
+<ol>
+<li><code>jps -l</code> 确认进程与主类；</li>
+<li><code>jstat -gcutil &lt;pid&gt; 1000</code> 看 GC 趋势；</li>
+<li><code>jcmd &lt;pid&gt; VM.flags</code>、<code>Thread.print</code> 看配置与线程；</li>
+<li>需要方法级&#x2F;分配级证据时，再上 async-profiler、JFR。</li>
+</ol>
+<p>PerfData 适合“30 秒内判断方向”，不适合做长期监控。长期监控请用 Micrometer + Prometheus。</p>
+<hr>
+<h2 id="七、面试追问"><a href="#七、面试追问" class="headerlink" title="七、面试追问"></a>七、面试追问</h2><p><strong>Q1：jstat 为什么在应用卡死时还能用？</strong></p>
+<p>因为 jstat 不通过 attach 或 JMX 与 JVM 通信，而是直接读 <code>/tmp/hsperfdata_&lt;user&gt;/&lt;pid&gt;</code> 的共享内存映射文件。只要进程还在、文件还在，就能读到计数器。它读不到的是需要执行代码才能得到的信息（比如线程栈、堆直方图）。</p>
+<p><strong>Q2：<code>jps</code> 看不到进程，可能有哪些原因？</strong></p>
+<p>按概率排序：</p>
+<ol>
+<li>用户不一致（PerfData 目录按用户隔离）；</li>
+<li>容器 PID namespace 不同；</li>
+<li><code>/tmp</code> 不可写，PerfData 文件没创建；</li>
+<li>开启了 <code>-XX:+PerfDisableSharedMem</code>；</li>
+<li>JVM 已经退出，文件残留但进程不存在；</li>
+<li><code>/tmp</code> 被 <code>PrivateTmp=true</code>（systemd）隔离。</li>
+</ol>
+<p><strong>Q3：PerfData 会影响应用性能吗？</strong></p>
+<p>正常情况影响极小，因为只是内存写。但在 <code>/tmp</code> 是慢盘、脏页回写压力大、或容器内存紧张时，可能表现为偶发延迟尖刺。延迟敏感服务可以用 <code>-XX:+PerfDisableSharedMem</code> 关闭，代价是失去 jps&#x2F;jstat。</p>
+<p><strong>Q4：为什么 PerfData 文件里能看到启动参数？</strong></p>
+<p>JVM 会把 <code>sun.rt.javaCommand</code> 等运行时信息写入计数器，jps 用它展示主类。命令行参数如果包含密码，就会落在这个文件里。所以敏感信息不要放命令行。</p>
+<p><strong>Q5：能不能自己往 PerfData 里写指标？</strong></p>
+<p>可以，但不建议。HotSpot 没有稳定的公共 API，内部 <code>Perf</code> 类不是规范接口，不同 JDK 版本可能变化。要暴露自定义指标，用 JMX、Micrometer 或 OTel，别碰 PerfData。</p>
+<hr>
+<h2 id="八、小结"><a href="#八、小结" class="headerlink" title="八、小结"></a>八、小结</h2><ul>
+<li>PerfData 是 JVM 用 <code>mmap</code> 暴露的一块共享内存文件，路径 <code>/tmp/hsperfdata_&lt;user&gt;/&lt;pid&gt;</code>；</li>
+<li>jps 靠扫描目录 + 校验文件头发现 JVM，jstat 靠解析 Entry 读取计数器；</li>
+<li>它零侵入、JVM 卡死也能读，但只能读计数器，不能执行命令；</li>
+<li>容器、只读 <code>/tmp</code>、PID namespace、<code>PerfDisableSharedMem</code> 是最常见的四个“工具失效”原因；</li>
+<li>理解它，排障时能少走很多弯路，面试时也能讲出别人讲不出的底层细节。</li>
+</ul>
+<p>下一篇会讲 JVM 的另一块“冷门但强大”的机制：Compiler Control，用指令文件在运行时精确控制 JIT 的编译、内联与排除。</p>
+</article><div class="post-copyright"><div class="post-copyright__author"><span class="post-copyright-meta"><i class="fas fa-circle-user fa-fw"></i>文章作者: </span><span class="post-copyright-info"><a href="https://jiweidong.github.io">东哥</a></span></div><div class="post-copyright__type"><span class="post-copyright-meta"><i class="fas fa-square-arrow-up-right fa-fw"></i>文章链接: </span><span class="post-copyright-info"><a href="https://jiweidong.github.io/2026/12/06/jvm-perfdata-hsperfdata-shared-memory-deep-dive/">https://jiweidong.github.io/2026/12/06/jvm-perfdata-hsperfdata-shared-memory-deep-dive/</a></span></div><div class="post-copyright__notice"><span class="post-copyright-meta"><i class="fas fa-circle-exclamation fa-fw"></i>版权声明: </span><span class="post-copyright-info">本博客所有文章除特别声明外，均采用 <a href="https://creativecommons.org/licenses/by-nc-sa/4.0/" target="_blank">CC BY-NC-SA 4.0</a> 许可协议。转载请注明来源 <a href="https://jiweidong.github.io" target="_blank">东哥的技术博客</a>！</span></div></div><div class="tag_share"><div class="post-meta__tag-list"><a class="post-meta__tags" href="/tags/Java/">Java</a><a class="post-meta__tags" href="/tags/JVM/">JVM</a><a class="post-meta__tags" href="/tags/PerfData/">PerfData</a><a class="post-meta__tags" href="/tags/jstat/">jstat</a><a class="post-meta__tags" href="/tags/%E6%80%A7%E8%83%BD%E8%AF%8A%E6%96%AD/">性能诊断</a></div><div class="post-share"><div class="social-share" data-image="/img/butterfly-icon.png" data-sites="facebook,x,wechat,weibo,qq"></div><link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/butterfly-extsrc@1.1.6/sharejs/dist/css/share.min.css" media="print" onload="this.media='all'"><script src="https://cdn.jsdelivr.net/npm/butterfly-extsrc@1.1.6/sharejs/dist/js/social-share.min.js" defer></script></div></div><nav class="pagination-post" id="pagination"><a class="pagination-related" href="/2026/12/06/jvm-compiler-control-directives-deep-dive/" title="【JVM 底层】Compiler Control 深度解析：用指令文件精确控制 JIT 编译、内联与排除"><div class="cover" style="background: var(--default-bg-color)"></div><div class="info"><div class="info-1"><div class="info-item-1">上一篇</div><div class="info-item-2">【JVM 底层】Compiler Control 深度解析：用指令文件精确控制 JIT 编译、内联与排除</div></div><div class="info-2"><div class="info-item-1">【JVM 底层】Compiler Control 深度解析：用指令文件精确控制 JIT 编译、内联与排除前言线上遇到一个诡异问题：某个方法在压测环境跑得好好的，一到生产就慢 3 倍；或者某个 JMH 微基准里，加了日志就快、去掉日志就慢。你怀疑是 JIT 内联决策变了，但 -XX:+PrintCompilation 只能告诉你“编译了什么”，没法告诉你“为什么没内联”，更没法在不改代码、不重启的前提下做对照实验。 JDK 9 引入的 Compiler Control（JEP 165） 就是为这类场景设计的。它允许你用一份声明式指令文件，精确控制 HotSpot 的 JIT 行为：  排除某个方法，禁止它被 C1&#x2F;C2 编译； 强制某个方法内联，或者禁止内联； 只编译指定方法，其余全部走解释执行（做隔离实验）； 为某个方法单独打开 PrintAssembly、PrintInlining、Log； 在运行时通过 jcmd 动态加载&#x2F;清除指令。  这篇文章从语法、加载方式、真实案例讲到生产坑，最后给一份可以直接抄的指令模板。  一、为什么需要 Compiler Co...</div></div></div></a><a class="pagination-related" href="/2026/12/05/few-shot-example-selection-dynamic-prompt-deep-dive/" title="【AI 工程化】Few-shot 示例选择深度解析：动态检索、顺序偏差与 Token 预算分配"><div class="cover" style="background: var(--default-bg-color)"></div><div class="info text-right"><div class="info-1"><div class="info-item-1">下一篇</div><div class="info-item-2">【AI 工程化】Few-shot 示例选择深度解析：动态检索、顺序偏差与 Token 预算分配</div></div><div class="info-2"><div class="info-item-1">【AI 工程化】Few-shot 示例选择深度解析前言做分类、抽取、格式转换这类任务时，最常见的动作是往 prompt 里塞几个示例： 123456789请把用户消息分类为：咨询 / 投诉 / 退款 / 其他。示例：用户：我要退货        → 退款用户：这个怎么用      → 咨询用户：太差了，投诉你们 → 投诉用户：&#123;&#123;input&#125;&#125;→  这段 prompt 在 demo 里效果不错，上线后却发现三个问题：  示例固定，长尾输入全错——示例都是”退货”类，遇到”发票怎么开”照样懵； 示例越多越慢越贵——从 3 个加到 20 个，准确率只涨 1.5 个点，Token 翻了 5 倍； 调整示例顺序，指标就变——同一批示例换个排列，F1 波动 3~8 个点，实验不可复现。  这篇文章讲 few-shot 示例选择这件”小事”背后的工程：示例到底在起什么作用、选几个、怎么选、按什么顺序放、怎么控预算、怎么评测。 站内已有 java-prompt-version-management-gray-release-deep-practice（版...</div></div></div></a></nav><div class="relatedPosts"><div class="headline"><i class="fas fa-thumbs-up fa-fw"></i><span>相关推荐</span></div><div class="relatedPosts-list"><a class="pagination-related" href="/2026/06/27/java-string-constant-pool-intern-deep-dive/" title="彻底搞懂 Java 字符串常量池与 intern 机制"><div class="cover" style="background: var(--default-bg-color)"></div><div class="info text-center"><div class="info-1"><div class="info-item-1"><i class="far fa-calendar-alt fa-fw"></i> 2026-06-27</div><div class="info-item-2">彻底搞懂 Java 字符串常量池与 intern 机制</div></div><div class="info-2"><div class="info-item-1">彻底搞懂 Java 字符串常量池与 intern 机制面试官：new String(“abc”) 创建了几个对象？这道面试经典题先开个头。在回答这个问题之前，我们需要先搞清楚 Java 字符串常量池（String Constant Pool）、字符串字面量、intern() 方法以及 JDK 版本演进带来的变化。 一、字符串常量池是什么？1.1 概念Java 字符串常量池（String Constant Pool）是 JVM 为优化字符串存储而开辟的一块特殊内存区域，用于存储字符串字面量和通过 intern() 方法进入的字符串对象。 核心思想：复用字符串对象，减少内存开销。 123String s1 = &quot;hello&quot;;String s2 = &quot;hello&quot;;System.out.println(s1 == s2); // true，指向常量池同一个对象  1.2 JDK 版本演进中的位置变化   JDK 版本 常量池位置 说明    JDK 6 及以前 方法区（永久代） 受 PermGen 大小限制，容易 OOM   JDK 7 堆内存...</div></div></div></a><a class="pagination-related" href="/2026/06/28/java-synchronized-lock-upgrade-deep-dive/" title="「面试官：谈谈 synchronized 的锁升级过程？」从偏向锁到重量级锁全解析"><div class="cover" style="background: var(--default-bg-color)"></div><div class="info text-center"><div class="info-1"><div class="info-item-1"><i class="far fa-calendar-alt fa-fw"></i> 2026-06-28</div><div class="info-item-2">「面试官：谈谈 synchronized 的锁升级过程？」从偏向锁到重量级锁全解析</div></div><div class="info-2"><div class="info-item-1">「面试官：谈谈 synchronized 的锁升级过程？」从偏向锁到重量级锁全解析面试开场面试官：你平时用 synchronized 做同步吗？知道它的锁升级机制吗？ 我：synchronized 在 JDK 6 之后引入了锁升级（锁膨胀）机制，不再是早期的纯重量级锁。锁的状态会从无锁 → 偏向锁 → 轻量级锁 → 重量级锁，且方向不可逆。 这是一道非常经典的并发面试题，几乎涵盖了 JVM、对象头、Mark Word、CAS、操作系统互斥量等多个知识点。今天就彻底把它讲透。  一、锁升级的背景：JDK 6 之前的 synchronized在 JDK 6 之前，synchronized 的实现依赖于操作系统的 Mutex Lock（互斥量），每次加锁&#x2F;解锁都需要从用户态切换到内核态，这个切换成本非常高。因此早期大家都说 synchronized 是”重量级锁”，性能不如 java.util.concurrent 包中的 Lock。 JDK 6 对 synchronized 做了大量优化，引入了一系列的锁优化技术：    优化技术 说明    偏向锁（Biased Lock...</div></div></div></a><a class="pagination-related" href="/2026/09/19/jvm-huge-pages-thp-tuning-deep-dive/" title="【JVM 调优】透明大页（THP）与 Huge Pages 深度解析：TLB、-XX:+UseLargePages 与线上踩坑实录"><div class="cover" style="background: var(--default-bg-color)"></div><div class="info text-center"><div class="info-1"><div class="info-item-1"><i class="far fa-calendar-alt fa-fw"></i> 2026-09-19</div><div class="info-item-2">【JVM 调优】透明大页（THP）与 Huge Pages 深度解析：TLB、-XX:+UseLargePages 与线上踩坑实录</div></div><div class="info-2"><div class="info-item-1">【JVM 调优】透明大页（THP）与 Huge Pages 深度解析：TLB、-XX:+UseLargePages 与线上踩坑实录面试官：JVM 参数都调过了，还有什么能优化 GC 停顿？如果候选人已经聊完 G1&#x2F;ZGC、堆大小、Region 大小，还答不出”页大小”这一层，说明他对 JVM 的认识停在了”Java 层面”，没下探到操作系统与 CPU 的交互。 大页（Huge Pages）是一个典型的”不懂不影响跑，懂了能救命”的调优点：它在某些场景能显著减少 GC 停顿和 TLB miss，在另一些场景却会让 JVM 启动变慢、内存居高不下。这篇文章把 THP、HugeTLB、-XX:+UseLargePages 的原理、配置、收益边界与踩坑全讲一遍。 一、为什么要关心”页”：从 TLB 说起现代 CPU 的内存访问链路是： 1虚拟地址 → [TLB 查表] → 页表遍历 → 物理地址 → [CPU Cache] → 内存  关键点：  操作系统按”页”管理内存，传统页大小 4KB； TLB（Translation Lookaside Buffer）是页表项的硬件缓存...</div></div></div></a><a class="pagination-related" href="/2026/08/12/jvm-metaspace-method-area-deep-dive/" title="【JVM 底层】方法区与元空间深度解析：从 PermGen 到 Metaspace 的演进与内存调优"><div class="cover" style="background: var(--default-bg-color)"></div><div class="info text-center"><div class="info-1"><div class="info-item-1"><i class="far fa-calendar-alt fa-fw"></i> 2026-08-12</div><div class="info-item-2">【JVM 底层】方法区与元空间深度解析：从 PermGen 到 Metaspace 的演进与内存调优</div></div><div class="info-2"><div class="info-item-1">【JVM 底层】方法区与元空间深度解析：从 PermGen 到 Metaspace 的演进与内存调优面试官：JDK 8 为什么要用 Metaspace 替换 PermGen？两者到底有什么区别？候选人：因为 PermGen 会 OOM，Metaspace 用的是本地内存…… 面试官：“那 Metaspace 会 OOM 吗？什么情况下会？” 这个问题背后是 JVM 内存区域中最”抽象”的一块——方法区。它存什么、什么时候分配、什么时候回收、为什么从堆搬到本地内存，今天一次讲透。  一、方法区（Method Area）：规范与实现1.1 规范层面JVM 规范定义：方法区是所有线程共享的内存区域，存储：  类的结构信息（字段、方法、接口、常量池等） 运行时常量池（Runtime Constant Pool，Class 文件常量池的运行态版本） 类变量（static 字段，JDK 7 后随对象移到堆） 方法字节码、JIT 编译后的机器码等  注意：方法区是 JVM 规范里的逻辑概念，不是具体实现。 1.2 实现层面（重点）   版本 实现 位置 默认上限    JDK 7 及之前 Pe...</div></div></div></a><a class="pagination-related" href="/2026/08/25/jvm-object-lifecycle-full-journey-deep-dive/" title="【JVM 实战】对象的一生：从栈上分配到老年代晋升的完整路径与 GC 触发时机"><div class="cover" style="background: var(--default-bg-color)"></div><div class="info text-center"><div class="info-1"><div class="info-item-1"><i class="far fa-calendar-alt fa-fw"></i> 2026-08-25</div><div class="info-item-2">【JVM 实战】对象的一生：从栈上分配到老年代晋升的完整路径与 GC 触发时机</div></div><div class="info-2"><div class="info-item-1">【JVM 实战】对象的一生：从栈上分配到老年代晋升的完整路径与 GC 触发时机面试官：new 出来的对象一定在堆上吗？什么情况下对象直接进老年代？很多人以为 new Object() 就是”堆里分配一块内存”——太天真了。一个对象从诞生到被回收，要经过”栈上分配 → TLAB → Eden → Survivor → 老年代”的层层关卡，每一关都有 JVM 的参数和策略在把关。本文完整梳理一个对象的”一生”，顺便把面试里所有”什么对象进老年代”的问题一网打尽。 一、对象的诞生：创建流程四步走1Object obj = new Object();  这行代码在 JVM 里经历四步： 123451. 类加载检查：检查 Object 类是否已加载、解析、初始化（没有则触发类加载）2. 分配内存：在堆上（或栈上）划一块空间3. 初始化零值：把内存空间置零（obj 的字段默认值：0 / null / false）4. 设置对象头 + 执行构造方法：设置 Mark Word（哈希码、GC 分代年龄、锁状态）、   Klass Pointer（指向类元数据），然后调用 &lt;init&gt; ...</div></div></div></a><a class="pagination-related" href="/2026/11/22/java-app-hang-diagnosis-deep-practice/" title="【生产实战】Java 应用「假死」诊断全链路：进程活着、请求全超时——三池共振、线程栈判读与 GC&#x2F;锁归因"><div class="cover" style="background: var(--default-bg-color)"></div><div class="info text-center"><div class="info-1"><div class="info-item-1"><i class="far fa-calendar-alt fa-fw"></i> 2026-11-22</div><div class="info-item-2">【生产实战】Java 应用「假死」诊断全链路：进程活着、请求全超时——三池共振、线程栈判读与 GC&#x2F;锁归因</div></div><div class="info-2"><div class="info-item-1">【生产实战】Java 应用「假死」诊断全链路前言线上最让人后背发凉的一类故障，不是进程挂了，而是进程还活着：  容器状态 Running，健康检查端口 telnet 得通； top 看 CPU 不高、内存也没打满； 但业务请求全部超时，网关一片 504，日志停在几分钟前不再滚动； 重启之后立刻恢复，过几天又复发。  这类现象业内俗称「假死」。它和 OOM、崩溃、CPU 100% 的区别在于：JVM 还在跑，但已经没有能力处理新请求了。很多人第一反应是「加内存」「重启了事」，结果根因没找到，故障按周期复发。 这篇文章把假死拆成一套可复用的诊断模型：先定位是哪个池子被耗尽，再判断是排队、阻塞还是停顿，最后用「超时预算 + 有界队列 + 隔离」做根治。  一、先分清四种「不响应」   现象 典型特征 主要根因    进程退出 容器重启、exit code 137&#x2F;1 OOM Kill、启动失败   CPU 100% load 高、火焰图集中在业务方法 死循环、正则回溯、频繁 GC   假死 CPU 不高、端口可连、请求全超时 线程池&#x2F;连接池耗尽、锁阻塞、GC 停顿 ...</div></div></div></a></div></div></div><div class="aside-content" id="aside-content"><div class="card-widget card-info text-center"><div class="avatar-img"><img src="/img/butterfly-icon.png" onerror="this.onerror=null;this.src='/img/friend_404.gif'" alt="avatar"/></div><div class="author-info-name">东哥</div><div class="author-info-description">Java、SpringBoot、后端技术分享</div><div class="site-data"><a href="/archives/"><div class="headline">文章</div><div class="length-num">1032</div></a><a href="/tags/"><div class="headline">标签</div><div class="length-num">1121</div></a><a href="/categories/"><div class="headline">分类</div><div class="length-num">257</div></a></div><a id="card-info-btn" target="_blank" rel="noopener" href="https://github.com/jiweidong"><i class="fab fa-github"></i><span>关注我</span></a><div class="card-info-social-icons"><a class="social-icon" href="https://github.com/jiweidong" target="_blank" title="GitHub"><i class="fab fa-github" style="color: #24292e;"></i></a></div></div><div class="card-widget card-announcement"><div class="item-headline"><i class="fas fa-bullhorn fa-shake"></i><span>公告</span></div><div class="announcement_content">欢迎来到我的博客！分享技术和生活。</div></div><div class="sticky_layout"><div class="card-widget" id="card-toc"><div class="item-headline"><i class="fas fa-stream"></i><span>目录</span><span class="toc-percentage"></span></div><div class="toc-content"><ol class="toc"><li class="toc-item toc-level-1"><a class="toc-link" href="#%E3%80%90JVM-%E5%BA%95%E5%B1%82%E3%80%91PerfData-%E4%B8%8E-hsperfdata-%E6%B7%B1%E5%BA%A6%E8%A7%A3%E6%9E%90%EF%BC%9Ajps-jstat-%E8%83%8C%E5%90%8E%E7%9A%84%E5%85%B1%E4%BA%AB%E5%86%85%E5%AD%98%E6%96%87%E4%BB%B6"><span class="toc-number">1.</span> <span class="toc-text">【JVM 底层】PerfData 与 hsperfdata 深度解析：jps&#x2F;jstat 背后的共享内存文件</span></a><ol class="toc-child"><li class="toc-item toc-level-2"><a class="toc-link" href="#%E5%89%8D%E8%A8%80"><span class="toc-number">1.1.</span> <span class="toc-text">前言</span></a></li><li class="toc-item toc-level-2"><a class="toc-link" href="#%E4%B8%80%E3%80%81PerfData-%E5%88%B0%E5%BA%95%E6%98%AF%E4%BB%80%E4%B9%88"><span class="toc-number">1.2.</span> <span class="toc-text">一、PerfData 到底是什么</span></a></li><li class="toc-item toc-level-2"><a class="toc-link" href="#%E4%BA%8C%E3%80%81%E6%96%87%E4%BB%B6%E5%B8%83%E5%B1%80%EF%BC%9APrologue-%E4%B8%8E-Entry"><span class="toc-number">1.3.</span> <span class="toc-text">二、文件布局：Prologue 与 Entry</span></a><ol class="toc-child"><li class="toc-item toc-level-3"><a class="toc-link" href="#2-1-%E7%9B%AE%E5%BD%95%E4%B8%8E%E6%96%87%E4%BB%B6%E5%90%8D"><span class="toc-number">1.3.1.</span> <span class="toc-text">2.1 目录与文件名</span></a></li><li class="toc-item toc-level-3"><a class="toc-link" href="#2-2-Prologue-%E7%BB%93%E6%9E%84"><span class="toc-number">1.3.2.</span> <span class="toc-text">2.2 Prologue 结构</span></a></li><li class="toc-item toc-level-3"><a class="toc-link" href="#2-3-Entry-%E7%BB%93%E6%9E%84"><span class="toc-number">1.3.3.</span> <span class="toc-text">2.3 Entry 结构</span></a></li><li class="toc-item toc-level-3"><a class="toc-link" href="#2-4-%E5%B8%B8%E8%A7%81%E8%AE%A1%E6%95%B0%E5%99%A8%E5%90%8D%E7%A7%B0"><span class="toc-number">1.3.4.</span> <span class="toc-text">2.4 常见计数器名称</span></a></li></ol></li><li class="toc-item toc-level-2"><a class="toc-link" href="#%E4%B8%89%E3%80%81jps-%E4%B8%8E-jstat-%E7%9A%84%E8%AF%BB%E5%8F%96%E6%B5%81%E7%A8%8B"><span class="toc-number">1.4.</span> <span class="toc-text">三、jps 与 jstat 的读取流程</span></a><ol class="toc-child"><li class="toc-item toc-level-3"><a class="toc-link" href="#3-1-jps-%E5%A6%82%E4%BD%95%E5%8F%91%E7%8E%B0-JVM"><span class="toc-number">1.4.1.</span> <span class="toc-text">3.1 jps 如何发现 JVM</span></a></li><li class="toc-item toc-level-3"><a class="toc-link" href="#3-2-jstat-%E5%A6%82%E4%BD%95%E8%AF%BB%E6%8C%87%E6%A0%87"><span class="toc-number">1.4.2.</span> <span class="toc-text">3.2 jstat 如何读指标</span></a></li></ol></li><li class="toc-item toc-level-2"><a class="toc-link" href="#%E5%9B%9B%E3%80%81Java-%E4%BB%A3%E7%A0%81%EF%BC%9A%E6%89%8B%E5%86%99%E4%B8%80%E4%B8%AA-PerfData-%E8%A7%A3%E6%9E%90%E5%99%A8"><span class="toc-number">1.5.</span> <span class="toc-text">四、Java 代码：手写一个 PerfData 解析器</span></a></li><li class="toc-item toc-level-2"><a class="toc-link" href="#%E4%BA%94%E3%80%81%E7%94%9F%E4%BA%A7%E7%8E%AF%E5%A2%83%E7%9A%84%E5%85%AD%E4%B8%AA%E5%9D%91"><span class="toc-number">1.6.</span> <span class="toc-text">五、生产环境的六个坑</span></a><ol class="toc-child"><li class="toc-item toc-level-3"><a class="toc-link" href="#%E5%9D%91-1%EF%BC%9A%E5%AE%B9%E5%99%A8%E9%87%8C-tmp-%E4%B8%8D%E5%8F%AF%E5%86%99%EF%BC%8CPerfData-%E5%88%9B%E5%BB%BA%E5%A4%B1%E8%B4%A5"><span class="toc-number">1.6.1.</span> <span class="toc-text">坑 1：容器里 &#x2F;tmp 不可写，PerfData 创建失败</span></a></li><li class="toc-item toc-level-3"><a class="toc-link" href="#%E5%9D%91-2%EF%BC%9APID-namespace-%E5%AF%BC%E8%87%B4%E2%80%9CPID-%E5%AF%B9%E4%B8%8D%E4%B8%8A%E2%80%9D"><span class="toc-number">1.6.2.</span> <span class="toc-text">坑 2：PID namespace 导致“PID 对不上”</span></a></li><li class="toc-item toc-level-3"><a class="toc-link" href="#%E5%9D%91-3%EF%BC%9APerfDisableSharedMem-%E8%AE%A9%E5%B7%A5%E5%85%B7%E5%85%A8%E9%83%A8%E5%A4%B1%E6%95%88"><span class="toc-number">1.6.3.</span> <span class="toc-text">坑 3：PerfDisableSharedMem 让工具全部失效</span></a></li><li class="toc-item toc-level-3"><a class="toc-link" href="#%E5%9D%91-4%EF%BC%9A-tmp-%E6%98%AF%E7%BD%91%E7%BB%9C%E7%9B%98%E6%88%96%E6%85%A2%E7%9B%98"><span class="toc-number">1.6.4.</span> <span class="toc-text">坑 4：&#x2F;tmp 是网络盘或慢盘</span></a></li><li class="toc-item toc-level-3"><a class="toc-link" href="#%E5%9D%91-5%EF%BC%9Akill-9-%E7%95%99%E4%B8%8B%E5%83%B5%E5%B0%B8%E6%96%87%E4%BB%B6"><span class="toc-number">1.6.5.</span> <span class="toc-text">坑 5：kill -9 留下僵尸文件</span></a></li><li class="toc-item toc-level-3"><a class="toc-link" href="#%E5%9D%91-6%EF%BC%9A%E4%BF%A1%E6%81%AF%E6%B3%84%E9%9C%B2"><span class="toc-number">1.6.6.</span> <span class="toc-text">坑 6：信息泄露</span></a></li></ol></li><li class="toc-item toc-level-2"><a class="toc-link" href="#%E5%85%AD%E3%80%81%E5%92%8C-JMX%E3%80%81attach%E3%80%81JFR-%E7%9A%84%E5%88%86%E5%B7%A5"><span class="toc-number">1.7.</span> <span class="toc-text">六、和 JMX、attach、JFR 的分工</span></a></li><li class="toc-item toc-level-2"><a class="toc-link" href="#%E4%B8%83%E3%80%81%E9%9D%A2%E8%AF%95%E8%BF%BD%E9%97%AE"><span class="toc-number">1.8.</span> <span class="toc-text">七、面试追问</span></a></li><li class="toc-item toc-level-2"><a class="toc-link" href="#%E5%85%AB%E3%80%81%E5%B0%8F%E7%BB%93"><span class="toc-number">1.9.</span> <span class="toc-text">八、小结</span></a></li></ol></li></ol></div></div><div class="card-widget card-recent-post"><div class="item-headline"><i class="fas fa-history"></i><span>最新文章</span></div><div class="aside-list"><div class="aside-list-item no-cover"><div class="content"><a class="title" href="/2026/12/06/java-engineer-ai-transition-time-investment-roi/" title="【AI 转型】在职转型的时间账本：学习投入产出、项目取舍与止损点设计">【AI 转型】在职转型的时间账本：学习投入产出、项目取舍与止损点设计</a><time datetime="2026-12-06T00:20:00.000Z" title="发表于 2026-12-06 08:20:00">2026-12-06</time></div></div><div class="aside-list-item no-cover"><div class="content"><a class="title" href="/2026/12/06/java-llm-api-protocol-adapter-openai-anthropic-deep-practice/" title="【Java AI】LLM API 协议适配层深度实战：OpenAI、Anthropic Messages 与 Gemini 的字段级映射">【Java AI】LLM API 协议适配层深度实战：OpenAI、Anthropic Messages 与 Gemini 的字段级映射</a><time datetime="2026-12-06T00:15:00.000Z" title="发表于 2026-12-06 08:15:00">2026-12-06</time></div></div><div class="aside-list-item no-cover"><div class="content"><a class="title" href="/2026/12/06/linux-namespace-container-isolation-deep-dive/" title="【云原生底层】Linux Namespace 深度解析：容器隔离边界、pivot_root 与 Java 进程的八个陷阱">【云原生底层】Linux Namespace 深度解析：容器隔离边界、pivot_root 与 Java 进程的八个陷阱</a><time datetime="2026-12-06T00:10:00.000Z" title="发表于 2026-12-06 08:10:00">2026-12-06</time></div></div><div class="aside-list-item no-cover"><div class="content"><a class="title" href="/2026/12/06/jvm-compiler-control-directives-deep-dive/" title="【JVM 底层】Compiler Control 深度解析：用指令文件精确控制 JIT 编译、内联与排除">【JVM 底层】Compiler Control 深度解析：用指令文件精确控制 JIT 编译、内联与排除</a><time datetime="2026-12-06T00:05:00.000Z" title="发表于 2026-12-06 08:05:00">2026-12-06</time></div></div><div class="aside-list-item no-cover"><div class="content"><a class="title" href="/2026/12/06/jvm-perfdata-hsperfdata-shared-memory-deep-dive/" title="【JVM 底层】PerfData 与 hsperfdata 深度解析：jps/jstat 背后的共享内存文件">【JVM 底层】PerfData 与 hsperfdata 深度解析：jps/jstat 背后的共享内存文件</a><time datetime="2026-12-06T00:00:00.000Z" title="发表于 2026-12-06 08:00:00">2026-12-06</time></div></div></div></div></div></div></main><footer id="footer"><div class="footer-other"><div class="footer-copyright"><span class="copyright">&copy;&nbsp;2025 - 2026 By 东哥</span></div><div class="footer_custom_text"><div style="line-height: 1.8;">
+  <span>❤️ 分享Java、SpringBoot、后端技术</span><br>
+  <span><a href="https://github.com/jiweidong/" target="_blank" rel="noopener">京ICP备2026000001号</a></span><br>
+  <span><a href="https://github.com/jiweidong" target="_blank" rel="noopener">GitHub</a> | 
+  <a href="/sitemap.xml" target="_blank">站点地图</a></span>
+</div>
+</div></div></footer></div><div id="rightside"><div id="rightside-config-hide"><button id="readmode" type="button" title="阅读模式"><i class="fas fa-book-open"></i></button><button id="darkmode" type="button" title="日间和夜间模式切换"><i class="fas fa-adjust"></i></button><button id="hide-aside-btn" type="button" title="单栏和双栏切换"><i class="fas fa-arrows-alt-h"></i></button></div><div id="rightside-config-show"><button id="rightside-config" type="button" title="设置"><i class="fas fa-cog fa-spin"></i></button><button class="close" id="mobile-toc-button" type="button" title="目录"><i class="fas fa-list-ul"></i></button><button id="go-up" type="button" title="回到顶部"><span class="scroll-percent"></span><i class="fas fa-arrow-up"></i></button></div></div><div><script src="/js/utils.js?v=5.6.1"></script><script src="/js/main.js?v=5.6.1"></script><div class="js-pjax"></div><script async data-pjax src="//busuanzi.ibruce.info/busuanzi/2.3/busuanzi.pure.mini.js"></script></div></body></html>

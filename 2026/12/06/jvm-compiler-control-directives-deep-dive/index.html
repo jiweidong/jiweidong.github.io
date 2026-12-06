@@ -1,0 +1,534 @@
+<!DOCTYPE html><html lang="zh-CN" data-theme="light"><head><meta charset="UTF-8"><meta http-equiv="X-UA-Compatible" content="IE=edge"><meta name="viewport" content="width=device-width, initial-scale=1.0,viewport-fit=cover"><title>【JVM 底层】Compiler Control 深度解析：用指令文件精确控制 JIT 编译、内联与排除 | 东哥的技术博客</title><meta name="author" content="东哥"><meta name="copyright" content="东哥"><meta name="format-detection" content="telephone=no"><meta name="theme-color" content="#ffffff"><meta name="description" content="【JVM 底层】Compiler Control 深度解析：用指令文件精确控制 JIT 编译、内联与排除前言线上遇到一个诡异问题：某个方法在压测环境跑得好好的，一到生产就慢 3 倍；或者某个 JMH 微基准里，加了日志就快、去掉日志就慢。你怀疑是 JIT 内联决策变了，但 -XX:+PrintCompilation 只能告诉你“编译了什么”，没法告诉你“为什么没内联”，更没法在不改代码、不重启的前">
+<meta property="og:type" content="article">
+<meta property="og:title" content="【JVM 底层】Compiler Control 深度解析：用指令文件精确控制 JIT 编译、内联与排除">
+<meta property="og:url" content="https://jiweidong.github.io/2026/12/06/jvm-compiler-control-directives-deep-dive/index.html">
+<meta property="og:site_name" content="东哥的技术博客">
+<meta property="og:description" content="【JVM 底层】Compiler Control 深度解析：用指令文件精确控制 JIT 编译、内联与排除前言线上遇到一个诡异问题：某个方法在压测环境跑得好好的，一到生产就慢 3 倍；或者某个 JMH 微基准里，加了日志就快、去掉日志就慢。你怀疑是 JIT 内联决策变了，但 -XX:+PrintCompilation 只能告诉你“编译了什么”，没法告诉你“为什么没内联”，更没法在不改代码、不重启的前">
+<meta property="og:locale" content="zh_CN">
+<meta property="og:image" content="https://jiweidong.github.io/img/butterfly-icon.png">
+<meta property="article:published_time" content="2026-12-06T00:05:00.000Z">
+<meta property="article:modified_time" content="2026-12-06T00:02:12.450Z">
+<meta property="article:author" content="东哥">
+<meta property="article:tag" content="Compiler Control">
+<meta property="article:tag" content="JIT">
+<meta property="article:tag" content="JVM">
+<meta property="article:tag" content="Java">
+<meta property="article:tag" content="性能调优">
+<meta name="twitter:card" content="summary">
+<meta name="twitter:image" content="https://jiweidong.github.io/img/butterfly-icon.png"><script type="application/ld+json">{
+  "@context": "https://schema.org",
+  "@type": "BlogPosting",
+  "headline": "【JVM 底层】Compiler Control 深度解析：用指令文件精确控制 JIT 编译、内联与排除",
+  "url": "https://jiweidong.github.io/2026/12/06/jvm-compiler-control-directives-deep-dive/",
+  "image": "https://jiweidong.github.io/img/butterfly-icon.png",
+  "datePublished": "2026-12-06T00:05:00.000Z",
+  "dateModified": "2026-12-06T00:02:12.450Z",
+  "author": [
+    {
+      "@type": "Person",
+      "name": "东哥",
+      "url": "https://jiweidong.github.io"
+    }
+  ]
+}</script><link rel="shortcut icon" href="/img/favicon.png"><link rel="canonical" href="https://jiweidong.github.io/2026/12/06/jvm-compiler-control-directives-deep-dive/index.html"><link rel="preconnect" href="//cdn.jsdelivr.net"/><link rel="preconnect" href="//busuanzi.ibruce.info"/><link rel="stylesheet" href="/css/index.css?v=5.6.1"><link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/@fortawesome/fontawesome-free@7.3.1/css/all.min.css"><script>
+    (() => {
+      
+    const saveToLocal = {
+      set: (key, value, ttl) => {
+        const data = { value }
+
+        if (ttl != null) {
+          data.expiry = Date.now() + ttl * 86400000
+        }
+
+        localStorage.setItem(key, JSON.stringify(data))
+      },
+      get: key => {
+        const itemStr = localStorage.getItem(key)
+        if (!itemStr) return
+
+        try {
+          const data = JSON.parse(itemStr)
+
+          if (data.expiry && Date.now() > data.expiry) {
+            localStorage.removeItem(key)
+            return
+          }
+
+          return data.value
+        } catch {
+          localStorage.removeItem(key)
+        }
+      }
+    }
+
+    const scriptCache = new Map()
+    const cssCache = new Map()
+    window.btf = {
+      saveToLocal,
+      getScript: (url, attr = {}) => {
+        if (scriptCache.has(url)) {
+          return scriptCache.get(url)
+        }
+
+        const promise = new Promise((resolve, reject) => {
+          const script = document.createElement('script')
+
+          script.src = url
+          script.async = true
+
+          for (const key in attr) {
+            script.setAttribute(key, attr[key])
+          }
+
+          script.onload = resolve
+          script.onerror = reject
+
+          document.head.appendChild(script)
+        })
+
+        scriptCache.set(url, promise)
+
+        return promise
+      },
+      getCSS: (url, id) => {
+        if (cssCache.has(url)) {
+          return cssCache.get(url)
+        }
+
+        const promise = new Promise((resolve, reject) => {
+          const link = document.createElement('link')
+
+          link.rel = 'stylesheet'
+          link.href = url
+
+          if (id) {
+            link.id = id
+          }
+
+          link.onload = resolve
+          link.onerror = reject
+
+          document.head.appendChild(link)
+        })
+
+        cssCache.set(url, promise)
+
+        return promise
+      },
+      addGlobalFn: (key, fn, name = false, parent = window) => {
+        if (!false && key.startsWith('pjax')) return
+        const globalFn = parent.globalFn || {}
+        globalFn[key] = globalFn[key] || {}
+        globalFn[key][name || Object.keys(globalFn[key]).length] = fn
+        parent.globalFn = globalFn
+      }
+    }
+  
+      
+      const metaThemeColor = document.querySelector('meta[name="theme-color"]')
+      const activateDarkMode = () => {
+        document.documentElement.dataset.theme = 'dark'
+        if (metaThemeColor !== null) {
+          metaThemeColor.setAttribute('content', '#0d0d0d')
+        }
+      }
+      const activateLightMode = () => {
+        document.documentElement.dataset.theme = 'light'
+        if (metaThemeColor !== null) {
+          metaThemeColor.setAttribute('content', '#ffffff')
+        }
+      }
+
+      btf.activateDarkMode = activateDarkMode
+      btf.activateLightMode = activateLightMode
+
+      const theme = saveToLocal.get('theme')
+    
+          theme === 'dark' ? activateDarkMode() : theme === 'light' ? activateLightMode() : null
+        
+      
+      const asideStatus = saveToLocal.get('aside-status')
+      if (asideStatus !== undefined) {
+        document.documentElement.classList.toggle('hide-aside', asideStatus === 'hide')
+      }
+    
+      
+    const detectApple = () => {
+      if (/iPad|iPhone|iPod|Macintosh/.test(navigator.userAgent)) {
+        document.documentElement.classList.add('apple')
+      }
+    }
+    detectApple()
+  
+    })()
+  </script><script>const GLOBAL_CONFIG = {
+  root: '/',
+  algolia: undefined,
+  localSearch: undefined,
+  translate: undefined,
+  highlight: {"plugin":"highlight.js","highlightCopy":true,"highlightLang":true,"highlightHeightLimit":false,"highlightFullpage":false,"highlightMacStyle":false},
+  copy: {
+    success: '复制成功',
+    error: '复制失败',
+    noSupport: '浏览器不支持'
+  },
+  relativeDate: {
+    homepage: false,
+    post: false
+  },
+  runtime: '',
+  dateSuffix: {
+    just: '刚刚',
+    min: '分钟前',
+    hour: '小时前',
+    day: '天前',
+    month: '个月前'
+  },
+  copyright: undefined,
+  lightbox: 'null',
+  Snackbar: undefined,
+  infinitegrid: {
+    js: 'https://cdn.jsdelivr.net/npm/@egjs/infinitegrid@4.13.0/dist/infinitegrid.min.js',
+    buttonText: '加载更多'
+  },
+  isPhotoFigcaption: false,
+  islazyloadPlugin: false,
+  isAnchor: false,
+  percent: {
+    toc: true,
+    rightside: false,
+  },
+  autoDarkmode: false
+}</script><script id="config-diff">var GLOBAL_CONFIG_SITE = {
+  title: '【JVM 底层】Compiler Control 深度解析：用指令文件精确控制 JIT 编译、内联与排除',
+  isHighlightShrink: false,
+  isToc: true,
+  pageType: 'post'
+}</script><link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/font-awesome/6.0.0-beta3/css/all.min.css"><meta name="generator" content="Hexo 8.1.2"></head><body><div id="sidebar"><div id="menu-mask"></div><div id="sidebar-menus"><div class="avatar-img text-center"><img src="/img/butterfly-icon.png" onerror="this.onerror=null;this.src='/img/friend_404.gif'" alt="avatar"/></div><div class="site-data text-center"><a href="/archives/"><div class="headline">文章</div><div class="length-num">1032</div></a><a href="/tags/"><div class="headline">标签</div><div class="length-num">1121</div></a><a href="/categories/"><div class="headline">分类</div><div class="length-num">257</div></a></div><div class="menus_items"><div class="menus_item"><a class="site-page" href="/"><i class="fa-fw fas fa-home"></i><span> 首页</span></a></div><div class="menus_item"><a class="site-page" href="/archives/"><i class="fa-fw fas fa-archive"></i><span> 归档</span></a></div><div class="menus_item"><a class="site-page" href="/categories/"><i class="fa-fw fas fa-folder-open"></i><span> 分类</span></a></div><div class="menus_item"><a class="site-page" href="/tags/"><i class="fa-fw fas fa-tags"></i><span> 标签</span></a></div><div class="menus_item"><a class="site-page" href="/about/"><i class="fa-fw fas fa-heart"></i><span> 关于</span></a></div></div></div></div><div class="post" id="body-wrap"><header class="post-bg" id="page-header"><nav id="nav"><span id="blog-info"><a class="nav-site-title" href="/"><span class="site-name">东哥的技术博客</span></a><a class="nav-page-title" href="/"><span class="site-name">【JVM 底层】Compiler Control 深度解析：用指令文件精确控制 JIT 编译、内联与排除</span><span class="site-name"><i class="fa-solid fa-circle-arrow-left"></i><span>  返回首页</span></span></a></span><div id="menus"><div class="menus_items"><div class="menus_item"><a class="site-page" href="/"><i class="fa-fw fas fa-home"></i><span> 首页</span></a></div><div class="menus_item"><a class="site-page" href="/archives/"><i class="fa-fw fas fa-archive"></i><span> 归档</span></a></div><div class="menus_item"><a class="site-page" href="/categories/"><i class="fa-fw fas fa-folder-open"></i><span> 分类</span></a></div><div class="menus_item"><a class="site-page" href="/tags/"><i class="fa-fw fas fa-tags"></i><span> 标签</span></a></div><div class="menus_item"><a class="site-page" href="/about/"><i class="fa-fw fas fa-heart"></i><span> 关于</span></a></div></div><div id="toggle-menu"><span class="site-page"><i class="fas fa-bars fa-fw"></i></span></div></div></nav><div id="post-info"><h1 class="post-title">【JVM 底层】Compiler Control 深度解析：用指令文件精确控制 JIT 编译、内联与排除</h1><div id="post-meta"><div class="meta-firstline"><span class="post-meta-date"><i class="far fa-calendar-alt fa-fw post-meta-icon"></i><span class="post-meta-label">发表于</span><time class="post-meta-date-created" datetime="2026-12-06T00:05:00.000Z" title="发表于 2026-12-06 08:05:00">2026-12-06</time><span class="post-meta-separator">|</span><i class="fas fa-history fa-fw post-meta-icon"></i><span class="post-meta-label">更新于</span><time class="post-meta-date-updated" datetime="2026-12-06T00:02:12.450Z" title="更新于 2026-12-06 08:02:12">2026-12-06</time></span><span class="post-meta-categories"><span class="post-meta-separator">|</span><i class="fas fa-inbox fa-fw post-meta-icon"></i><a class="post-meta-categories" href="/categories/JVM-%E5%BA%95%E5%B1%82/">JVM 底层</a></span></div><div class="meta-secondline"><span class="post-meta-separator">|</span><span class="post-meta-pv-cv" id="" data-flag-title=""><i class="far fa-eye fa-fw post-meta-icon"></i><span class="post-meta-label">浏览量:</span><span id="busuanzi_value_page_pv"><i class="fa-solid fa-spinner fa-spin"></i></span></span></div></div></div></header><main class="layout" id="content-inner"><div id="post"><article class="container post-content" id="article-container"><h1 id="【JVM-底层】Compiler-Control-深度解析：用指令文件精确控制-JIT-编译、内联与排除"><a href="#【JVM-底层】Compiler-Control-深度解析：用指令文件精确控制-JIT-编译、内联与排除" class="headerlink" title="【JVM 底层】Compiler Control 深度解析：用指令文件精确控制 JIT 编译、内联与排除"></a>【JVM 底层】Compiler Control 深度解析：用指令文件精确控制 JIT 编译、内联与排除</h1><h2 id="前言"><a href="#前言" class="headerlink" title="前言"></a>前言</h2><p>线上遇到一个诡异问题：某个方法在压测环境跑得好好的，一到生产就慢 3 倍；或者某个 JMH 微基准里，加了日志就快、去掉日志就慢。你怀疑是 JIT 内联决策变了，但 <code>-XX:+PrintCompilation</code> 只能告诉你“编译了什么”，没法告诉你“为什么没内联”，更没法在<strong>不改代码、不重启</strong>的前提下做对照实验。</p>
+<p>JDK 9 引入的 <strong>Compiler Control（JEP 165）</strong> 就是为这类场景设计的。它允许你用一份声明式指令文件，精确控制 HotSpot 的 JIT 行为：</p>
+<ul>
+<li>排除某个方法，禁止它被 C1&#x2F;C2 编译；</li>
+<li>强制某个方法内联，或者禁止内联；</li>
+<li>只编译指定方法，其余全部走解释执行（做隔离实验）；</li>
+<li>为某个方法单独打开 <code>PrintAssembly</code>、<code>PrintInlining</code>、<code>Log</code>；</li>
+<li>在运行时通过 <code>jcmd</code> 动态加载&#x2F;清除指令。</li>
+</ul>
+<p>这篇文章从语法、加载方式、真实案例讲到生产坑，最后给一份可以直接抄的指令模板。</p>
+<hr>
+<h2 id="一、为什么需要-Compiler-Control"><a href="#一、为什么需要-Compiler-Control" class="headerlink" title="一、为什么需要 Compiler Control"></a>一、为什么需要 Compiler Control</h2><p>JIT 的编译决策是<strong>启发式</strong>的：方法大小、调用频率、内联预算、类型画像、分层编译阈值，任何一项变化都可能让结果不同。于是常见困境是：</p>
+<table>
+<thead>
+<tr>
+<th>困境</th>
+<th>传统做法</th>
+<th>Compiler Control 的做法</th>
+</tr>
+</thead>
+<tbody><tr>
+<td>怀疑某方法被错误内联</td>
+<td>改代码加 <code>@CompilerControl</code> 注解，重新发版</td>
+<td>指令文件里 <code>inline: [&quot;-com.Foo::bar&quot;]</code>，重启或热加载</td>
+</tr>
+<tr>
+<td>怀疑某方法不该被编译</td>
+<td>加 <code>-XX:CompileCommand=exclude,...</code>，只能启动时配</td>
+<td>指令文件支持批量、多属性、运行时追加</td>
+</tr>
+<tr>
+<td>只想看一个方法的汇编</td>
+<td><code>-XX:CompileCommand=print,...</code> 全局开 PrintAssembly，日志爆炸</td>
+<td>指令里只对目标方法开 <code>PrintAssembly</code></td>
+</tr>
+<tr>
+<td>做 A&#x2F;B 实验</td>
+<td>改代码&#x2F;改参数，重启两次</td>
+<td>两份指令文件，<code>jcmd</code> 切换</td>
+</tr>
+<tr>
+<td>规避 JIT bug</td>
+<td>升级 JDK 或等补丁</td>
+<td>先 <code>exclude</code> 掉问题方法，争取修复时间</td>
+</tr>
+</tbody></table>
+<p><code>-XX:CompileCommand</code> 是“单条命令”模型，一行只能表达一个动作；Compiler Control 是“指令对象”模型，一个 <code>match</code> 可以挂多个属性，还能分层（C1&#x2F;C2 不同配置）。这是它更灵活的根本原因。</p>
+<hr>
+<h2 id="二、指令文件语法"><a href="#二、指令文件语法" class="headerlink" title="二、指令文件语法"></a>二、指令文件语法</h2><h3 id="2-1-最小示例"><a href="#2-1-最小示例" class="headerlink" title="2.1 最小示例"></a>2.1 最小示例</h3><figure class="highlight json"><table><tr><td class="gutter"><pre><span class="line">1</span><br><span class="line">2</span><br><span class="line">3</span><br><span class="line">4</span><br><span class="line">5</span><br><span class="line">6</span><br><span class="line">7</span><br><span class="line">8</span><br><span class="line">9</span><br><span class="line">10</span><br><span class="line">11</span><br></pre></td><td class="code"><pre><span class="line"><span class="punctuation">[</span></span><br><span class="line">  <span class="punctuation">&#123;</span></span><br><span class="line">    <span class="attr">&quot;match&quot;</span><span class="punctuation">:</span> <span class="punctuation">[</span><span class="string">&quot;com.example.OrderService::calculate&quot;</span><span class="punctuation">]</span><span class="punctuation">,</span></span><br><span class="line">    <span class="attr">&quot;c2&quot;</span><span class="punctuation">:</span> <span class="punctuation">&#123;</span></span><br><span class="line">      <span class="attr">&quot;inline&quot;</span><span class="punctuation">:</span> <span class="punctuation">[</span><span class="string">&quot;-java.lang.String::indexOf&quot;</span><span class="punctuation">]</span><span class="punctuation">,</span></span><br><span class="line">      <span class="attr">&quot;level&quot;</span><span class="punctuation">:</span> <span class="number">4</span></span><br><span class="line">    <span class="punctuation">&#125;</span><span class="punctuation">,</span></span><br><span class="line">    <span class="attr">&quot;PrintInlining&quot;</span><span class="punctuation">:</span> <span class="literal"><span class="keyword">true</span></span><span class="punctuation">,</span></span><br><span class="line">    <span class="attr">&quot;Log&quot;</span><span class="punctuation">:</span> <span class="literal"><span class="keyword">true</span></span></span><br><span class="line">  <span class="punctuation">&#125;</span></span><br><span class="line"><span class="punctuation">]</span></span><br></pre></td></tr></table></figure>
+
+<p>含义：</p>
+<ul>
+<li>匹配 <code>com.example.OrderService::calculate</code>；</li>
+<li>在 C2 编译时，禁止内联 <code>java.lang.String::indexOf</code>；</li>
+<li>强制使用 level 4（C2）；</li>
+<li>打开内联日志和编译日志。</li>
+</ul>
+<h3 id="2-2-匹配规则"><a href="#2-2-匹配规则" class="headerlink" title="2.2 匹配规则"></a>2.2 匹配规则</h3><p><code>match</code> 是一个字符串数组，元素格式为：</p>
+<figure class="highlight text"><table><tr><td class="gutter"><pre><span class="line">1</span><br></pre></td><td class="code"><pre><span class="line">[类名][::方法名][(签名)]</span><br></pre></td></tr></table></figure>
+
+<p>支持通配符 <code>*</code>：</p>
+<table>
+<thead>
+<tr>
+<th>写法</th>
+<th>匹配范围</th>
+</tr>
+</thead>
+<tbody><tr>
+<td><code>com.example.Foo::bar</code></td>
+<td>精确匹配</td>
+</tr>
+<tr>
+<td><code>com.example.Foo::*</code></td>
+<td>Foo 的所有方法</td>
+</tr>
+<tr>
+<td><code>com.example.*::bar</code></td>
+<td>该包下所有类的 bar</td>
+</tr>
+<tr>
+<td><code>*::bar</code></td>
+<td>所有类的 bar</td>
+</tr>
+<tr>
+<td><code>com.example.Foo::bar(int)</code></td>
+<td>带参数签名的精确匹配</td>
+</tr>
+</tbody></table>
+<p>规则是<strong>从上到下、第一条匹配生效</strong>。所以要把精确规则放前面，宽泛规则放后面，否则宽泛规则会“吃掉”后面的精确规则。</p>
+<h3 id="2-3-可用属性"><a href="#2-3-可用属性" class="headerlink" title="2.3 可用属性"></a>2.3 可用属性</h3><table>
+<thead>
+<tr>
+<th>属性</th>
+<th>作用域</th>
+<th>说明</th>
+</tr>
+</thead>
+<tbody><tr>
+<td><code>enable</code></td>
+<td>全局</td>
+<td><code>false</code> 表示忽略本条指令</td>
+</tr>
+<tr>
+<td><code>exclude</code></td>
+<td>全局</td>
+<td><code>true</code> 表示禁止编译匹配的方法</td>
+</tr>
+<tr>
+<td><code>compileonly</code></td>
+<td>全局</td>
+<td><code>true</code> 表示只编译匹配的方法，其余全部排除</td>
+</tr>
+<tr>
+<td><code>breakAt</code></td>
+<td>全局</td>
+<td>在指定字节码索引处断点（调试用）</td>
+</tr>
+<tr>
+<td><code>quiet</code></td>
+<td>全局</td>
+<td>不打印指令匹配信息</td>
+</tr>
+<tr>
+<td><code>log</code></td>
+<td>全局</td>
+<td>打印编译决策日志</td>
+</tr>
+<tr>
+<td><code>inline</code></td>
+<td>全局&#x2F;C1&#x2F;C2</td>
+<td>内联指令数组，<code>+</code> 强制、<code>-</code> 禁止</td>
+</tr>
+<tr>
+<td><code>level</code></td>
+<td>C1&#x2F;C2</td>
+<td>编译级别，0~4，4 为 C2</td>
+</tr>
+<tr>
+<td><code>PrintAssembly</code></td>
+<td>C1&#x2F;C2</td>
+<td>输出汇编（需要 hsdis）</td>
+</tr>
+<tr>
+<td><code>PrintInlining</code></td>
+<td>C1&#x2F;C2</td>
+<td>输出内联决策</td>
+</tr>
+<tr>
+<td><code>PrintIntrinsics</code></td>
+<td>C1&#x2F;C2</td>
+<td>输出 intrinsic 使用情况</td>
+</tr>
+<tr>
+<td><code>Vectorize</code></td>
+<td>C2</td>
+<td>是否向量化</td>
+</tr>
+<tr>
+<td><code>EscapeAnalysis</code></td>
+<td>C2</td>
+<td>是否做逃逸分析</td>
+</tr>
+</tbody></table>
+<blockquote>
+<p>注意：<code>exclude</code> 和 <code>compileonly</code> 是“方法级”的强控制，<code>inline</code> 是“调用点级”的弱控制。前者影响方法本身是否编译，后者影响它作为被调用者是否被内联进调用方。</p>
+</blockquote>
+<h3 id="2-4-内联指令的写法"><a href="#2-4-内联指令的写法" class="headerlink" title="2.4 内联指令的写法"></a>2.4 内联指令的写法</h3><figure class="highlight json"><table><tr><td class="gutter"><pre><span class="line">1</span><br><span class="line">2</span><br><span class="line">3</span><br><span class="line">4</span><br><span class="line">5</span><br><span class="line">6</span><br><span class="line">7</span><br></pre></td><td class="code"><pre><span class="line"><span class="punctuation">&#123;</span></span><br><span class="line">  <span class="attr">&quot;match&quot;</span><span class="punctuation">:</span> <span class="punctuation">[</span><span class="string">&quot;com.example.*::process&quot;</span><span class="punctuation">]</span><span class="punctuation">,</span></span><br><span class="line">  <span class="attr">&quot;inline&quot;</span><span class="punctuation">:</span> <span class="punctuation">[</span></span><br><span class="line">    <span class="string">&quot;+com.example.util.FastPath::compute&quot;</span><span class="punctuation">,</span></span><br><span class="line">    <span class="string">&quot;-com.example.util.SlowPath::audit&quot;</span></span><br><span class="line">  <span class="punctuation">]</span></span><br><span class="line"><span class="punctuation">&#125;</span></span><br></pre></td></tr></table></figure>
+
+<ul>
+<li><code>+</code> 表示<strong>强制内联</strong>（仍受编译器最大内联深度&#x2F;大小限制，不是 100% 成功）；</li>
+<li><code>-</code> 表示<strong>禁止内联</strong>；</li>
+<li>不带符号的写法等价于 <code>+</code>。</li>
+</ul>
+<p>强制内联常用于：</p>
+<ul>
+<li>微基准里排除调用开销；</li>
+<li>确认某个热点方法内联后是否真的更快；</li>
+<li>规避“方法太大导致不内联”的启发式。</li>
+</ul>
+<p>但<strong>不要在生产环境大面积强制内联</strong>，它会让代码膨胀、指令缓存命中率下降，甚至触发新的编译问题。</p>
+<hr>
+<h2 id="三、四种加载方式"><a href="#三、四种加载方式" class="headerlink" title="三、四种加载方式"></a>三、四种加载方式</h2><h3 id="3-1-启动时加载文件"><a href="#3-1-启动时加载文件" class="headerlink" title="3.1 启动时加载文件"></a>3.1 启动时加载文件</h3><figure class="highlight bash"><table><tr><td class="gutter"><pre><span class="line">1</span><br><span class="line">2</span><br><span class="line">3</span><br><span class="line">4</span><br></pre></td><td class="code"><pre><span class="line">java -XX:+UnlockDiagnosticVMOptions \</span><br><span class="line">     -XX:CompilerDirectivesFile=/opt/app/directives.json \</span><br><span class="line">     -XX:CompilerDirectivesPrint \</span><br><span class="line">     -jar app.jar</span><br></pre></td></tr></table></figure>
+
+<ul>
+<li><code>CompilerDirectivesFile</code>：启动时读取；</li>
+<li><code>CompilerDirectivesPrint</code>：启动时打印解析结果，确认指令被正确识别；</li>
+<li>需要 <code>-XX:+UnlockDiagnosticVMOptions</code>，因为部分参数是诊断级别。</li>
+</ul>
+<h3 id="3-2-启动时追加"><a href="#3-2-启动时追加" class="headerlink" title="3.2 启动时追加"></a>3.2 启动时追加</h3><figure class="highlight bash"><table><tr><td class="gutter"><pre><span class="line">1</span><br></pre></td><td class="code"><pre><span class="line">java -XX:CompilerDirectivesAdd=/opt/app/extra.json ...</span><br></pre></td></tr></table></figure>
+
+<p><code>CompilerDirectivesAdd</code> 可以在已有指令后追加，适合“基础指令 + 环境特调”分层。</p>
+<h3 id="3-3-运行时通过-jcmd-加载"><a href="#3-3-运行时通过-jcmd-加载" class="headerlink" title="3.3 运行时通过 jcmd 加载"></a>3.3 运行时通过 jcmd 加载</h3><figure class="highlight bash"><table><tr><td class="gutter"><pre><span class="line">1</span><br><span class="line">2</span><br><span class="line">3</span><br><span class="line">4</span><br><span class="line">5</span><br><span class="line">6</span><br><span class="line">7</span><br><span class="line">8</span><br></pre></td><td class="code"><pre><span class="line"><span class="comment"># 查看当前指令</span></span><br><span class="line">jcmd &lt;pid&gt; Compiler.directives_print</span><br><span class="line"></span><br><span class="line"><span class="comment"># 追加一份指令</span></span><br><span class="line">jcmd &lt;pid&gt; Compiler.directives_add /opt/app/hotfix.json</span><br><span class="line"></span><br><span class="line"><span class="comment"># 清空所有指令</span></span><br><span class="line">jcmd &lt;pid&gt; Compiler.directives_clear</span><br></pre></td></tr></table></figure>
+
+<p>这是 Compiler Control 最有价值的能力：<strong>线上不重启做 JIT 对照实验</strong>。比如怀疑某个方法被错误编译，可以先 <code>exclude</code> 它，观察 QPS&#x2F;延迟变化；如果恢复，再考虑升级 JDK 或改代码。</p>
+<h3 id="3-4-代码内注解"><a href="#3-4-代码内注解" class="headerlink" title="3.4 代码内注解"></a>3.4 代码内注解</h3><figure class="highlight java"><table><tr><td class="gutter"><pre><span class="line">1</span><br><span class="line">2</span><br><span class="line">3</span><br><span class="line">4</span><br><span class="line">5</span><br><span class="line">6</span><br><span class="line">7</span><br><span class="line">8</span><br><span class="line">9</span><br><span class="line">10</span><br></pre></td><td class="code"><pre><span class="line"><span class="keyword">import</span> jdk.internal.vm.annotation.ForceInline;</span><br><span class="line"><span class="keyword">import</span> jdk.internal.vm.annotation.DontInline;</span><br><span class="line"></span><br><span class="line"><span class="keyword">public</span> <span class="keyword">class</span> <span class="title class_">Demo</span> &#123;</span><br><span class="line">    <span class="meta">@ForceInline</span></span><br><span class="line">    <span class="keyword">static</span> <span class="type">int</span> <span class="title function_">fast</span><span class="params">(<span class="type">int</span> x)</span> &#123; <span class="keyword">return</span> x * <span class="number">2</span>; &#125;</span><br><span class="line"></span><br><span class="line">    <span class="meta">@DontInline</span></span><br><span class="line">    <span class="keyword">static</span> <span class="type">int</span> <span class="title function_">slow</span><span class="params">(<span class="type">int</span> x)</span> &#123; <span class="keyword">return</span> x * <span class="number">3</span>; &#125;</span><br><span class="line">&#125;</span><br></pre></td></tr></table></figure>
+
+<p>这两个注解在 <code>jdk.internal.vm.annotation</code> 包下，属于 JDK 内部 API，需要 <code>--add-exports</code>。它们适合框架&#x2F;库作者，不适合业务代码大规模使用。</p>
+<hr>
+<h2 id="四、真实案例：三次对照实验"><a href="#四、真实案例：三次对照实验" class="headerlink" title="四、真实案例：三次对照实验"></a>四、真实案例：三次对照实验</h2><h3 id="案例-1：排除一个“疑似拖慢”的方法"><a href="#案例-1：排除一个“疑似拖慢”的方法" class="headerlink" title="案例 1：排除一个“疑似拖慢”的方法"></a>案例 1：排除一个“疑似拖慢”的方法</h3><p>现象：订单计价接口 P99 从 80ms 涨到 240ms，GC 正常，CPU 不高，火焰图显示 <code>PriceCalculator::applyRules</code> 占比很高。</p>
+<p>第一步，先看它有没有被编译：</p>
+<figure class="highlight bash"><table><tr><td class="gutter"><pre><span class="line">1</span><br></pre></td><td class="code"><pre><span class="line">jcmd &lt;pid&gt; Compiler.codelist | grep applyRules</span><br></pre></td></tr></table></figure>
+
+<p>发现有 C2 编译产物。于是加指令排除它，让它走解释执行：</p>
+<figure class="highlight json"><table><tr><td class="gutter"><pre><span class="line">1</span><br><span class="line">2</span><br><span class="line">3</span><br><span class="line">4</span><br><span class="line">5</span><br><span class="line">6</span><br><span class="line">7</span><br></pre></td><td class="code"><pre><span class="line"><span class="punctuation">[</span></span><br><span class="line">  <span class="punctuation">&#123;</span></span><br><span class="line">    <span class="attr">&quot;match&quot;</span><span class="punctuation">:</span> <span class="punctuation">[</span><span class="string">&quot;com.example.PriceCalculator::applyRules&quot;</span><span class="punctuation">]</span><span class="punctuation">,</span></span><br><span class="line">    <span class="attr">&quot;exclude&quot;</span><span class="punctuation">:</span> <span class="literal"><span class="keyword">true</span></span><span class="punctuation">,</span></span><br><span class="line">    <span class="attr">&quot;Log&quot;</span><span class="punctuation">:</span> <span class="literal"><span class="keyword">true</span></span></span><br><span class="line">  <span class="punctuation">&#125;</span></span><br><span class="line"><span class="punctuation">]</span></span><br></pre></td></tr></table></figure>
+
+<figure class="highlight bash"><table><tr><td class="gutter"><pre><span class="line">1</span><br></pre></td><td class="code"><pre><span class="line">jcmd &lt;pid&gt; Compiler.directives_add /opt/app/exclude.json</span><br></pre></td></tr></table></figure>
+
+<p>观察 10 分钟：</p>
+<ul>
+<li>如果 P99 恢复，说明问题出在该方法的 JIT 编译产物上（可能是去优化抖动、类型画像污染、编译 bug）；</li>
+<li>如果 P99 更差，说明它本来是热点，排除后解释执行更慢，问题在别处。</li>
+</ul>
+<p>这个实验的价值是<strong>快速排除法</strong>，不是最终修复。确认后应该收集 <code>-XX:+PrintCompilation</code>、JFR 编译事件，定位到具体原因。</p>
+<h3 id="案例-2：强制内联验证微基准"><a href="#案例-2：强制内联验证微基准" class="headerlink" title="案例 2：强制内联验证微基准"></a>案例 2：强制内联验证微基准</h3><p>JMH 里测一个 3 行方法，结果波动很大。怀疑是调用开销和内联决策干扰。指令：</p>
+<figure class="highlight json"><table><tr><td class="gutter"><pre><span class="line">1</span><br><span class="line">2</span><br><span class="line">3</span><br><span class="line">4</span><br><span class="line">5</span><br><span class="line">6</span><br><span class="line">7</span><br></pre></td><td class="code"><pre><span class="line"><span class="punctuation">[</span></span><br><span class="line">  <span class="punctuation">&#123;</span></span><br><span class="line">    <span class="attr">&quot;match&quot;</span><span class="punctuation">:</span> <span class="punctuation">[</span><span class="string">&quot;com.example.Benchmark::baseline&quot;</span><span class="punctuation">]</span><span class="punctuation">,</span></span><br><span class="line">    <span class="attr">&quot;inline&quot;</span><span class="punctuation">:</span> <span class="punctuation">[</span><span class="string">&quot;+com.example.Benchmark::work&quot;</span><span class="punctuation">]</span><span class="punctuation">,</span></span><br><span class="line">    <span class="attr">&quot;PrintInlining&quot;</span><span class="punctuation">:</span> <span class="literal"><span class="keyword">true</span></span></span><br><span class="line">  <span class="punctuation">&#125;</span></span><br><span class="line"><span class="punctuation">]</span></span><br></pre></td></tr></table></figure>
+
+<p>如果强制内联后结果稳定，说明之前的波动来自内联不确定性；如果结果没变，说明瓶颈不在调用开销。</p>
+<h3 id="案例-3：只编译目标方法做隔离"><a href="#案例-3：只编译目标方法做隔离" class="headerlink" title="案例 3：只编译目标方法做隔离"></a>案例 3：只编译目标方法做隔离</h3><p>怀疑某个方法触发了 C2 的向量化 bug（结果偶发错误）。用：</p>
+<figure class="highlight json"><table><tr><td class="gutter"><pre><span class="line">1</span><br><span class="line">2</span><br><span class="line">3</span><br><span class="line">4</span><br><span class="line">5</span><br><span class="line">6</span><br><span class="line">7</span><br></pre></td><td class="code"><pre><span class="line"><span class="punctuation">[</span></span><br><span class="line">  <span class="punctuation">&#123;</span></span><br><span class="line">    <span class="attr">&quot;match&quot;</span><span class="punctuation">:</span> <span class="punctuation">[</span><span class="string">&quot;com.example.VectorOps::dot&quot;</span><span class="punctuation">]</span><span class="punctuation">,</span></span><br><span class="line">    <span class="attr">&quot;compileonly&quot;</span><span class="punctuation">:</span> <span class="literal"><span class="keyword">true</span></span><span class="punctuation">,</span></span><br><span class="line">    <span class="attr">&quot;c2&quot;</span><span class="punctuation">:</span> <span class="punctuation">&#123;</span> <span class="attr">&quot;Vectorize&quot;</span><span class="punctuation">:</span> <span class="literal"><span class="keyword">false</span></span> <span class="punctuation">&#125;</span></span><br><span class="line">  <span class="punctuation">&#125;</span></span><br><span class="line"><span class="punctuation">]</span></span><br></pre></td></tr></table></figure>
+
+<p><code>compileonly</code> 会让其他方法都不编译，整个应用变慢，但能确认“关闭向量化后问题是否消失”。<strong>这只适合测试环境</strong>，生产环境用 <code>exclude</code> + 局部回退更稳。</p>
+<hr>
+<h2 id="五、生产环境的七个坑"><a href="#五、生产环境的七个坑" class="headerlink" title="五、生产环境的七个坑"></a>五、生产环境的七个坑</h2><h3 id="坑-1：指令只影响“之后”的编译"><a href="#坑-1：指令只影响“之后”的编译" class="headerlink" title="坑 1：指令只影响“之后”的编译"></a>坑 1：指令只影响“之后”的编译</h3><p>已编译的 nmethod 不会因为新增指令自动失效。<code>jcmd Compiler.directives_add</code> 之后，只有<strong>之后进入编译队列</strong>的方法会应用新指令。要让已编译方法立即重新编译，通常需要触发反优化或重启。</p>
+<p>所以线上热加载指令的正确预期是：</p>
+<ul>
+<li>对“还没编译”的方法：立即生效；</li>
+<li>对“已编译”的方法：可能几分钟后才因为反优化重新编译，也可能一直不生效。</li>
+</ul>
+<h3 id="坑-2：match-顺序写反，精确规则被宽泛规则覆盖"><a href="#坑-2：match-顺序写反，精确规则被宽泛规则覆盖" class="headerlink" title="坑 2：match 顺序写反，精确规则被宽泛规则覆盖"></a>坑 2：<code>match</code> 顺序写反，精确规则被宽泛规则覆盖</h3><figure class="highlight json"><table><tr><td class="gutter"><pre><span class="line">1</span><br><span class="line">2</span><br><span class="line">3</span><br><span class="line">4</span><br></pre></td><td class="code"><pre><span class="line"><span class="punctuation">[</span></span><br><span class="line">  <span class="punctuation">&#123;</span> <span class="attr">&quot;match&quot;</span><span class="punctuation">:</span> <span class="punctuation">[</span><span class="string">&quot;com.example.*::*&quot;</span><span class="punctuation">]</span><span class="punctuation">,</span> <span class="attr">&quot;exclude&quot;</span><span class="punctuation">:</span> <span class="literal"><span class="keyword">true</span></span> <span class="punctuation">&#125;</span><span class="punctuation">,</span></span><br><span class="line">  <span class="punctuation">&#123;</span> <span class="attr">&quot;match&quot;</span><span class="punctuation">:</span> <span class="punctuation">[</span><span class="string">&quot;com.example.OrderService::calculate&quot;</span><span class="punctuation">]</span><span class="punctuation">,</span> <span class="attr">&quot;inline&quot;</span><span class="punctuation">:</span> <span class="punctuation">[</span><span class="string">&quot;+...&quot;</span><span class="punctuation">]</span> <span class="punctuation">&#125;</span></span><br><span class="line"><span class="punctuation">]</span></span><br></pre></td></tr></table></figure>
+
+<p>第二条永远不会生效，因为第一条已经匹配了所有方法。<strong>精确规则必须在前</strong>。</p>
+<h3 id="坑-3：exclude-热点方法导致性能雪崩"><a href="#坑-3：exclude-热点方法导致性能雪崩" class="headerlink" title="坑 3：exclude 热点方法导致性能雪崩"></a>坑 3：<code>exclude</code> 热点方法导致性能雪崩</h3><p>把 QPS 最高的方法排除编译，等于让它一直解释执行，性能可能掉 10 倍以上。线上做实验前一定要：</p>
+<ul>
+<li>先确认该方法不是绝对热点；</li>
+<li>设置观察窗口和自动回滚；</li>
+<li>不要对 <code>java.*</code>、框架核心方法做全局排除。</li>
+</ul>
+<h3 id="坑-4：compileonly-是“核弹级”开关"><a href="#坑-4：compileonly-是“核弹级”开关" class="headerlink" title="坑 4：compileonly 是“核弹级”开关"></a>坑 4：<code>compileonly</code> 是“核弹级”开关</h3><p><code>compileonly</code> 会让未匹配的方法全部不编译。用在生产上，等于把整个应用打回解释执行。它只适合短时间的隔离实验，且必须在测试环境。</p>
+<h3 id="坑-5：PrintAssembly-需要-hsdis，且日志量巨大"><a href="#坑-5：PrintAssembly-需要-hsdis，且日志量巨大" class="headerlink" title="坑 5：PrintAssembly 需要 hsdis，且日志量巨大"></a>坑 5：<code>PrintAssembly</code> 需要 hsdis，且日志量巨大</h3><p><code>PrintAssembly</code> 依赖 <code>hsdis</code> 反汇编插件，JDK 不自带。只对一个方法开也会产生大量输出，务必配合 <code>Log</code> 和日志轮转，别把磁盘打满。</p>
+<h3 id="坑-6：不同-JDK-版本的指令兼容性"><a href="#坑-6：不同-JDK-版本的指令兼容性" class="headerlink" title="坑 6：不同 JDK 版本的指令兼容性"></a>坑 6：不同 JDK 版本的指令兼容性</h3><p>Compiler Control 的指令格式在 JDK 9+ 基本稳定，但<strong>可用的属性会随版本变化</strong>（比如某些 C2 优化开关只存在于特定版本）。升级 JDK 后要重新验证指令文件，不要直接复用。</p>
+<h3 id="坑-7：-XX-CompileCommand-与指令文件混用"><a href="#坑-7：-XX-CompileCommand-与指令文件混用" class="headerlink" title="坑 7：-XX:CompileCommand 与指令文件混用"></a>坑 7：<code>-XX:CompileCommand</code> 与指令文件混用</h3><p>两者可以共存，但优先级和生效顺序容易混淆。建议：</p>
+<ul>
+<li>简单场景用 <code>-XX:CompileCommand</code>；</li>
+<li>复杂场景（多方法、多属性、运行时切换）统一用指令文件；</li>
+<li>不要在同一个方法上同时配两套互相矛盾的规则。</li>
+</ul>
+<hr>
+<h2 id="六、和-XX-CompileCommand-的对比"><a href="#六、和-XX-CompileCommand-的对比" class="headerlink" title="六、和 -XX:CompileCommand 的对比"></a>六、和 <code>-XX:CompileCommand</code> 的对比</h2><table>
+<thead>
+<tr>
+<th>维度</th>
+<th><code>-XX:CompileCommand</code></th>
+<th>Compiler Control</th>
+</tr>
+</thead>
+<tbody><tr>
+<td>引入版本</td>
+<td>很早</td>
+<td>JDK 9（JEP 165）</td>
+</tr>
+<tr>
+<td>表达力</td>
+<td>一行一个动作</td>
+<td>一个 match 挂多属性</td>
+</tr>
+<tr>
+<td>分层配置</td>
+<td>不支持</td>
+<td>C1&#x2F;C2 可分别配置</td>
+</tr>
+<tr>
+<td>运行时加载</td>
+<td>不支持</td>
+<td><code>jcmd Compiler.directives_add</code></td>
+</tr>
+<tr>
+<td>批量规则</td>
+<td>需要多行</td>
+<td>一个 JSON 数组</td>
+</tr>
+<tr>
+<td>适用场景</td>
+<td>临时排除&#x2F;打印</td>
+<td>系统化 JIT 治理</td>
+</tr>
+</tbody></table>
+<p>一个实用组合：</p>
+<figure class="highlight bash"><table><tr><td class="gutter"><pre><span class="line">1</span><br><span class="line">2</span><br><span class="line">3</span><br><span class="line">4</span><br><span class="line">5</span><br><span class="line">6</span><br><span class="line">7</span><br></pre></td><td class="code"><pre><span class="line"><span class="comment"># 启动时只保留最小规则</span></span><br><span class="line">java -XX:CompileCommand=quiet \</span><br><span class="line">     -XX:CompilerDirectivesFile=/opt/app/base.json \</span><br><span class="line">     -jar app.jar</span><br><span class="line"></span><br><span class="line"><span class="comment"># 线上临时加规则</span></span><br><span class="line">jcmd &lt;pid&gt; Compiler.directives_add /opt/app/hotfix.json</span><br></pre></td></tr></table></figure>
+
+<hr>
+<h2 id="七、一份可直接抄的模板"><a href="#七、一份可直接抄的模板" class="headerlink" title="七、一份可直接抄的模板"></a>七、一份可直接抄的模板</h2><figure class="highlight json"><table><tr><td class="gutter"><pre><span class="line">1</span><br><span class="line">2</span><br><span class="line">3</span><br><span class="line">4</span><br><span class="line">5</span><br><span class="line">6</span><br><span class="line">7</span><br><span class="line">8</span><br><span class="line">9</span><br><span class="line">10</span><br><span class="line">11</span><br><span class="line">12</span><br><span class="line">13</span><br><span class="line">14</span><br><span class="line">15</span><br><span class="line">16</span><br><span class="line">17</span><br><span class="line">18</span><br><span class="line">19</span><br><span class="line">20</span><br><span class="line">21</span><br><span class="line">22</span><br><span class="line">23</span><br><span class="line">24</span><br><span class="line">25</span><br><span class="line">26</span><br><span class="line">27</span><br><span class="line">28</span><br></pre></td><td class="code"><pre><span class="line"><span class="punctuation">[</span></span><br><span class="line">  <span class="punctuation">&#123;</span></span><br><span class="line">    <span class="attr">&quot;match&quot;</span><span class="punctuation">:</span> <span class="punctuation">[</span><span class="string">&quot;com.example.*::*&quot;</span><span class="punctuation">]</span><span class="punctuation">,</span></span><br><span class="line">    <span class="attr">&quot;exclude&quot;</span><span class="punctuation">:</span> <span class="literal"><span class="keyword">false</span></span><span class="punctuation">,</span></span><br><span class="line">    <span class="attr">&quot;quiet&quot;</span><span class="punctuation">:</span> <span class="literal"><span class="keyword">true</span></span></span><br><span class="line">  <span class="punctuation">&#125;</span><span class="punctuation">,</span></span><br><span class="line">  <span class="punctuation">&#123;</span></span><br><span class="line">    <span class="attr">&quot;match&quot;</span><span class="punctuation">:</span> <span class="punctuation">[</span><span class="string">&quot;com.example.legacy.LegacyPricing::compute&quot;</span><span class="punctuation">]</span><span class="punctuation">,</span></span><br><span class="line">    <span class="attr">&quot;exclude&quot;</span><span class="punctuation">:</span> <span class="literal"><span class="keyword">true</span></span><span class="punctuation">,</span></span><br><span class="line">    <span class="attr">&quot;Log&quot;</span><span class="punctuation">:</span> <span class="literal"><span class="keyword">true</span></span></span><br><span class="line">  <span class="punctuation">&#125;</span><span class="punctuation">,</span></span><br><span class="line">  <span class="punctuation">&#123;</span></span><br><span class="line">    <span class="attr">&quot;match&quot;</span><span class="punctuation">:</span> <span class="punctuation">[</span><span class="string">&quot;com.example.hot.Path::resolve&quot;</span><span class="punctuation">]</span><span class="punctuation">,</span></span><br><span class="line">    <span class="attr">&quot;c2&quot;</span><span class="punctuation">:</span> <span class="punctuation">&#123;</span></span><br><span class="line">      <span class="attr">&quot;inline&quot;</span><span class="punctuation">:</span> <span class="punctuation">[</span><span class="string">&quot;+com.example.hot.Path::step&quot;</span><span class="punctuation">]</span><span class="punctuation">,</span></span><br><span class="line">      <span class="attr">&quot;level&quot;</span><span class="punctuation">:</span> <span class="number">4</span></span><br><span class="line">    <span class="punctuation">&#125;</span><span class="punctuation">,</span></span><br><span class="line">    <span class="attr">&quot;PrintInlining&quot;</span><span class="punctuation">:</span> <span class="literal"><span class="keyword">true</span></span></span><br><span class="line">  <span class="punctuation">&#125;</span><span class="punctuation">,</span></span><br><span class="line">  <span class="punctuation">&#123;</span></span><br><span class="line">    <span class="attr">&quot;match&quot;</span><span class="punctuation">:</span> <span class="punctuation">[</span><span class="string">&quot;com.example.debug.Suspect::run&quot;</span><span class="punctuation">]</span><span class="punctuation">,</span></span><br><span class="line">    <span class="attr">&quot;compileonly&quot;</span><span class="punctuation">:</span> <span class="literal"><span class="keyword">false</span></span><span class="punctuation">,</span></span><br><span class="line">    <span class="attr">&quot;c2&quot;</span><span class="punctuation">:</span> <span class="punctuation">&#123;</span></span><br><span class="line">      <span class="attr">&quot;PrintAssembly&quot;</span><span class="punctuation">:</span> <span class="literal"><span class="keyword">true</span></span><span class="punctuation">,</span></span><br><span class="line">      <span class="attr">&quot;Vectorize&quot;</span><span class="punctuation">:</span> <span class="literal"><span class="keyword">false</span></span></span><br><span class="line">    <span class="punctuation">&#125;</span></span><br><span class="line">  <span class="punctuation">&#125;</span></span><br><span class="line"><span class="punctuation">]</span></span><br></pre></td></tr></table></figure>
+
+<p>使用建议：</p>
+<ol>
+<li>先在测试环境用 <code>CompilerDirectivesPrint</code> 确认解析结果；</li>
+<li>生产环境只加<strong>最小必要规则</strong>，并记录变更；</li>
+<li>每条规则都要有“观察指标 + 回滚方式”；</li>
+<li>实验结束用 <code>Compiler.directives_clear</code> 清理，避免遗留规则影响后续排障。</li>
+</ol>
+<hr>
+<h2 id="八、面试追问"><a href="#八、面试追问" class="headerlink" title="八、面试追问"></a>八、面试追问</h2><p><strong>Q1：Compiler Control 和 <code>-XX:CompileCommand</code> 有什么区别？</strong></p>
+<p><code>CompileCommand</code> 是单条命令行指令，一行只能表达一个动作，且主要在启动时配置；Compiler Control 是结构化的指令文件，支持一个 match 挂多个属性、C1&#x2F;C2 分层配置、运行时通过 <code>jcmd</code> 动态加载&#x2F;清除。后者更适合系统化的 JIT 治理和线上对照实验。</p>
+<p><strong>Q2：<code>exclude</code> 和 <code>inline</code> 的区别是什么？</strong></p>
+<p><code>exclude</code> 是方法级的：禁止该方法本身被 JIT 编译，它会一直解释执行。<code>inline</code> 是调用点级的：控制该方法作为被调用者是否被内联进调用方，不影响它自己是否被编译。排除热点方法会导致严重性能下降，禁止内联通常影响小得多。</p>
+<p><strong>Q3：为什么加了指令后性能没变化？</strong></p>
+<p>最常见的原因是方法已经被编译，指令只对之后的编译生效。需要触发反优化或重启。其次要检查 <code>match</code> 是否真的匹配（用 <code>CompilerDirectivesPrint</code> 和 <code>Log</code> 确认），以及是否被前面的宽泛规则覆盖。</p>
+<p><strong>Q4：<code>compileonly</code> 能用在生产吗？</strong></p>
+<p>不建议。它会让所有未匹配的方法都不编译，等于把应用打回解释执行，性能可能下降一个数量级。它只适合测试环境做隔离实验。生产环境做类似验证应该用 <code>exclude</code> 精确排除单个方法。</p>
+<p><strong>Q5：Compiler Control 能修复 JIT bug 吗？</strong></p>
+<p>它不能修复 bug，但可以作为<strong>临时缓解</strong>：排除触发 bug 的方法，或关闭相关优化（如 <code>Vectorize</code>），为升级 JDK&#x2F;等待补丁争取时间。根因还是要靠 JFR 编译事件、<code>PrintCompilation</code>、hsdis 汇编和 JDK bug 库定位。</p>
+<hr>
+<h2 id="九、小结"><a href="#九、小结" class="headerlink" title="九、小结"></a>九、小结</h2><ul>
+<li>Compiler Control 用声明式指令文件控制 JIT 的编译、内联、排除、日志和汇编输出；</li>
+<li>支持启动加载、启动追加、运行时 <code>jcmd</code> 加载三种方式；</li>
+<li>最大价值是<strong>线上不重启做 JIT 对照实验</strong>，快速排除“是不是 JIT 的锅”；</li>
+<li>指令只影响之后的编译，<code>match</code> 顺序、<code>exclude</code> 热点方法、<code>compileonly</code> 滥用是三大坑；</li>
+<li>生产使用要遵循“最小规则 + 可观测 + 可回滚”。</li>
+</ul>
+<p>JIT 调优不是“参数越多越好”，而是“先有假设，再用最小实验验证”。Compiler Control 就是那个让实验变得便宜的工具。</p>
+</article><div class="post-copyright"><div class="post-copyright__author"><span class="post-copyright-meta"><i class="fas fa-circle-user fa-fw"></i>文章作者: </span><span class="post-copyright-info"><a href="https://jiweidong.github.io">东哥</a></span></div><div class="post-copyright__type"><span class="post-copyright-meta"><i class="fas fa-square-arrow-up-right fa-fw"></i>文章链接: </span><span class="post-copyright-info"><a href="https://jiweidong.github.io/2026/12/06/jvm-compiler-control-directives-deep-dive/">https://jiweidong.github.io/2026/12/06/jvm-compiler-control-directives-deep-dive/</a></span></div><div class="post-copyright__notice"><span class="post-copyright-meta"><i class="fas fa-circle-exclamation fa-fw"></i>版权声明: </span><span class="post-copyright-info">本博客所有文章除特别声明外，均采用 <a href="https://creativecommons.org/licenses/by-nc-sa/4.0/" target="_blank">CC BY-NC-SA 4.0</a> 许可协议。转载请注明来源 <a href="https://jiweidong.github.io" target="_blank">东哥的技术博客</a>！</span></div></div><div class="tag_share"><div class="post-meta__tag-list"><a class="post-meta__tags" href="/tags/Java/">Java</a><a class="post-meta__tags" href="/tags/JVM/">JVM</a><a class="post-meta__tags" href="/tags/%E6%80%A7%E8%83%BD%E8%B0%83%E4%BC%98/">性能调优</a><a class="post-meta__tags" href="/tags/JIT/">JIT</a><a class="post-meta__tags" href="/tags/Compiler-Control/">Compiler Control</a></div><div class="post-share"><div class="social-share" data-image="/img/butterfly-icon.png" data-sites="facebook,x,wechat,weibo,qq"></div><link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/butterfly-extsrc@1.1.6/sharejs/dist/css/share.min.css" media="print" onload="this.media='all'"><script src="https://cdn.jsdelivr.net/npm/butterfly-extsrc@1.1.6/sharejs/dist/js/social-share.min.js" defer></script></div></div><nav class="pagination-post" id="pagination"><a class="pagination-related" href="/2026/12/06/linux-namespace-container-isolation-deep-dive/" title="【云原生底层】Linux Namespace 深度解析：容器隔离边界、pivot_root 与 Java 进程的八个陷阱"><div class="cover" style="background: var(--default-bg-color)"></div><div class="info"><div class="info-1"><div class="info-item-1">上一篇</div><div class="info-item-2">【云原生底层】Linux Namespace 深度解析：容器隔离边界、pivot_root 与 Java 进程的八个陷阱</div></div><div class="info-2"><div class="info-item-1">【云原生底层】Linux Namespace 深度解析：容器隔离边界、pivot_root 与 Java 进程的八个陷阱前言“容器就是轻量级虚拟机”——这句话不能算错，但会误导人。容器没有自己的内核，也没有硬件虚拟化；它只是一组被内核隔离的进程。隔离靠三样东西：  Namespace：决定“看得见什么”（PID、网络、挂载、用户……）； Cgroup：决定“能用多少”（CPU、内存、IO）； rootfs + capabilities + LSM：决定“能改什么”（文件系统、权限、安全策略）。  其中 Namespace 是最容易被“会用 Docker 但讲不清原理”的工程师忽略的一层。它直接解释了很多线上怪现象：  为什么容器里的 Java 进程收到 docker stop 不退出？ 为什么宿主机 jstack 连不上容器里的 JVM？ 为什么 Runtime.availableProcessors() 在容器里返回 64，但 limit 只有 2 核？ 为什么容器里 ps 只看到几个进程，但宿主机能看到全部？  本文把 8 种 Namespace 逐个拆开，讲清隔离边界、逃逸...</div></div></div></a><a class="pagination-related" href="/2026/12/06/jvm-perfdata-hsperfdata-shared-memory-deep-dive/" title="【JVM 底层】PerfData 与 hsperfdata 深度解析：jps/jstat 背后的共享内存文件"><div class="cover" style="background: var(--default-bg-color)"></div><div class="info text-right"><div class="info-1"><div class="info-item-1">下一篇</div><div class="info-item-2">【JVM 底层】PerfData 与 hsperfdata 深度解析：jps/jstat 背后的共享内存文件</div></div><div class="info-2"><div class="info-item-1">【JVM 底层】PerfData 与 hsperfdata 深度解析：jps&#x2F;jstat 背后的共享内存文件前言线上排障时，我们习惯性敲下 jps -l、jstat -gcutil &lt;pid&gt; 1000。这两个命令几乎从不失手，于是很少有人追问一句：jps 是怎么“发现”JVM 的？jstat 又是从哪里读到堆使用率的？ 答案不是 JMX，也不是 attach API，而是一个经常被忽略的机制：PerfData。JVM 在启动时会在 /tmp/hsperfdata_&lt;user&gt;/&lt;pid&gt; 创建一个内存映射文件，把线程数、堆使用量、GC 次数和耗时、JIT 编译统计等计数器写进去。jps、jstat、jcmd 的很多只读指标，都是直接读这个文件。 理解它有三个直接收益：  排障不再玄学：jps 看不到进程、jstat 报 “not found”，你能立刻判断是 PID namespace、权限、/tmp 挂载还是 PerfDisableSharedMem 的问题。 知道性能代价：PerfData 文件在 /tmp 上，如果 /tmp ...</div></div></div></a></nav><div class="relatedPosts"><div class="headline"><i class="fas fa-thumbs-up fa-fw"></i><span>相关推荐</span></div><div class="relatedPosts-list"><a class="pagination-related" href="/2026/09/18/jvm-code-cache-jit-tuning-deep-dive/" title="【JVM 实战】Code Cache 代码缓存深度解析：分层编译、缓存耗尽与 ReservedCodeCacheSize 调优"><div class="cover" style="background: var(--default-bg-color)"></div><div class="info text-center"><div class="info-1"><div class="info-item-1"><i class="far fa-calendar-alt fa-fw"></i> 2026-09-18</div><div class="info-item-2">【JVM 实战】Code Cache 代码缓存深度解析：分层编译、缓存耗尽与 ReservedCodeCacheSize 调优</div></div><div class="info-2"><div class="info-item-1">【JVM 实战】Code Cache 代码缓存深度解析：分层编译、缓存耗尽与 ReservedCodeCacheSize 调优面试官：你见过日志里出现 CodeCache is full. Compiler has been disabled 吗？这句话是 JIT 的求救信号。它出现在 stdout &#x2F; GC 日志里时，意味着 JVM 已经不再编译新代码，所有热点方法退化为解释执行。表面上看服务「没挂」，但 RT 会毫无征兆地翻倍甚至翻十倍。 很多同学对 Code Cache 的印象停留在「JIT 编译后的代码放哪」，真要问「它多大、怎么分区域、满了会怎样、怎么监控」，就答不上来了。这篇把它讲透。  一、Code Cache 是什么，为什么必须有它Java 是解释 + 编译混合执行的：  解释器（interpreter）：启动快、执行慢； JIT 编译器（C1&#x2F;C2）：执行快、编译有成本，编译产物必须存在某个可执行内存区。  这块可执行内存就是 Code Cache（代码缓存），属于 非堆内存（Non-Heap），位于 JVM 的 Native Memory ...</div></div></div></a><a class="pagination-related" href="/2026/08/26/jdk-cli-tools-jvm-deep-practice/" title="【JVM 实战】JDK 命令行工具全家桶：jps、jstat、jmap、jstack、jcmd 实战详解"><div class="cover" style="background: var(--default-bg-color)"></div><div class="info text-center"><div class="info-1"><div class="info-item-1"><i class="far fa-calendar-alt fa-fw"></i> 2026-08-26</div><div class="info-item-2">【JVM 实战】JDK 命令行工具全家桶：jps、jstat、jmap、jstack、jcmd 实战详解</div></div><div class="info-2"><div class="info-item-1">【JVM 实战】JDK 命令行工具全家桶：jps、jstat、jmap、jstack、jcmd 实战详解面试官：线上 Java 服务 CPU 飙高、内存暴涨、接口卡死，你手上只有命令行工具，怎么排查？生产环境往往没有图形界面、没有 IDE，甚至没有 Arthas（很多公司不允许随便装 agent）。这时候 JDK 自带的命令行工具就是你最可靠的武器——它们是 JDK 的一部分，零依赖、随处可用。 本文把最核心的 6 个命令讲透：jps、jstat、jmap、jstack、jcmd、jinfo，每个都配合真实排查场景，最后一节给出一套”线上故障排查 SOP”。 一、工具总览   命令 全称&#x2F;作用 核心用途 常用场景    jps Java Process Status 查看 Java 进程 找到目标 PID   jstat JVM Statistics Monitoring JVM 统计信息 GC、类加载、编译监控   jmap JVM Memory Map 堆内存映像 堆信息、堆转储、OOM 定位   jstack Java Stack Trace 线程堆栈 死锁、CP...</div></div></div></a><a class="pagination-related" href="/2026/11/01/jvm-container-cpu-limit-thread-sizing-deep-dive/" title="【JVM 云原生】容器 CPU Limit 与 JVM 并行度适配深度解析：ActiveProcessorCount、GC 线程与线程池 sizing"><div class="cover" style="background: var(--default-bg-color)"></div><div class="info text-center"><div class="info-1"><div class="info-item-1"><i class="far fa-calendar-alt fa-fw"></i> 2026-11-01</div><div class="info-item-2">【JVM 云原生】容器 CPU Limit 与 JVM 并行度适配深度解析：ActiveProcessorCount、GC 线程与线程池 sizing</div></div><div class="info-2"><div class="info-item-1">【JVM 云原生】容器 CPU Limit 与 JVM 并行度适配深度解析前言先说一个我亲历的事故。 一个 Spring Boot 服务迁到 K8s，Pod 配置 limits.cpu: 2。上线后 P99 从 80ms 涨到 900ms，CPU 使用率却只有 35%——监控上看”资源很闲”，业务上”响应很慢”。 排查了两天才定位：JVM 认为这台机器有 64 个核。 于是：  G1 开了 41 个 ParallelGCThreads（8 + (64-8)×5/8 = 43，受堆大小微调） ForkJoinPool.commonPool 并行度 &#x3D; 63 Netty EventLoop &#x3D; 128 个线程 虚拟线程的 carrier pool 并行度 &#x3D; 64 各种 Executors.newFixedThreadPool(availableProcessors) 全部按 64 起步  64 个线程抢 2 个核的 quota，每次 cgroup 周期（100ms）配额在 20ms 内就被打光，剩下 80ms 全部被 throttle（限流挂起）。表现...</div></div></div></a><a class="pagination-related" href="/2026/07/01/java-jit-compiler-deep-dive/" title="【JVM 原理】JIT 即时编译深度解析：逃逸分析、栈上分配、标量替换与锁消除"><div class="cover" style="background: var(--default-bg-color)"></div><div class="info text-center"><div class="info-1"><div class="info-item-1"><i class="far fa-calendar-alt fa-fw"></i> 2026-07-01</div><div class="info-item-2">【JVM 原理】JIT 即时编译深度解析：逃逸分析、栈上分配、标量替换与锁消除</div></div><div class="info-2"><div class="info-item-1">【JVM 原理】JIT 即时编译深度解析：逃逸分析、栈上分配、标量替换与锁消除前言很多 Java 开发者知道 JVM 有「解释执行」和「编译执行」两种模式，但真正理解 JIT（Just-In-Time）即时编译 的人并不多。JIT 是 JVM 性能的核心引擎，它背后的逃逸分析、栈上分配、标量替换和锁消除等技术，能在 不写一行优化代码的情况下，让你的程序自动跑得更快。 本文从原理到实践，深度解析 JIT 编译的核心优化技术。  一、解释执行 vs 编译执行   模式 原理 速度 启动时间    解释执行 逐行翻译字节码 慢 快   JIT 编译 将热点代码编译为机器码 快 较慢（需预热）   混合模式（默认）：JVM 先用解释器快速启动，同时用 热点检测 识别高频执行的方法，交给 JIT 编译为机器码。 123# 查看 JVM 运行模式java -version# 输出包含：Mixed Mode   二、HotSpot 的两大编译器C1（Client Compiler） 编译速度快，优化程度低 适用于客户端应用或启动阶段 对应参数：-client  C2（Server Compil...</div></div></div></a><a class="pagination-related" href="/2026/11/05/numa-aware-jvm-performance-tuning-deep-dive/" title="【JVM 性能】NUMA 架构与 JVM 调优深度解析：跨节点访存、UseNUMA 与容器绑定实战"><div class="cover" style="background: var(--default-bg-color)"></div><div class="info text-center"><div class="info-1"><div class="info-item-1"><i class="far fa-calendar-alt fa-fw"></i> 2026-11-05</div><div class="info-item-2">【JVM 性能】NUMA 架构与 JVM 调优深度解析：跨节点访存、UseNUMA 与容器绑定实战</div></div><div class="info-2"><div class="info-item-1">【JVM 性能】NUMA 架构与 JVM 调优深度解析前言一个很典型的线上怪象：两台机器，A 是 32 核 128G 单路，B 是 2×64 核 512G 双路。压测同一个 Spring Boot 服务，B 的 CPU 利用率上不去，P99 反而比 A 慢 30%，GC 次数还更多。 很多人第一反应是「GC 参数没调好」「线程池太小」，把 -Xmx、-XX:ParallelGCThreads、Tomcat 线程数全试了一遍，收益甚微。真实原因往往藏在 CPU 和内存的物理拓扑里——这台机器是 NUMA 架构，而 JVM 默认并不知道这件事。 这篇文章把 NUMA 的原理、JVM 在 NUMA 上的真实行为、四种落地方案、容器里的坑，以及面试会怎么问，一次讲清楚。  一、NUMA 到底是什么1.1 从 SMP 到 NUMA早期多核 server 是 SMP（Symmetric Multiprocessing）：所有 CPU 通过一条前端总线访问同一块内存，任意核访问任意内存地址的延迟都一样（UMA）。 核数一多，总线就成了瓶颈。于是有了 NUMA（Non-Uniform Memor...</div></div></div></a><a class="pagination-related" href="/2026/12/02/cgroup-v2-cpu-quota-jvm-throttling-deep-dive/" title="【性能调优】cgroup v2 CPU 配额与 JVM 抖动深度解析：为什么 CPU 只用了 40% 却被限流"><div class="cover" style="background: var(--default-bg-color)"></div><div class="info text-center"><div class="info-1"><div class="info-item-1"><i class="far fa-calendar-alt fa-fw"></i> 2026-12-02</div><div class="info-item-2">【性能调优】cgroup v2 CPU 配额与 JVM 抖动深度解析：为什么 CPU 只用了 40% 却被限流</div></div><div class="info-2"><div class="info-item-1">【性能调优】cgroup v2 CPU 配额与 JVM 抖动深度解析面试官：CPU 使用率只有 40%，为什么接口 P99 会周期性飙到 300ms？这是云原生时代最容易被误判的一类线上问题。 监控面板上容器 CPU 使用率长期在 30%~50%，看起来”资源很闲”，但业务侧 P99 每隔一会儿就出现一次尖刺，尖刺间隔还很规律。运维说”加机器”，开发说”代码没问题”，最后谁也没解释清楚。 真正的原因往往只有一行： 1234$ cat /sys/fs/cgroup/cpu.statnr_periods 148230nr_throttled 21407throttled_usec 1843200000  nr_throttled / nr_periods ≈ 14%，意味着有 14% 的调度周期里，这个 cgroup 里的所有线程都被内核强制冻结过。CPU 使用率低，是因为配额被提前打满后线程在”罚站”，而不是因为没活干。 这篇文章把 cgroup v2 的 CPU 控制、JVM 如何读配额、限流为什么会放大成 P99 尖刺、以及怎么治理讲透。  一、先把两个概念分开：权重和配额很多...</div></div></div></a></div></div></div><div class="aside-content" id="aside-content"><div class="card-widget card-info text-center"><div class="avatar-img"><img src="/img/butterfly-icon.png" onerror="this.onerror=null;this.src='/img/friend_404.gif'" alt="avatar"/></div><div class="author-info-name">东哥</div><div class="author-info-description">Java、SpringBoot、后端技术分享</div><div class="site-data"><a href="/archives/"><div class="headline">文章</div><div class="length-num">1032</div></a><a href="/tags/"><div class="headline">标签</div><div class="length-num">1121</div></a><a href="/categories/"><div class="headline">分类</div><div class="length-num">257</div></a></div><a id="card-info-btn" target="_blank" rel="noopener" href="https://github.com/jiweidong"><i class="fab fa-github"></i><span>关注我</span></a><div class="card-info-social-icons"><a class="social-icon" href="https://github.com/jiweidong" target="_blank" title="GitHub"><i class="fab fa-github" style="color: #24292e;"></i></a></div></div><div class="card-widget card-announcement"><div class="item-headline"><i class="fas fa-bullhorn fa-shake"></i><span>公告</span></div><div class="announcement_content">欢迎来到我的博客！分享技术和生活。</div></div><div class="sticky_layout"><div class="card-widget" id="card-toc"><div class="item-headline"><i class="fas fa-stream"></i><span>目录</span><span class="toc-percentage"></span></div><div class="toc-content"><ol class="toc"><li class="toc-item toc-level-1"><a class="toc-link" href="#%E3%80%90JVM-%E5%BA%95%E5%B1%82%E3%80%91Compiler-Control-%E6%B7%B1%E5%BA%A6%E8%A7%A3%E6%9E%90%EF%BC%9A%E7%94%A8%E6%8C%87%E4%BB%A4%E6%96%87%E4%BB%B6%E7%B2%BE%E7%A1%AE%E6%8E%A7%E5%88%B6-JIT-%E7%BC%96%E8%AF%91%E3%80%81%E5%86%85%E8%81%94%E4%B8%8E%E6%8E%92%E9%99%A4"><span class="toc-number">1.</span> <span class="toc-text">【JVM 底层】Compiler Control 深度解析：用指令文件精确控制 JIT 编译、内联与排除</span></a><ol class="toc-child"><li class="toc-item toc-level-2"><a class="toc-link" href="#%E5%89%8D%E8%A8%80"><span class="toc-number">1.1.</span> <span class="toc-text">前言</span></a></li><li class="toc-item toc-level-2"><a class="toc-link" href="#%E4%B8%80%E3%80%81%E4%B8%BA%E4%BB%80%E4%B9%88%E9%9C%80%E8%A6%81-Compiler-Control"><span class="toc-number">1.2.</span> <span class="toc-text">一、为什么需要 Compiler Control</span></a></li><li class="toc-item toc-level-2"><a class="toc-link" href="#%E4%BA%8C%E3%80%81%E6%8C%87%E4%BB%A4%E6%96%87%E4%BB%B6%E8%AF%AD%E6%B3%95"><span class="toc-number">1.3.</span> <span class="toc-text">二、指令文件语法</span></a><ol class="toc-child"><li class="toc-item toc-level-3"><a class="toc-link" href="#2-1-%E6%9C%80%E5%B0%8F%E7%A4%BA%E4%BE%8B"><span class="toc-number">1.3.1.</span> <span class="toc-text">2.1 最小示例</span></a></li><li class="toc-item toc-level-3"><a class="toc-link" href="#2-2-%E5%8C%B9%E9%85%8D%E8%A7%84%E5%88%99"><span class="toc-number">1.3.2.</span> <span class="toc-text">2.2 匹配规则</span></a></li><li class="toc-item toc-level-3"><a class="toc-link" href="#2-3-%E5%8F%AF%E7%94%A8%E5%B1%9E%E6%80%A7"><span class="toc-number">1.3.3.</span> <span class="toc-text">2.3 可用属性</span></a></li><li class="toc-item toc-level-3"><a class="toc-link" href="#2-4-%E5%86%85%E8%81%94%E6%8C%87%E4%BB%A4%E7%9A%84%E5%86%99%E6%B3%95"><span class="toc-number">1.3.4.</span> <span class="toc-text">2.4 内联指令的写法</span></a></li></ol></li><li class="toc-item toc-level-2"><a class="toc-link" href="#%E4%B8%89%E3%80%81%E5%9B%9B%E7%A7%8D%E5%8A%A0%E8%BD%BD%E6%96%B9%E5%BC%8F"><span class="toc-number">1.4.</span> <span class="toc-text">三、四种加载方式</span></a><ol class="toc-child"><li class="toc-item toc-level-3"><a class="toc-link" href="#3-1-%E5%90%AF%E5%8A%A8%E6%97%B6%E5%8A%A0%E8%BD%BD%E6%96%87%E4%BB%B6"><span class="toc-number">1.4.1.</span> <span class="toc-text">3.1 启动时加载文件</span></a></li><li class="toc-item toc-level-3"><a class="toc-link" href="#3-2-%E5%90%AF%E5%8A%A8%E6%97%B6%E8%BF%BD%E5%8A%A0"><span class="toc-number">1.4.2.</span> <span class="toc-text">3.2 启动时追加</span></a></li><li class="toc-item toc-level-3"><a class="toc-link" href="#3-3-%E8%BF%90%E8%A1%8C%E6%97%B6%E9%80%9A%E8%BF%87-jcmd-%E5%8A%A0%E8%BD%BD"><span class="toc-number">1.4.3.</span> <span class="toc-text">3.3 运行时通过 jcmd 加载</span></a></li><li class="toc-item toc-level-3"><a class="toc-link" href="#3-4-%E4%BB%A3%E7%A0%81%E5%86%85%E6%B3%A8%E8%A7%A3"><span class="toc-number">1.4.4.</span> <span class="toc-text">3.4 代码内注解</span></a></li></ol></li><li class="toc-item toc-level-2"><a class="toc-link" href="#%E5%9B%9B%E3%80%81%E7%9C%9F%E5%AE%9E%E6%A1%88%E4%BE%8B%EF%BC%9A%E4%B8%89%E6%AC%A1%E5%AF%B9%E7%85%A7%E5%AE%9E%E9%AA%8C"><span class="toc-number">1.5.</span> <span class="toc-text">四、真实案例：三次对照实验</span></a><ol class="toc-child"><li class="toc-item toc-level-3"><a class="toc-link" href="#%E6%A1%88%E4%BE%8B-1%EF%BC%9A%E6%8E%92%E9%99%A4%E4%B8%80%E4%B8%AA%E2%80%9C%E7%96%91%E4%BC%BC%E6%8B%96%E6%85%A2%E2%80%9D%E7%9A%84%E6%96%B9%E6%B3%95"><span class="toc-number">1.5.1.</span> <span class="toc-text">案例 1：排除一个“疑似拖慢”的方法</span></a></li><li class="toc-item toc-level-3"><a class="toc-link" href="#%E6%A1%88%E4%BE%8B-2%EF%BC%9A%E5%BC%BA%E5%88%B6%E5%86%85%E8%81%94%E9%AA%8C%E8%AF%81%E5%BE%AE%E5%9F%BA%E5%87%86"><span class="toc-number">1.5.2.</span> <span class="toc-text">案例 2：强制内联验证微基准</span></a></li><li class="toc-item toc-level-3"><a class="toc-link" href="#%E6%A1%88%E4%BE%8B-3%EF%BC%9A%E5%8F%AA%E7%BC%96%E8%AF%91%E7%9B%AE%E6%A0%87%E6%96%B9%E6%B3%95%E5%81%9A%E9%9A%94%E7%A6%BB"><span class="toc-number">1.5.3.</span> <span class="toc-text">案例 3：只编译目标方法做隔离</span></a></li></ol></li><li class="toc-item toc-level-2"><a class="toc-link" href="#%E4%BA%94%E3%80%81%E7%94%9F%E4%BA%A7%E7%8E%AF%E5%A2%83%E7%9A%84%E4%B8%83%E4%B8%AA%E5%9D%91"><span class="toc-number">1.6.</span> <span class="toc-text">五、生产环境的七个坑</span></a><ol class="toc-child"><li class="toc-item toc-level-3"><a class="toc-link" href="#%E5%9D%91-1%EF%BC%9A%E6%8C%87%E4%BB%A4%E5%8F%AA%E5%BD%B1%E5%93%8D%E2%80%9C%E4%B9%8B%E5%90%8E%E2%80%9D%E7%9A%84%E7%BC%96%E8%AF%91"><span class="toc-number">1.6.1.</span> <span class="toc-text">坑 1：指令只影响“之后”的编译</span></a></li><li class="toc-item toc-level-3"><a class="toc-link" href="#%E5%9D%91-2%EF%BC%9Amatch-%E9%A1%BA%E5%BA%8F%E5%86%99%E5%8F%8D%EF%BC%8C%E7%B2%BE%E7%A1%AE%E8%A7%84%E5%88%99%E8%A2%AB%E5%AE%BD%E6%B3%9B%E8%A7%84%E5%88%99%E8%A6%86%E7%9B%96"><span class="toc-number">1.6.2.</span> <span class="toc-text">坑 2：match 顺序写反，精确规则被宽泛规则覆盖</span></a></li><li class="toc-item toc-level-3"><a class="toc-link" href="#%E5%9D%91-3%EF%BC%9Aexclude-%E7%83%AD%E7%82%B9%E6%96%B9%E6%B3%95%E5%AF%BC%E8%87%B4%E6%80%A7%E8%83%BD%E9%9B%AA%E5%B4%A9"><span class="toc-number">1.6.3.</span> <span class="toc-text">坑 3：exclude 热点方法导致性能雪崩</span></a></li><li class="toc-item toc-level-3"><a class="toc-link" href="#%E5%9D%91-4%EF%BC%9Acompileonly-%E6%98%AF%E2%80%9C%E6%A0%B8%E5%BC%B9%E7%BA%A7%E2%80%9D%E5%BC%80%E5%85%B3"><span class="toc-number">1.6.4.</span> <span class="toc-text">坑 4：compileonly 是“核弹级”开关</span></a></li><li class="toc-item toc-level-3"><a class="toc-link" href="#%E5%9D%91-5%EF%BC%9APrintAssembly-%E9%9C%80%E8%A6%81-hsdis%EF%BC%8C%E4%B8%94%E6%97%A5%E5%BF%97%E9%87%8F%E5%B7%A8%E5%A4%A7"><span class="toc-number">1.6.5.</span> <span class="toc-text">坑 5：PrintAssembly 需要 hsdis，且日志量巨大</span></a></li><li class="toc-item toc-level-3"><a class="toc-link" href="#%E5%9D%91-6%EF%BC%9A%E4%B8%8D%E5%90%8C-JDK-%E7%89%88%E6%9C%AC%E7%9A%84%E6%8C%87%E4%BB%A4%E5%85%BC%E5%AE%B9%E6%80%A7"><span class="toc-number">1.6.6.</span> <span class="toc-text">坑 6：不同 JDK 版本的指令兼容性</span></a></li><li class="toc-item toc-level-3"><a class="toc-link" href="#%E5%9D%91-7%EF%BC%9A-XX-CompileCommand-%E4%B8%8E%E6%8C%87%E4%BB%A4%E6%96%87%E4%BB%B6%E6%B7%B7%E7%94%A8"><span class="toc-number">1.6.7.</span> <span class="toc-text">坑 7：-XX:CompileCommand 与指令文件混用</span></a></li></ol></li><li class="toc-item toc-level-2"><a class="toc-link" href="#%E5%85%AD%E3%80%81%E5%92%8C-XX-CompileCommand-%E7%9A%84%E5%AF%B9%E6%AF%94"><span class="toc-number">1.7.</span> <span class="toc-text">六、和 -XX:CompileCommand 的对比</span></a></li><li class="toc-item toc-level-2"><a class="toc-link" href="#%E4%B8%83%E3%80%81%E4%B8%80%E4%BB%BD%E5%8F%AF%E7%9B%B4%E6%8E%A5%E6%8A%84%E7%9A%84%E6%A8%A1%E6%9D%BF"><span class="toc-number">1.8.</span> <span class="toc-text">七、一份可直接抄的模板</span></a></li><li class="toc-item toc-level-2"><a class="toc-link" href="#%E5%85%AB%E3%80%81%E9%9D%A2%E8%AF%95%E8%BF%BD%E9%97%AE"><span class="toc-number">1.9.</span> <span class="toc-text">八、面试追问</span></a></li><li class="toc-item toc-level-2"><a class="toc-link" href="#%E4%B9%9D%E3%80%81%E5%B0%8F%E7%BB%93"><span class="toc-number">1.10.</span> <span class="toc-text">九、小结</span></a></li></ol></li></ol></div></div><div class="card-widget card-recent-post"><div class="item-headline"><i class="fas fa-history"></i><span>最新文章</span></div><div class="aside-list"><div class="aside-list-item no-cover"><div class="content"><a class="title" href="/2026/12/06/java-engineer-ai-transition-time-investment-roi/" title="【AI 转型】在职转型的时间账本：学习投入产出、项目取舍与止损点设计">【AI 转型】在职转型的时间账本：学习投入产出、项目取舍与止损点设计</a><time datetime="2026-12-06T00:20:00.000Z" title="发表于 2026-12-06 08:20:00">2026-12-06</time></div></div><div class="aside-list-item no-cover"><div class="content"><a class="title" href="/2026/12/06/java-llm-api-protocol-adapter-openai-anthropic-deep-practice/" title="【Java AI】LLM API 协议适配层深度实战：OpenAI、Anthropic Messages 与 Gemini 的字段级映射">【Java AI】LLM API 协议适配层深度实战：OpenAI、Anthropic Messages 与 Gemini 的字段级映射</a><time datetime="2026-12-06T00:15:00.000Z" title="发表于 2026-12-06 08:15:00">2026-12-06</time></div></div><div class="aside-list-item no-cover"><div class="content"><a class="title" href="/2026/12/06/linux-namespace-container-isolation-deep-dive/" title="【云原生底层】Linux Namespace 深度解析：容器隔离边界、pivot_root 与 Java 进程的八个陷阱">【云原生底层】Linux Namespace 深度解析：容器隔离边界、pivot_root 与 Java 进程的八个陷阱</a><time datetime="2026-12-06T00:10:00.000Z" title="发表于 2026-12-06 08:10:00">2026-12-06</time></div></div><div class="aside-list-item no-cover"><div class="content"><a class="title" href="/2026/12/06/jvm-compiler-control-directives-deep-dive/" title="【JVM 底层】Compiler Control 深度解析：用指令文件精确控制 JIT 编译、内联与排除">【JVM 底层】Compiler Control 深度解析：用指令文件精确控制 JIT 编译、内联与排除</a><time datetime="2026-12-06T00:05:00.000Z" title="发表于 2026-12-06 08:05:00">2026-12-06</time></div></div><div class="aside-list-item no-cover"><div class="content"><a class="title" href="/2026/12/06/jvm-perfdata-hsperfdata-shared-memory-deep-dive/" title="【JVM 底层】PerfData 与 hsperfdata 深度解析：jps/jstat 背后的共享内存文件">【JVM 底层】PerfData 与 hsperfdata 深度解析：jps/jstat 背后的共享内存文件</a><time datetime="2026-12-06T00:00:00.000Z" title="发表于 2026-12-06 08:00:00">2026-12-06</time></div></div></div></div></div></div></main><footer id="footer"><div class="footer-other"><div class="footer-copyright"><span class="copyright">&copy;&nbsp;2025 - 2026 By 东哥</span></div><div class="footer_custom_text"><div style="line-height: 1.8;">
+  <span>❤️ 分享Java、SpringBoot、后端技术</span><br>
+  <span><a href="https://github.com/jiweidong/" target="_blank" rel="noopener">京ICP备2026000001号</a></span><br>
+  <span><a href="https://github.com/jiweidong" target="_blank" rel="noopener">GitHub</a> | 
+  <a href="/sitemap.xml" target="_blank">站点地图</a></span>
+</div>
+</div></div></footer></div><div id="rightside"><div id="rightside-config-hide"><button id="readmode" type="button" title="阅读模式"><i class="fas fa-book-open"></i></button><button id="darkmode" type="button" title="日间和夜间模式切换"><i class="fas fa-adjust"></i></button><button id="hide-aside-btn" type="button" title="单栏和双栏切换"><i class="fas fa-arrows-alt-h"></i></button></div><div id="rightside-config-show"><button id="rightside-config" type="button" title="设置"><i class="fas fa-cog fa-spin"></i></button><button class="close" id="mobile-toc-button" type="button" title="目录"><i class="fas fa-list-ul"></i></button><button id="go-up" type="button" title="回到顶部"><span class="scroll-percent"></span><i class="fas fa-arrow-up"></i></button></div></div><div><script src="/js/utils.js?v=5.6.1"></script><script src="/js/main.js?v=5.6.1"></script><div class="js-pjax"></div><script async data-pjax src="//busuanzi.ibruce.info/busuanzi/2.3/busuanzi.pure.mini.js"></script></div></body></html>
