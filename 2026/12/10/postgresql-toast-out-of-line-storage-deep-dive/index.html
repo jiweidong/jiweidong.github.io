@@ -1,0 +1,466 @@
+<!DOCTYPE html><html lang="zh-CN" data-theme="light"><head><meta charset="UTF-8"><meta http-equiv="X-UA-Compatible" content="IE=edge"><meta name="viewport" content="width=device-width, initial-scale=1.0,viewport-fit=cover"><title>【PostgreSQL 深挖】TOAST 行外存储深度解析：一行 1MB 的 JSON 为什么没把 8KB 的页撑爆 | 东哥的技术博客</title><meta name="author" content="东哥"><meta name="copyright" content="东哥"><meta name="format-detection" content="telephone=no"><meta name="theme-color" content="#ffffff"><meta name="description" content="【PostgreSQL 深挖】TOAST 行外存储深度解析前言PostgreSQL 的页是 8KB。这是它从 1990 年代继承下来的物理约束，也是很多性能现象的根因。 但现实里，一张表存着 jsonb 大字段、text 长文、bytea 附件，单行轻松到几 MB——它并没有报错，也没有把页撑爆。救场的就是 TOAST（The Oversized-Attribute Storage Techniq">
+<meta property="og:type" content="article">
+<meta property="og:title" content="【PostgreSQL 深挖】TOAST 行外存储深度解析：一行 1MB 的 JSON 为什么没把 8KB 的页撑爆">
+<meta property="og:url" content="https://jiweidong.github.io/2026/12/10/postgresql-toast-out-of-line-storage-deep-dive/index.html">
+<meta property="og:site_name" content="东哥的技术博客">
+<meta property="og:description" content="【PostgreSQL 深挖】TOAST 行外存储深度解析前言PostgreSQL 的页是 8KB。这是它从 1990 年代继承下来的物理约束，也是很多性能现象的根因。 但现实里，一张表存着 jsonb 大字段、text 长文、bytea 附件，单行轻松到几 MB——它并没有报错，也没有把页撑爆。救场的就是 TOAST（The Oversized-Attribute Storage Techniq">
+<meta property="og:locale" content="zh_CN">
+<meta property="og:image" content="https://jiweidong.github.io/img/butterfly-icon.png">
+<meta property="article:published_time" content="2026-12-10T00:05:00.000Z">
+<meta property="article:modified_time" content="2026-12-10T00:04:06.010Z">
+<meta property="article:author" content="东哥">
+<meta property="article:tag" content="JPA">
+<meta property="article:tag" content="Java">
+<meta property="article:tag" content="PostgreSQL">
+<meta property="article:tag" content="TOAST">
+<meta property="article:tag" content="存储">
+<meta name="twitter:card" content="summary">
+<meta name="twitter:image" content="https://jiweidong.github.io/img/butterfly-icon.png"><script type="application/ld+json">{
+  "@context": "https://schema.org",
+  "@type": "BlogPosting",
+  "headline": "【PostgreSQL 深挖】TOAST 行外存储深度解析：一行 1MB 的 JSON 为什么没把 8KB 的页撑爆",
+  "url": "https://jiweidong.github.io/2026/12/10/postgresql-toast-out-of-line-storage-deep-dive/",
+  "image": "https://jiweidong.github.io/img/butterfly-icon.png",
+  "datePublished": "2026-12-10T00:05:00.000Z",
+  "dateModified": "2026-12-10T00:04:06.010Z",
+  "author": [
+    {
+      "@type": "Person",
+      "name": "东哥",
+      "url": "https://jiweidong.github.io"
+    }
+  ]
+}</script><link rel="shortcut icon" href="/img/favicon.png"><link rel="canonical" href="https://jiweidong.github.io/2026/12/10/postgresql-toast-out-of-line-storage-deep-dive/index.html"><link rel="preconnect" href="//cdn.jsdelivr.net"/><link rel="preconnect" href="//busuanzi.ibruce.info"/><link rel="stylesheet" href="/css/index.css?v=5.6.1"><link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/@fortawesome/fontawesome-free@7.3.1/css/all.min.css"><script>
+    (() => {
+      
+    const saveToLocal = {
+      set: (key, value, ttl) => {
+        const data = { value }
+
+        if (ttl != null) {
+          data.expiry = Date.now() + ttl * 86400000
+        }
+
+        localStorage.setItem(key, JSON.stringify(data))
+      },
+      get: key => {
+        const itemStr = localStorage.getItem(key)
+        if (!itemStr) return
+
+        try {
+          const data = JSON.parse(itemStr)
+
+          if (data.expiry && Date.now() > data.expiry) {
+            localStorage.removeItem(key)
+            return
+          }
+
+          return data.value
+        } catch {
+          localStorage.removeItem(key)
+        }
+      }
+    }
+
+    const scriptCache = new Map()
+    const cssCache = new Map()
+    window.btf = {
+      saveToLocal,
+      getScript: (url, attr = {}) => {
+        if (scriptCache.has(url)) {
+          return scriptCache.get(url)
+        }
+
+        const promise = new Promise((resolve, reject) => {
+          const script = document.createElement('script')
+
+          script.src = url
+          script.async = true
+
+          for (const key in attr) {
+            script.setAttribute(key, attr[key])
+          }
+
+          script.onload = resolve
+          script.onerror = reject
+
+          document.head.appendChild(script)
+        })
+
+        scriptCache.set(url, promise)
+
+        return promise
+      },
+      getCSS: (url, id) => {
+        if (cssCache.has(url)) {
+          return cssCache.get(url)
+        }
+
+        const promise = new Promise((resolve, reject) => {
+          const link = document.createElement('link')
+
+          link.rel = 'stylesheet'
+          link.href = url
+
+          if (id) {
+            link.id = id
+          }
+
+          link.onload = resolve
+          link.onerror = reject
+
+          document.head.appendChild(link)
+        })
+
+        cssCache.set(url, promise)
+
+        return promise
+      },
+      addGlobalFn: (key, fn, name = false, parent = window) => {
+        if (!false && key.startsWith('pjax')) return
+        const globalFn = parent.globalFn || {}
+        globalFn[key] = globalFn[key] || {}
+        globalFn[key][name || Object.keys(globalFn[key]).length] = fn
+        parent.globalFn = globalFn
+      }
+    }
+  
+      
+      const metaThemeColor = document.querySelector('meta[name="theme-color"]')
+      const activateDarkMode = () => {
+        document.documentElement.dataset.theme = 'dark'
+        if (metaThemeColor !== null) {
+          metaThemeColor.setAttribute('content', '#0d0d0d')
+        }
+      }
+      const activateLightMode = () => {
+        document.documentElement.dataset.theme = 'light'
+        if (metaThemeColor !== null) {
+          metaThemeColor.setAttribute('content', '#ffffff')
+        }
+      }
+
+      btf.activateDarkMode = activateDarkMode
+      btf.activateLightMode = activateLightMode
+
+      const theme = saveToLocal.get('theme')
+    
+          theme === 'dark' ? activateDarkMode() : theme === 'light' ? activateLightMode() : null
+        
+      
+      const asideStatus = saveToLocal.get('aside-status')
+      if (asideStatus !== undefined) {
+        document.documentElement.classList.toggle('hide-aside', asideStatus === 'hide')
+      }
+    
+      
+    const detectApple = () => {
+      if (/iPad|iPhone|iPod|Macintosh/.test(navigator.userAgent)) {
+        document.documentElement.classList.add('apple')
+      }
+    }
+    detectApple()
+  
+    })()
+  </script><script>const GLOBAL_CONFIG = {
+  root: '/',
+  algolia: undefined,
+  localSearch: undefined,
+  translate: undefined,
+  highlight: {"plugin":"highlight.js","highlightCopy":true,"highlightLang":true,"highlightHeightLimit":false,"highlightFullpage":false,"highlightMacStyle":false},
+  copy: {
+    success: '复制成功',
+    error: '复制失败',
+    noSupport: '浏览器不支持'
+  },
+  relativeDate: {
+    homepage: false,
+    post: false
+  },
+  runtime: '',
+  dateSuffix: {
+    just: '刚刚',
+    min: '分钟前',
+    hour: '小时前',
+    day: '天前',
+    month: '个月前'
+  },
+  copyright: undefined,
+  lightbox: 'null',
+  Snackbar: undefined,
+  infinitegrid: {
+    js: 'https://cdn.jsdelivr.net/npm/@egjs/infinitegrid@4.13.0/dist/infinitegrid.min.js',
+    buttonText: '加载更多'
+  },
+  isPhotoFigcaption: false,
+  islazyloadPlugin: false,
+  isAnchor: false,
+  percent: {
+    toc: true,
+    rightside: false,
+  },
+  autoDarkmode: false
+}</script><script id="config-diff">var GLOBAL_CONFIG_SITE = {
+  title: '【PostgreSQL 深挖】TOAST 行外存储深度解析：一行 1MB 的 JSON 为什么没把 8KB 的页撑爆',
+  isHighlightShrink: false,
+  isToc: true,
+  pageType: 'post'
+}</script><link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/font-awesome/6.0.0-beta3/css/all.min.css"><meta name="generator" content="Hexo 8.1.2"></head><body><div id="sidebar"><div id="menu-mask"></div><div id="sidebar-menus"><div class="avatar-img text-center"><img src="/img/butterfly-icon.png" onerror="this.onerror=null;this.src='/img/friend_404.gif'" alt="avatar"/></div><div class="site-data text-center"><a href="/archives/"><div class="headline">文章</div><div class="length-num">1052</div></a><a href="/tags/"><div class="headline">标签</div><div class="length-num">1138</div></a><a href="/categories/"><div class="headline">分类</div><div class="length-num">259</div></a></div><div class="menus_items"><div class="menus_item"><a class="site-page" href="/"><i class="fa-fw fas fa-home"></i><span> 首页</span></a></div><div class="menus_item"><a class="site-page" href="/archives/"><i class="fa-fw fas fa-archive"></i><span> 归档</span></a></div><div class="menus_item"><a class="site-page" href="/categories/"><i class="fa-fw fas fa-folder-open"></i><span> 分类</span></a></div><div class="menus_item"><a class="site-page" href="/tags/"><i class="fa-fw fas fa-tags"></i><span> 标签</span></a></div><div class="menus_item"><a class="site-page" href="/about/"><i class="fa-fw fas fa-heart"></i><span> 关于</span></a></div></div></div></div><div class="post" id="body-wrap"><header class="post-bg" id="page-header"><nav id="nav"><span id="blog-info"><a class="nav-site-title" href="/"><span class="site-name">东哥的技术博客</span></a><a class="nav-page-title" href="/"><span class="site-name">【PostgreSQL 深挖】TOAST 行外存储深度解析：一行 1MB 的 JSON 为什么没把 8KB 的页撑爆</span><span class="site-name"><i class="fa-solid fa-circle-arrow-left"></i><span>  返回首页</span></span></a></span><div id="menus"><div class="menus_items"><div class="menus_item"><a class="site-page" href="/"><i class="fa-fw fas fa-home"></i><span> 首页</span></a></div><div class="menus_item"><a class="site-page" href="/archives/"><i class="fa-fw fas fa-archive"></i><span> 归档</span></a></div><div class="menus_item"><a class="site-page" href="/categories/"><i class="fa-fw fas fa-folder-open"></i><span> 分类</span></a></div><div class="menus_item"><a class="site-page" href="/tags/"><i class="fa-fw fas fa-tags"></i><span> 标签</span></a></div><div class="menus_item"><a class="site-page" href="/about/"><i class="fa-fw fas fa-heart"></i><span> 关于</span></a></div></div><div id="toggle-menu"><span class="site-page"><i class="fas fa-bars fa-fw"></i></span></div></div></nav><div id="post-info"><h1 class="post-title">【PostgreSQL 深挖】TOAST 行外存储深度解析：一行 1MB 的 JSON 为什么没把 8KB 的页撑爆</h1><div id="post-meta"><div class="meta-firstline"><span class="post-meta-date"><i class="far fa-calendar-alt fa-fw post-meta-icon"></i><span class="post-meta-label">发表于</span><time class="post-meta-date-created" datetime="2026-12-10T00:05:00.000Z" title="发表于 2026-12-10 08:05:00">2026-12-10</time><span class="post-meta-separator">|</span><i class="fas fa-history fa-fw post-meta-icon"></i><span class="post-meta-label">更新于</span><time class="post-meta-date-updated" datetime="2026-12-10T00:04:06.010Z" title="更新于 2026-12-10 08:04:06">2026-12-10</time></span><span class="post-meta-categories"><span class="post-meta-separator">|</span><i class="fas fa-inbox fa-fw post-meta-icon"></i><a class="post-meta-categories" href="/categories/PostgreSQL-%E6%B7%B1%E6%8C%96/">PostgreSQL 深挖</a></span></div><div class="meta-secondline"><span class="post-meta-separator">|</span><span class="post-meta-pv-cv" id="" data-flag-title=""><i class="far fa-eye fa-fw post-meta-icon"></i><span class="post-meta-label">浏览量:</span><span id="busuanzi_value_page_pv"><i class="fa-solid fa-spinner fa-spin"></i></span></span></div></div></div></header><main class="layout" id="content-inner"><div id="post"><article class="container post-content" id="article-container"><h1 id="【PostgreSQL-深挖】TOAST-行外存储深度解析"><a href="#【PostgreSQL-深挖】TOAST-行外存储深度解析" class="headerlink" title="【PostgreSQL 深挖】TOAST 行外存储深度解析"></a>【PostgreSQL 深挖】TOAST 行外存储深度解析</h1><h2 id="前言"><a href="#前言" class="headerlink" title="前言"></a>前言</h2><p>PostgreSQL 的页是 8KB。这是它从 1990 年代继承下来的物理约束，也是很多性能现象的根因。</p>
+<p>但现实里，一张表存着 <code>jsonb</code> 大字段、<code>text</code> 长文、<code>bytea</code> 附件，单行轻松到几 MB——它并没有报错，也没有把页撑爆。救场的就是 <strong>TOAST</strong>（The Oversized-Attribute Storage Technique）。</p>
+<p>TOAST 是 PG 里最「隐形」的子系统：平时你感觉不到它，一旦出问题就是三类典型症状——<code>SELECT *</code> 慢得离谱、表不大但磁盘炸了、更新一个字段却产生十倍写放大、<code>VACUUM</code> 永远追不上。</p>
+<p>这篇文章把 TOAST 从页结构讲到 Java 侧的 JPA 落地。</p>
+<hr>
+<h2 id="一、问题的起点：元组不能跨页"><a href="#一、问题的起点：元组不能跨页" class="headerlink" title="一、问题的起点：元组不能跨页"></a>一、问题的起点：元组不能跨页</h2><p>PG 的存储单位是页（block），默认 8KB：</p>
+<figure class="highlight plaintext"><table><tr><td class="gutter"><pre><span class="line">1</span><br><span class="line">2</span><br><span class="line">3</span><br></pre></td><td class="code"><pre><span class="line">+--------------------------------------------------+</span><br><span class="line">| PageHeader (24B) | ItemId 数组 | 空闲空间 | 元组... |</span><br><span class="line">+--------------------------------------------------+</span><br></pre></td></tr></table></figure>
+
+<p>关键约束：<strong>一个元组（tuple）必须完整地放在一个页里，不能跨页</strong>。因为 <code>ItemId</code> 只记录 <code>(offset, length)</code>，如果允许跨页，每次访问都要链式跳转，随机 IO 会失控。</p>
+<p>于是元组最大只能到约 8160 字节（8KB 减页头、ItemId、行头、对齐）。当一行的实际数据超过这个数，PG 只有三条路：</p>
+<ol>
+<li>压缩（把行压到能放下）；</li>
+<li>把大字段「搬出去」存到另一张表（行外存储）；</li>
+<li>两者结合。</li>
+</ol>
+<p>这就是 TOAST 的全部设计。</p>
+<hr>
+<h2 id="二、触发条件：2KB-与-2KB"><a href="#二、触发条件：2KB-与-2KB" class="headerlink" title="二、触发条件：2KB 与 2KB"></a>二、触发条件：2KB 与 2KB</h2><p>具体阈值（源码 <code>heaptoast.c</code>）：</p>
+<table>
+<thead>
+<tr>
+<th>常量</th>
+<th>值</th>
+<th>含义</th>
+</tr>
+</thead>
+<tbody><tr>
+<td><code>TOAST_TUPLE_THRESHOLD</code></td>
+<td>约 2032B</td>
+<td>行超过它就<strong>尝试</strong> TOAST</td>
+</tr>
+<tr>
+<td><code>TOAST_TUPLE_TARGET</code></td>
+<td>约 2032B</td>
+<td>压缩&#x2F;搬出后<strong>目标</strong>压到这个值以下</td>
+</tr>
+<tr>
+<td><code>TOAST_MAX_CHUNK_SIZE</code></td>
+<td>约 1996B</td>
+<td>每个 chunk 的数据上限</td>
+</tr>
+</tbody></table>
+<p>注意两个细节：</p>
+<ol>
+<li><strong>阈值不是 8KB，而是 2KB。</strong> 也就是说一行 3KB 的记录已经会触发 TOAST 处理（先尝试压缩）。这让 PG 的页内能放下更多行，缓存命中率更高——TOAST 不只是「超大字段的补丁」，它其实是<strong>行宽控制机制</strong>。</li>
+<li><strong><code>toast_tuple_target</code> 可以按表调整</strong>（PG 11+），范围 128B ~ 8160B：</li>
+</ol>
+<figure class="highlight sql"><table><tr><td class="gutter"><pre><span class="line">1</span><br></pre></td><td class="code"><pre><span class="line"><span class="keyword">ALTER TABLE</span> articles <span class="keyword">SET</span> (toast_tuple_target <span class="operator">=</span> <span class="number">4096</span>);</span><br></pre></td></tr></table></figure>
+
+<p>调大它 &#x3D; 允许更多数据留在主表行内 &#x3D; 少一次 TOAST 表的随机读，但主表页能放的行数变少。这是个明确的 trade-off，高频点查的宽表值得调。</p>
+<hr>
+<h2 id="三、四种存储策略：什么时候压、什么时候搬"><a href="#三、四种存储策略：什么时候压、什么时候搬" class="headerlink" title="三、四种存储策略：什么时候压、什么时候搬"></a>三、四种存储策略：什么时候压、什么时候搬</h2><p>每个「可变长」列都有自己的 <code>attstorage</code> 属性：</p>
+<table>
+<thead>
+<tr>
+<th>策略</th>
+<th>压缩</th>
+<th>行外存储</th>
+<th>典型用途</th>
+</tr>
+</thead>
+<tbody><tr>
+<td><code>PLAIN</code></td>
+<td>否</td>
+<td>否</td>
+<td>定长类型（int、timestamp）、<code>name</code> 等；<strong>不能用于大字段</strong></td>
+</tr>
+<tr>
+<td><code>EXTENDED</code></td>
+<td>是</td>
+<td>是</td>
+<td>默认值，<code>text</code>&#x2F;<code>bytea</code>&#x2F;<code>jsonb</code>&#x2F;<code>varchar</code> 的默认策略</td>
+</tr>
+<tr>
+<td><code>EXTERNAL</code></td>
+<td>否</td>
+<td>是</td>
+<td>已经被压缩过的数据（如 gzip 后的 bytea），再压没意义还费 CPU</td>
+</tr>
+<tr>
+<td><code>MAIN</code></td>
+<td>是</td>
+<td>尽量不</td>
+<td>优先压缩留在行内，实在放不下才搬出去</td>
+</tr>
+</tbody></table>
+<p>查看与修改：</p>
+<figure class="highlight sql"><table><tr><td class="gutter"><pre><span class="line">1</span><br><span class="line">2</span><br><span class="line">3</span><br><span class="line">4</span><br><span class="line">5</span><br><span class="line">6</span><br></pre></td><td class="code"><pre><span class="line"><span class="keyword">SELECT</span> attname, atttypid::regtype, attstorage, attcompression</span><br><span class="line"><span class="keyword">FROM</span> pg_attribute</span><br><span class="line"><span class="keyword">WHERE</span> attrelid <span class="operator">=</span> <span class="string">&#x27;articles&#x27;</span>::regclass <span class="keyword">AND</span> attnum <span class="operator">&gt;</span> <span class="number">0</span>;</span><br><span class="line"></span><br><span class="line"><span class="comment">-- 已经存了压缩数据（比如图片 zip）的列，关掉二次压缩</span></span><br><span class="line"><span class="keyword">ALTER TABLE</span> articles <span class="keyword">ALTER</span> <span class="keyword">COLUMN</span> payload <span class="keyword">SET</span> STORAGE <span class="keyword">EXTERNAL</span>;</span><br></pre></td></tr></table></figure>
+
+<p><code>EXTERNAL</code> 是最容易被忽略的优化：对 <code>bytea</code> 存 gzip&#x2F;zip 的场景，<code>EXTENDED</code> 会先尝试 pglz 压缩，而 pglz 对已压缩数据几乎无效，纯烧 CPU（大字段上能吃掉 10~20% 的写入 CPU）。改成 <code>EXTERNAL</code> 收益立竿见影。</p>
+<hr>
+<h2 id="四、TOAST-表长什么样"><a href="#四、TOAST-表长什么样" class="headerlink" title="四、TOAST 表长什么样"></a>四、TOAST 表长什么样</h2><p>每张有 TOAST 列的表，都有一张配套的 TOAST 表：</p>
+<figure class="highlight sql"><table><tr><td class="gutter"><pre><span class="line">1</span><br><span class="line">2</span><br><span class="line">3</span><br><span class="line">4</span><br></pre></td><td class="code"><pre><span class="line"><span class="keyword">SELECT</span> c.relname <span class="keyword">AS</span> toast_table, pg_size_pretty(pg_total_relation_size(c.oid))</span><br><span class="line"><span class="keyword">FROM</span> pg_class c</span><br><span class="line"><span class="keyword">JOIN</span> pg_class m <span class="keyword">ON</span> m.reltoastrelid <span class="operator">=</span> c.oid</span><br><span class="line"><span class="keyword">WHERE</span> m.relname <span class="operator">=</span> <span class="string">&#x27;articles&#x27;</span>;</span><br></pre></td></tr></table></figure>
+
+<p>结构大致是：</p>
+<figure class="highlight plaintext"><table><tr><td class="gutter"><pre><span class="line">1</span><br><span class="line">2</span><br><span class="line">3</span><br><span class="line">4</span><br></pre></td><td class="code"><pre><span class="line">chunk_id (oid)  | chunk_seq (int4) | chunk_data (bytea, ≤1996B)</span><br><span class="line">----------------+------------------+---------------------------</span><br><span class="line">   16385        |        0         |  ...1996 bytes...</span><br><span class="line">   16385        |        1         |  ...1996 bytes...</span><br></pre></td></tr></table></figure>
+
+<p>主表行里存的是一个 <strong>18 字节的 varattrib_pointer</strong>（含 varlena 头、总长度、是否压缩、TOAST 表的 relid、chunk_id、chunk 数量）。读的时候：</p>
+<figure class="highlight plaintext"><table><tr><td class="gutter"><pre><span class="line">1</span><br></pre></td><td class="code"><pre><span class="line">主表元组 → 看到 pointer → 去 TOAST 表按 chunk_id 顺序取 N 个 chunk → 拼接 → 解压 → 得到值</span><br></pre></td></tr></table></figure>
+
+<p>由此得出一条重要的性能事实：<strong>TOAST 值不是一次顺序读，而是 N 次按 <code>(chunk_id, chunk_seq)</code> 的索引&#x2F;顺序扫描。</strong> 一个 1MB 的字段 ≈ 500 个 chunk，等于 500 次页内元组访问——如果这些 chunk 不在 shared_buffers 里，就是 500 次随机 IO（实际会更少，因为 chunk 通常物理连续，但<strong>逻辑上不保证连续</strong>）。</p>
+<hr>
+<h2 id="五、压缩：pglz-还是-lz4"><a href="#五、压缩：pglz-还是-lz4" class="headerlink" title="五、压缩：pglz 还是 lz4"></a>五、压缩：pglz 还是 lz4</h2><p>PG 14 起支持 <code>lz4</code>：</p>
+<figure class="highlight sql"><table><tr><td class="gutter"><pre><span class="line">1</span><br><span class="line">2</span><br></pre></td><td class="code"><pre><span class="line"><span class="keyword">SHOW</span> default_toast_compression;         <span class="comment">-- pglz | lz4</span></span><br><span class="line"><span class="keyword">ALTER TABLE</span> articles <span class="keyword">ALTER</span> <span class="keyword">COLUMN</span> body <span class="keyword">SET</span> COMPRESSION lz4;</span><br></pre></td></tr></table></figure>
+
+<table>
+<thead>
+<tr>
+<th>维度</th>
+<th>pglz</th>
+<th>lz4</th>
+</tr>
+</thead>
+<tbody><tr>
+<td>压缩率</td>
+<td>略高（文本类约高 3~8%）</td>
+<td>略低</td>
+</tr>
+<tr>
+<td>压缩速度</td>
+<td>慢（约为 lz4 的 1&#x2F;3~1&#x2F;5）</td>
+<td>快</td>
+</tr>
+<tr>
+<td>解压速度</td>
+<td>慢</td>
+<td>快（GB&#x2F;s 级）</td>
+</tr>
+<tr>
+<td>适用</td>
+<td>冷数据、存储敏感</td>
+<td>热数据、CPU 敏感</td>
+</tr>
+</tbody></table>
+<p>判断「到底压没压」：</p>
+<figure class="highlight sql"><table><tr><td class="gutter"><pre><span class="line">1</span><br><span class="line">2</span><br><span class="line">3</span><br><span class="line">4</span><br></pre></td><td class="code"><pre><span class="line"><span class="keyword">SELECT</span> pg_column_size(body) <span class="keyword">AS</span> stored_size,   <span class="comment">-- 压缩后（行外则是指针大小）</span></span><br><span class="line">       length(body) <span class="keyword">AS</span> logical_size,          <span class="comment">-- 解压后逻辑长度</span></span><br><span class="line">       <span class="keyword">octet_length</span>(body)</span><br><span class="line"><span class="keyword">FROM</span> articles <span class="keyword">WHERE</span> id <span class="operator">=</span> <span class="number">1</span>;</span><br></pre></td></tr></table></figure>
+
+<p><code>pg_column_size</code> 对一个被 TOAST 的列返回的是<strong>指针大小（约 18B）</strong>，不是原始大小——这点非常容易误判，很多人拿它算「字段占多少空间」，得到 18 字节后一脸懵。要看真实占用得看 TOAST 表大小。</p>
+<hr>
+<h2 id="六、五类真实症状与归因"><a href="#六、五类真实症状与归因" class="headerlink" title="六、五类真实症状与归因"></a>六、五类真实症状与归因</h2><h3 id="症状-1：SELECT-慢，但-SELECT-id-title-很快"><a href="#症状-1：SELECT-慢，但-SELECT-id-title-很快" class="headerlink" title="症状 1：SELECT * 慢，但 SELECT id, title 很快"></a>症状 1：<code>SELECT *</code> 慢，但 <code>SELECT id, title</code> 很快</h3><p>原因：<code>SELECT *</code> 会 detoast 所有大字段（500 次 chunk 读 + 解压），而 <code>SELECT id, title</code> 只需要主表页，TOAST 表完全不碰。</p>
+<p>这就是「<strong>列裁剪比索引更重要</strong>」在 PG 里的具体形态。一个 <code>SELECT *</code> 的 ORM 查询，可能比手写投影慢 20 倍。</p>
+<h3 id="症状-2：表只有-200MB，磁盘占了-12GB"><a href="#症状-2：表只有-200MB，磁盘占了-12GB" class="headerlink" title="症状 2：表只有 200MB，磁盘占了 12GB"></a>症状 2：表只有 200MB，磁盘占了 12GB</h3><p>TOAST 表是独立的 relation，不算在主表大小里：</p>
+<figure class="highlight sql"><table><tr><td class="gutter"><pre><span class="line">1</span><br><span class="line">2</span><br><span class="line">3</span><br><span class="line">4</span><br><span class="line">5</span><br></pre></td><td class="code"><pre><span class="line"><span class="keyword">SELECT</span> pg_size_pretty(pg_relation_size(<span class="string">&#x27;articles&#x27;</span>))        <span class="keyword">AS</span> main,</span><br><span class="line">       pg_size_pretty(pg_relation_size(reltoastrelid))     <span class="keyword">AS</span> toast,</span><br><span class="line">       pg_size_pretty(pg_indexes_size(<span class="string">&#x27;articles&#x27;</span>))         <span class="keyword">AS</span> idx,</span><br><span class="line">       pg_size_pretty(pg_total_relation_size(<span class="string">&#x27;articles&#x27;</span>))  <span class="keyword">AS</span> total</span><br><span class="line"><span class="keyword">FROM</span> pg_class <span class="keyword">WHERE</span> relname <span class="operator">=</span> <span class="string">&#x27;articles&#x27;</span>;</span><br></pre></td></tr></table></figure>
+
+<p><code>pg_total_relation_size</code> 才包含 TOAST 和索引。做容量规划时用错函数，会得出「磁盘用量对不上」的结论。</p>
+<h3 id="症状-3：更新一个小字段，却产生巨大写放大"><a href="#症状-3：更新一个小字段，却产生巨大写放大" class="headerlink" title="症状 3：更新一个小字段，却产生巨大写放大"></a>症状 3：更新一个小字段，却产生巨大写放大</h3><p>这是 TOAST 最贵的坑。TOAST 表<strong>不支持原地更新</strong>（MVCC 语义），每次值变化都会写一整套新 chunk：</p>
+<figure class="highlight sql"><table><tr><td class="gutter"><pre><span class="line">1</span><br></pre></td><td class="code"><pre><span class="line"><span class="keyword">UPDATE</span> articles <span class="keyword">SET</span> body <span class="operator">=</span> body <span class="operator">||</span> <span class="string">&#x27;追加一段&#x27;</span> <span class="keyword">WHERE</span> id <span class="operator">=</span> <span class="number">1</span>;</span><br></pre></td></tr></table></figure>
+
+<p>1MB 的 body → 500 个 chunk 全部重写（不是只写变化的尾部），旧 chunk 变成 dead tuple；<br>主表也要写一个新版本（HOT update 失效，因为 pointer 变了）；<br>等于 <strong>2 倍以上</strong> 的写放大，加上 WAL（<code>full_page_writes</code> 下更狠）。</p>
+<p>一个「每秒更新文章阅读数」的写法如果是 <code>UPDATE articles SET views=views+1</code> 而 articles 表带 1MB body——即使只改 <code>views</code>，只要该行有 TOAST 列且触发了行迁移，代价都很可观。真正的高频计数器必须<strong>拆表</strong>。</p>
+<h3 id="症状-4：VACUUM-追不上，TOAST-表膨胀"><a href="#症状-4：VACUUM-追不上，TOAST-表膨胀" class="headerlink" title="症状 4：VACUUM 追不上，TOAST 表膨胀"></a>症状 4：<code>VACUUM</code> 追不上，TOAST 表膨胀</h3><p><code>pg_stat_all_tables</code> 里 <code>n_dead_tup</code> 高但 <code>last_autovacuum</code> 很新，要看是不是 TOAST 表：</p>
+<figure class="highlight sql"><table><tr><td class="gutter"><pre><span class="line">1</span><br><span class="line">2</span><br><span class="line">3</span><br><span class="line">4</span><br></pre></td><td class="code"><pre><span class="line"><span class="keyword">SELECT</span> relname, n_live_tup, n_dead_tup, last_autovacuum</span><br><span class="line"><span class="keyword">FROM</span> pg_stat_all_tables</span><br><span class="line"><span class="keyword">WHERE</span> relname <span class="keyword">LIKE</span> <span class="string">&#x27;pg_toast_%&#x27;</span></span><br><span class="line"><span class="keyword">ORDER</span> <span class="keyword">BY</span> n_dead_tup <span class="keyword">DESC</span> LIMIT <span class="number">10</span>;</span><br></pre></td></tr></table></figure>
+
+<p>TOAST 表的 autovacuum 阈值跟随主表设置，但<strong>扫描成本远高于主表</strong>（chunk 多）。大字段表要单独调：</p>
+<figure class="highlight sql"><table><tr><td class="gutter"><pre><span class="line">1</span><br><span class="line">2</span><br><span class="line">3</span><br><span class="line">4</span><br></pre></td><td class="code"><pre><span class="line"><span class="keyword">ALTER TABLE</span> articles <span class="keyword">SET</span> (</span><br><span class="line">  autovacuum_vacuum_scale_factor <span class="operator">=</span> <span class="number">0.02</span>,</span><br><span class="line">  autovacuum_vacuum_cost_limit <span class="operator">=</span> <span class="number">2000</span></span><br><span class="line">);</span><br></pre></td></tr></table></figure>
+
+<h3 id="症状-5：逻辑复制-CDC-传输量爆炸"><a href="#症状-5：逻辑复制-CDC-传输量爆炸" class="headerlink" title="症状 5：逻辑复制&#x2F;CDC 传输量爆炸"></a>症状 5：逻辑复制&#x2F;CDC 传输量爆炸</h3><p>逻辑复制会把 detoast 后的<strong>完整值</strong>放进 WAL 逻辑解码输出。一张 100 万行、平均 50KB jsonb 的表，一次全量快照就是 50GB 的逻辑流；而且每次更新哪怕只改一个 key，也是整值重传（除非用 <code>PARTIAL_JSON</code> 那套思路，PG 侧对应的是不做整列替换）。</p>
+<hr>
+<h2 id="七、索引与-TOAST-的关系"><a href="#七、索引与-TOAST-的关系" class="headerlink" title="七、索引与 TOAST 的关系"></a>七、索引与 TOAST 的关系</h2><p>关键结论：<strong>普通 B-tree 索引不存 TOAST 值。</strong></p>
+<ul>
+<li>索引里存的是「被索引列的值的副本」——但如果该列是 TOAST 的，索引会存 detoast 后的<strong>前缀</strong>（受 <code>INDEX_SIZE</code> 限制，约 2712 字节），超长部分会被截断（对 <code>text</code> 的 <code>text_ops</code> 会报错 <code>index row size exceeds maximum</code>）。</li>
+<li>所以「给 1MB 的 text 建普通索引」根本建不上；要用 <code>md5(body)</code> 表达式索引或 <code>GIN</code> 全文索引。</li>
+</ul>
+<figure class="highlight sql"><table><tr><td class="gutter"><pre><span class="line">1</span><br><span class="line">2</span><br><span class="line">3</span><br><span class="line">4</span><br><span class="line">5</span><br><span class="line">6</span><br><span class="line">7</span><br><span class="line">8</span><br></pre></td><td class="code"><pre><span class="line"><span class="comment">-- ❌ 会失败：index row size 2712 exceeds maximum</span></span><br><span class="line"><span class="keyword">CREATE</span> INDEX <span class="keyword">ON</span> articles (body);</span><br><span class="line"></span><br><span class="line"><span class="comment">-- ✅ 方案一：哈希表达式索引（等值查询）</span></span><br><span class="line"><span class="keyword">CREATE</span> INDEX <span class="keyword">ON</span> articles (md5(body));</span><br><span class="line"></span><br><span class="line"><span class="comment">-- ✅ 方案二：全文检索</span></span><br><span class="line"><span class="keyword">CREATE</span> INDEX <span class="keyword">ON</span> articles <span class="keyword">USING</span> gin (to_tsvector(<span class="string">&#x27;simple&#x27;</span>, body));</span><br></pre></td></tr></table></figure>
+
+<hr>
+<h2 id="八、Java-JPA-侧落地"><a href="#八、Java-JPA-侧落地" class="headerlink" title="八、Java &#x2F; JPA 侧落地"></a>八、Java &#x2F; JPA 侧落地</h2><h3 id="1-Basic-fetch-LAZY-对基本类型无效"><a href="#1-Basic-fetch-LAZY-对基本类型无效" class="headerlink" title="1. @Basic(fetch = LAZY) 对基本类型无效"></a>1. <code>@Basic(fetch = LAZY)</code> 对基本类型<strong>无效</strong></h3><p>这是 JPA 里最经典的误解。规范允许对 basic 属性标 LAZY，但 Hibernate 默认<strong>忽略</strong>它，除非开启字节码增强：</p>
+<figure class="highlight java"><table><tr><td class="gutter"><pre><span class="line">1</span><br><span class="line">2</span><br><span class="line">3</span><br><span class="line">4</span><br><span class="line">5</span><br><span class="line">6</span><br><span class="line">7</span><br><span class="line">8</span><br><span class="line">9</span><br><span class="line">10</span><br></pre></td><td class="code"><pre><span class="line"><span class="meta">@Entity</span></span><br><span class="line"><span class="keyword">public</span> <span class="keyword">class</span> <span class="title class_">Article</span> &#123;</span><br><span class="line">    <span class="meta">@Id</span> Long id;</span><br><span class="line">    String title;</span><br><span class="line"></span><br><span class="line">    <span class="meta">@Lob</span></span><br><span class="line">    <span class="meta">@Basic(fetch = FetchType.LAZY)</span>   <span class="comment">// 不加增强就是摆设</span></span><br><span class="line">    <span class="meta">@Column(columnDefinition = &quot;text&quot;)</span></span><br><span class="line">    String body;</span><br><span class="line">&#125;</span><br></pre></td></tr></table></figure>
+
+<p>开启方式（Maven 插件）：</p>
+<figure class="highlight xml"><table><tr><td class="gutter"><pre><span class="line">1</span><br><span class="line">2</span><br><span class="line">3</span><br><span class="line">4</span><br><span class="line">5</span><br><span class="line">6</span><br><span class="line">7</span><br></pre></td><td class="code"><pre><span class="line"><span class="tag">&lt;<span class="name">plugin</span>&gt;</span></span><br><span class="line">  <span class="tag">&lt;<span class="name">groupId</span>&gt;</span>org.hibernate.orm<span class="tag">&lt;/<span class="name">groupId</span>&gt;</span></span><br><span class="line">  <span class="tag">&lt;<span class="name">artifactId</span>&gt;</span>hibernate-enhance-maven-plugin<span class="tag">&lt;/<span class="name">artifactId</span>&gt;</span></span><br><span class="line">  <span class="tag">&lt;<span class="name">executions</span>&gt;</span><span class="tag">&lt;<span class="name">execution</span>&gt;</span></span><br><span class="line">    <span class="tag">&lt;<span class="name">goals</span>&gt;</span><span class="tag">&lt;<span class="name">goal</span>&gt;</span>enhance<span class="tag">&lt;/<span class="name">goal</span>&gt;</span><span class="tag">&lt;/<span class="name">goals</span>&gt;</span></span><br><span class="line">  <span class="tag">&lt;/<span class="name">execution</span>&gt;</span><span class="tag">&lt;/<span class="name">executions</span>&gt;</span></span><br><span class="line"><span class="tag">&lt;/<span class="name">plugin</span>&gt;</span></span><br></pre></td></tr></table></figure>
+
+<h3 id="2-最可靠的做法：投影-DTO，不要查实体"><a href="#2-最可靠的做法：投影-DTO，不要查实体" class="headerlink" title="2. 最可靠的做法：投影 &#x2F; DTO，不要查实体"></a>2. 最可靠的做法：投影 &#x2F; DTO，不要查实体</h3><figure class="highlight java"><table><tr><td class="gutter"><pre><span class="line">1</span><br><span class="line">2</span><br><span class="line">3</span><br><span class="line">4</span><br><span class="line">5</span><br><span class="line">6</span><br><span class="line">7</span><br><span class="line">8</span><br></pre></td><td class="code"><pre><span class="line"><span class="keyword">public</span> <span class="keyword">interface</span> <span class="title class_">ArticleSummary</span> &#123;</span><br><span class="line">    Long <span class="title function_">getId</span><span class="params">()</span>;</span><br><span class="line">    String <span class="title function_">getTitle</span><span class="params">()</span>;</span><br><span class="line">    Instant <span class="title function_">getPublishedAt</span><span class="params">()</span>;</span><br><span class="line">&#125;</span><br><span class="line"></span><br><span class="line"><span class="comment">// 生成的 SQL 只 select 三列，完全不触 TOAST</span></span><br><span class="line">List&lt;ArticleSummary&gt; <span class="title function_">findByStatus</span><span class="params">(String status)</span>;</span><br></pre></td></tr></table></figure>
+
+<p>Native 投影同理：</p>
+<figure class="highlight java"><table><tr><td class="gutter"><pre><span class="line">1</span><br><span class="line">2</span><br><span class="line">3</span><br><span class="line">4</span><br><span class="line">5</span><br></pre></td><td class="code"><pre><span class="line"><span class="meta">@Query(value = &quot;&quot;&quot;</span></span><br><span class="line"><span class="meta">    SELECT id, title, published_at</span></span><br><span class="line"><span class="meta">    FROM articles WHERE status = :status ORDER BY published_at DESC LIMIT 20</span></span><br><span class="line"><span class="meta">    &quot;&quot;&quot;, nativeQuery = true)</span></span><br><span class="line">List&lt;Object[]&gt; findRecentRows(<span class="meta">@Param(&quot;status&quot;)</span> String status);</span><br></pre></td></tr></table></figure>
+
+<h3 id="3-需要读大字段时，用流式-分段"><a href="#3-需要读大字段时，用流式-分段" class="headerlink" title="3. 需要读大字段时，用流式&#x2F;分段"></a>3. 需要读大字段时，用流式&#x2F;分段</h3><figure class="highlight java"><table><tr><td class="gutter"><pre><span class="line">1</span><br><span class="line">2</span><br><span class="line">3</span><br><span class="line">4</span><br><span class="line">5</span><br><span class="line">6</span><br><span class="line">7</span><br><span class="line">8</span><br></pre></td><td class="code"><pre><span class="line"><span class="comment">// JDBC：设置 fetchSize，避免一次性把 1MB × N 行拉进堆</span></span><br><span class="line">stmt.setFetchSize(<span class="number">50</span>);</span><br><span class="line"></span><br><span class="line"><span class="comment">// Hibernate：@Lob + java.sql.Blob 可以按流读</span></span><br><span class="line"><span class="meta">@Lob</span> <span class="meta">@Column(name = &quot;payload&quot;)</span></span><br><span class="line"><span class="keyword">private</span> Blob payload;</span><br><span class="line"></span><br><span class="line"><span class="keyword">try</span> (<span class="type">InputStream</span> <span class="variable">in</span> <span class="operator">=</span> payload.getBinaryStream()) &#123; ... &#125;</span><br></pre></td></tr></table></figure>
+
+<h3 id="4-高频小字段更新，必须拆表"><a href="#4-高频小字段更新，必须拆表" class="headerlink" title="4. 高频小字段更新，必须拆表"></a>4. 高频小字段更新，必须拆表</h3><figure class="highlight java"><table><tr><td class="gutter"><pre><span class="line">1</span><br><span class="line">2</span><br><span class="line">3</span><br><span class="line">4</span><br><span class="line">5</span><br></pre></td><td class="code"><pre><span class="line"><span class="comment">// ❌ 每次 +1 都在重写 1MB TOAST</span></span><br><span class="line">article.setViews(article.getViews() + <span class="number">1</span>);</span><br><span class="line"></span><br><span class="line"><span class="comment">// ✅ 计数拆到窄表 / Redis，异步落库</span></span><br><span class="line">counterRepository.increment(articleId);</span><br></pre></td></tr></table></figure>
+
+<h3 id="5-监控：把-TOAST-大小做进指标"><a href="#5-监控：把-TOAST-大小做进指标" class="headerlink" title="5. 监控：把 TOAST 大小做进指标"></a>5. 监控：把 TOAST 大小做进指标</h3><figure class="highlight java"><table><tr><td class="gutter"><pre><span class="line">1</span><br><span class="line">2</span><br><span class="line">3</span><br><span class="line">4</span><br><span class="line">5</span><br><span class="line">6</span><br><span class="line">7</span><br><span class="line">8</span><br><span class="line">9</span><br><span class="line">10</span><br><span class="line">11</span><br><span class="line">12</span><br></pre></td><td class="code"><pre><span class="line"><span class="meta">@Scheduled(fixedDelay = 60_000)</span></span><br><span class="line"><span class="keyword">public</span> <span class="keyword">void</span> <span class="title function_">reportToastSize</span><span class="params">()</span> &#123;</span><br><span class="line">    jdbc.query(<span class="string">&quot;&quot;&quot;</span></span><br><span class="line"><span class="string">        SELECT c.relname, pg_total_relation_size(c.oid) AS total,</span></span><br><span class="line"><span class="string">               pg_relation_size(c.reltoastrelid) AS toast</span></span><br><span class="line"><span class="string">        FROM pg_class c</span></span><br><span class="line"><span class="string">        WHERE c.relname IN (&#x27;articles&#x27;,&#x27;attachments&#x27;)</span></span><br><span class="line"><span class="string">        &quot;&quot;&quot;</span>, rs -&gt; &#123;</span><br><span class="line">            gauge(<span class="string">&quot;pg.table.total&quot;</span>, rs.getLong(<span class="string">&quot;total&quot;</span>), rs.getString(<span class="string">&quot;relname&quot;</span>));</span><br><span class="line">            gauge(<span class="string">&quot;pg.table.toast&quot;</span>, rs.getLong(<span class="string">&quot;toast&quot;</span>), rs.getString(<span class="string">&quot;relname&quot;</span>));</span><br><span class="line">        &#125;);</span><br><span class="line">&#125;</span><br></pre></td></tr></table></figure>
+
+<p>TOAST 占比 &gt; 70% 且持续增长，就是「该拆表&#x2F;该换成对象存储」的信号。</p>
+<hr>
+<h2 id="九、与-MySQL-行溢出对比"><a href="#九、与-MySQL-行溢出对比" class="headerlink" title="九、与 MySQL 行溢出对比"></a>九、与 MySQL 行溢出对比</h2><table>
+<thead>
+<tr>
+<th>维度</th>
+<th>PostgreSQL TOAST</th>
+<th>MySQL InnoDB 行溢出</th>
+</tr>
+</thead>
+<tbody><tr>
+<td>触发阈值</td>
+<td>约 2KB（可调 <code>toast_tuple_target</code>）</td>
+<td>行 &gt; 半页（约 8KB）</td>
+</tr>
+<tr>
+<td>存储位置</td>
+<td>独立 TOAST 表，chunk 化</td>
+<td>溢出页（<code>DYNAMIC</code>&#x2F;<code>COMPRESSED</code>），20 字节指针</td>
+</tr>
+<tr>
+<td>压缩</td>
+<td>pglz &#x2F; lz4，可按列指定</td>
+<td><code>COMPRESSED</code> 行格式（zlib），整行压</td>
+</tr>
+<tr>
+<td>索引大字段</td>
+<td>需表达式&#x2F;GIN 索引</td>
+<td>前缀索引（767&#x2F;3072 字节）</td>
+</tr>
+<tr>
+<td>更新代价</td>
+<td>全量 chunk 重写</td>
+<td>溢出页重写</td>
+</tr>
+<tr>
+<td>可观测性</td>
+<td><code>pg_relation_size(reltoastrelid)</code></td>
+<td><code>information_schema.tables.data_length</code> 已含溢出</td>
+</tr>
+</tbody></table>
+<p>核心差异：PG 的 TOAST 是<strong>按列</strong>的、<strong>独立表</strong>的、<strong>阈值低（2KB）</strong>；InnoDB 是<strong>按行</strong>的、<strong>同表溢出页</strong>的、<strong>阈值高（8KB）</strong>。所以 PG 更容易出现「TOAST 表比主表大 50 倍」的形态。</p>
+<hr>
+<h2 id="十、踩坑清单"><a href="#十、踩坑清单" class="headerlink" title="十、踩坑清单"></a>十、踩坑清单</h2><ol>
+<li><strong><code>pg_column_size</code> 对 TOAST 列返回 18B</strong>，误以为是「字段很小」。</li>
+<li><strong><code>SELECT *</code> 的代价被严重低估</strong>，在带大字段的表上它等于「全表 detoast」。</li>
+<li><strong><code>UPDATE</code> 一个小字段也重写整个 TOAST 值</strong>，高频计数器必须拆表。</li>
+<li><strong><code>EXTERNAL</code> 忘了设</strong>，对已压缩数据做二次 pglz 压缩，白烧 CPU。</li>
+<li><strong><code>ALTER TABLE ... ALTER COLUMN ... TYPE</code> 在大字段表上会重写整表 + TOAST</strong>，锁表几十分钟；用新列 + 双写迁移。</li>
+<li><strong>逻辑复制&#x2F;<code>pg_dump</code> 传输量按 detoast 后计算</strong>，1TB 主表可能导出 5TB。</li>
+<li><strong><code>toast_tuple_target</code> 调大后主表页能放的行变少</strong>，点查变快但范围扫描变慢，要按访问模式选。</li>
+<li><strong><code>VACUUM FULL</code> 会重写 TOAST 表</strong>，需要 2 倍磁盘，且持 <code>ACCESS EXCLUSIVE</code> 锁。</li>
+</ol>
+<hr>
+<h2 id="十一、面试追问"><a href="#十一、面试追问" class="headerlink" title="十一、面试追问"></a>十一、面试追问</h2><p><strong>Q1：一行数据最大能有多大？</strong><br>答：理论上 1GB（varlena 的 30 位长度限制），单字段最大 1GB。但实际受 TOAST 表 chunk 数量与 <code>max_stack_depth</code>、内存限制影响。</p>
+<p><strong>Q2：TOAST 的触发阈值为什么是 2KB 而不是 8KB？</strong><br>答：目的不只是「放不下」，更是控制行宽以提高页内元组密度和缓存命中率。超过 2KB 就尝试压缩&#x2F;外置，让一行尽量小。</p>
+<p><strong>Q3：TOAST 值更新时会原地修改吗？</strong><br>答：不会。MVCC 下整值重写为一组新 chunk，旧 chunk 成为 dead tuple，产生显著的写放大与 vacuum 压力。</p>
+<p><strong>Q4：为什么给大 text 列建普通 B-tree 索引会失败？</strong><br>答：索引条目有约 2712 字节上限，TOAST 列 detoast 后会超限（<code>index row size exceeds maximum</code>）。要用 md5 表达式索引、GIN 全文索引，或前缀索引（<code>left(body, 100)</code>）。</p>
+<p><strong>Q5：<code>@Basic(fetch=LAZY)</code> 为什么没用？</strong><br>答：JPA 规范允许，但 Hibernate 对 basic 类型默认不做代理，除非构建期字节码增强。正确做法是投影查询。</p>
+<p><strong>Q6：怎么判断该拆表还是该换存储？</strong><br>答：看三个指标——TOAST 占 <code>pg_total_relation_size</code> 比例、单行平均 TOAST 大小、以及该字段的更新频率。占比高 + 更新频繁 → 拆表；单值大且只读 → 对象存储 + 存 key。</p>
+<hr>
+<h2 id="小结"><a href="#小结" class="headerlink" title="小结"></a>小结</h2><ul>
+<li>PG 的页是 8KB，元组不能跨页；TOAST 用「压缩 + 行外 chunk 存储」解决超宽行。</li>
+<li>阈值只有约 2KB，所以 TOAST 本质是<strong>行宽控制机制</strong>，不只是超大字段补丁。</li>
+<li>四种策略 <code>PLAIN/EXTENDED/EXTERNAL/MAIN</code> 要按数据特性选，已压缩数据务必 <code>EXTERNAL</code>。</li>
+<li>五个典型症状：<code>SELECT *</code> 慢、磁盘对不上、写放大、vacuum 追不上、逻辑复制流量爆炸。</li>
+<li>Java 侧唯一可靠的解是<strong>投影查询 + 拆表 + 监控 TOAST 占比</strong>，不要指望 <code>@Basic(fetch=LAZY)</code>。</li>
+</ul>
+<p>下一篇换到 PG 的另一条链路：逻辑复制。讲讲 publication&#x2F;subscription 与 replication slot 如何在「不复制 DDL」的前提下做大版本升级与拆库。</p>
+</article><div class="post-copyright"><div class="post-copyright__author"><span class="post-copyright-meta"><i class="fas fa-circle-user fa-fw"></i>文章作者: </span><span class="post-copyright-info"><a href="https://jiweidong.github.io">东哥</a></span></div><div class="post-copyright__type"><span class="post-copyright-meta"><i class="fas fa-square-arrow-up-right fa-fw"></i>文章链接: </span><span class="post-copyright-info"><a href="https://jiweidong.github.io/2026/12/10/postgresql-toast-out-of-line-storage-deep-dive/">https://jiweidong.github.io/2026/12/10/postgresql-toast-out-of-line-storage-deep-dive/</a></span></div><div class="post-copyright__notice"><span class="post-copyright-meta"><i class="fas fa-circle-exclamation fa-fw"></i>版权声明: </span><span class="post-copyright-info">本博客所有文章除特别声明外，均采用 <a href="https://creativecommons.org/licenses/by-nc-sa/4.0/" target="_blank">CC BY-NC-SA 4.0</a> 许可协议。转载请注明来源 <a href="https://jiweidong.github.io" target="_blank">东哥的技术博客</a>！</span></div></div><div class="tag_share"><div class="post-meta__tag-list"><a class="post-meta__tags" href="/tags/Java/">Java</a><a class="post-meta__tags" href="/tags/%E5%AD%98%E5%82%A8/">存储</a><a class="post-meta__tags" href="/tags/JPA/">JPA</a><a class="post-meta__tags" href="/tags/PostgreSQL/">PostgreSQL</a><a class="post-meta__tags" href="/tags/TOAST/">TOAST</a></div><div class="post-share"><div class="social-share" data-image="/img/butterfly-icon.png" data-sites="facebook,x,wechat,weibo,qq"></div><link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/butterfly-extsrc@1.1.6/sharejs/dist/css/share.min.css" media="print" onload="this.media='all'"><script src="https://cdn.jsdelivr.net/npm/butterfly-extsrc@1.1.6/sharejs/dist/js/social-share.min.js" defer></script></div></div><nav class="pagination-post" id="pagination"><a class="pagination-related" href="/2026/12/10/postgresql-logical-replication-slot-publication-deep-dive/" title="【PostgreSQL 深挖】逻辑复制深度解析：publication、slot 与 WAL 堆积的真实边界"><div class="cover" style="background: var(--default-bg-color)"></div><div class="info"><div class="info-1"><div class="info-item-1">上一篇</div><div class="info-item-2">【PostgreSQL 深挖】逻辑复制深度解析：publication、slot 与 WAL 堆积的真实边界</div></div><div class="info-2"><div class="info-item-1">【PostgreSQL 深挖】逻辑复制深度解析前言物理复制（streaming replication）复制的是「页的字节流」，从库是主库的逐字节镜像；逻辑复制复制的是「行的变化」，订阅端可以把数据落到结构不同的表里。 这个差别听起来只是实现细节，实际上决定了三件大事：  大版本升级：物理复制要求主从同版本同架构，逻辑复制可以 15 → 17 平滑切； 拆库&#x2F;合库：逻辑复制可以只订阅部分表，甚至只订阅部分列&#x2F;部分行（PG 15+）； CDC 与异构同步：逻辑解码输出可以喂给 Kafka、ES、数仓。  但代价是：逻辑复制不做 DDL、不做序列、不做大对象，而且一个不消费的 slot 会把 WAL 攒到磁盘爆掉。 这篇文章把这条链路拆开：从 wal_level、output plugin，到 slot 的 restart_lsn 语义，再到 Java 侧自研消费者的代码。  一、物理复制 vs 逻辑复制   维度 物理复制 逻辑复制    传输内容 WAL 页&#x2F;记录（物理块地址） 逻辑行变更（INSERT&#x2F;UPDATE&#x2F;DELETE...</div></div></div></a><a class="pagination-related" href="/2026/12/10/mysql-binlog-row-image-minimal-noblob-full-deep-dive/" title="【MySQL 底层】binlog_row_image 深度解析：MINIMAL、NOBLOB 与 FULL 如何悄悄改变复制与 CDC"><div class="cover" style="background: var(--default-bg-color)"></div><div class="info text-right"><div class="info-1"><div class="info-item-1">下一篇</div><div class="info-item-2">【MySQL 底层】binlog_row_image 深度解析：MINIMAL、NOBLOB 与 FULL 如何悄悄改变复制与 CDC</div></div><div class="info-2"><div class="info-item-1">【MySQL 底层】binlog_row_image 深度解析前言大多数团队对 binlog 的认知停在「ROW 格式比 STATEMENT 安全」这一层，于是把 binlog_format=ROW 当成终点。但 ROW 格式内部还有一个更细的开关：binlog_row_image，它决定了一条 ROW event 里到底携带哪些列。 这个参数默认值是 FULL，所以很多人从没注意过它。可一旦有人为了「省 binlog 空间、省跨机房带宽」把它改成 MINIMAL，事故往往在几周后才浮现：Canal 同步到 Elasticsearch 的文档字段莫名变空、下游缓存被半行数据覆盖、Debezium 抛 NullPointerException、从库回放报 1032 Can&#39;t find record。 这篇文章把 binlog_row_image 拆到底：它写什么、为什么这么写、改了会破坏谁、以及 Java 侧怎么防。  一、先看清楚一条 UPDATE 在 binlog 里长什么样ROW 格式下，一条 UPDATE t SET b=2 WHERE id=1 会写成三个 ev...</div></div></div></a></nav><div class="relatedPosts"><div class="headline"><i class="fas fa-thumbs-up fa-fw"></i><span>相关推荐</span></div><div class="relatedPosts-list"><a class="pagination-related" href="/2026/06/22/spring-data-jpa-comprehensive-guide/" title="Spring Data JPA 实战：从入门到性能优化"><div class="cover" style="background: var(--default-bg-color)"></div><div class="info text-center"><div class="info-1"><div class="info-item-1"><i class="far fa-calendar-alt fa-fw"></i> 2026-06-22</div><div class="info-item-2">Spring Data JPA 实战：从入门到性能优化</div></div><div class="info-2"><div class="info-item-1">Spring Data JPA 实战：从入门到性能优化一、JPA 是什么？为什么还要学 JPA？很多 Java 开发者对 JPA 的印象停留在”慢””黑盒””复杂”上，转而投向 MyBatis 的怀抱。但其实，当你真正理解了 JPA 的设计思想，它在单表操作、关联查询、多租户、审计日志等场景下能极大提升开发效率。 JPA（Java Persistence API）是 Java EE 规范中的持久化标准。Spring Data JPA 是对 JPA 的进一步封装，让你只写接口就能完成数据库操作。 二、快速入门：一个完整的例子2.1 依赖引入123456789&lt;dependency&gt;    &lt;groupId&gt;org.springframework.boot&lt;/groupId&gt;    &lt;artifactId&gt;spring-boot-starter-data-jpa&lt;/artifactId&gt;&lt;/dependency&gt;&lt;dependency&gt;    &lt;groupId&gt;com.mysql&lt;/...</div></div></div></a><a class="pagination-related" href="/2026/11/26/postgresql-mvcc-autovacuum-bloat-deep-dive/" title="【PostgreSQL 深挖】MVCC、VACUUM 与表膨胀治理：从 xmin&#x2F;xmax 到事务 ID 回卷"><div class="cover" style="background: var(--default-bg-color)"></div><div class="info text-center"><div class="info-1"><div class="info-item-1"><i class="far fa-calendar-alt fa-fw"></i> 2026-11-26</div><div class="info-item-2">【PostgreSQL 深挖】MVCC、VACUUM 与表膨胀治理：从 xmin&#x2F;xmax 到事务 ID 回卷</div></div><div class="info-2"><div class="info-item-1">【PostgreSQL 深挖】MVCC、VACUUM 与表膨胀治理前言MySQL 背景的工程师第一次接手 PostgreSQL，最容易产生一种错觉：SQL 差不多、事务差不多、索引也差不多，应该很快就能上手。 然后线上就会出现这些现象：  一张只有 200 万行的表，物理大小 40GB，SELECT count(*) 越来越慢； 磁盘监控天天告警，DELETE 了 80% 的数据，空间一点没释放； 某天凌晨数据库突然只能读不能写，日志里出现 database is not accepting commands to avoid wraparound data loss； pg_stat_activity 里一堆 idle in transaction，autovacuum 明明在跑，死元组却越积越多。  这些问题的根都在同一个地方：PostgreSQL 的 MVCC 是「原地写新版本」，旧版本必须靠 VACUUM 回收。而 MySQL InnoDB 的 MVCC 是「undo 回滚段 + 原地更新」，旧版本由 purge 线程在后台清理。两套机制的运维心智完全不同。 本文从元组结...</div></div></div></a><a class="pagination-related" href="/2026/12/10/postgresql-logical-replication-slot-publication-deep-dive/" title="【PostgreSQL 深挖】逻辑复制深度解析：publication、slot 与 WAL 堆积的真实边界"><div class="cover" style="background: var(--default-bg-color)"></div><div class="info text-center"><div class="info-1"><div class="info-item-1"><i class="far fa-calendar-alt fa-fw"></i> 2026-12-10</div><div class="info-item-2">【PostgreSQL 深挖】逻辑复制深度解析：publication、slot 与 WAL 堆积的真实边界</div></div><div class="info-2"><div class="info-item-1">【PostgreSQL 深挖】逻辑复制深度解析前言物理复制（streaming replication）复制的是「页的字节流」，从库是主库的逐字节镜像；逻辑复制复制的是「行的变化」，订阅端可以把数据落到结构不同的表里。 这个差别听起来只是实现细节，实际上决定了三件大事：  大版本升级：物理复制要求主从同版本同架构，逻辑复制可以 15 → 17 平滑切； 拆库&#x2F;合库：逻辑复制可以只订阅部分表，甚至只订阅部分列&#x2F;部分行（PG 15+）； CDC 与异构同步：逻辑解码输出可以喂给 Kafka、ES、数仓。  但代价是：逻辑复制不做 DDL、不做序列、不做大对象，而且一个不消费的 slot 会把 WAL 攒到磁盘爆掉。 这篇文章把这条链路拆开：从 wal_level、output plugin，到 slot 的 restart_lsn 语义，再到 Java 侧自研消费者的代码。  一、物理复制 vs 逻辑复制   维度 物理复制 逻辑复制    传输内容 WAL 页&#x2F;记录（物理块地址） 逻辑行变更（INSERT&#x2F;UPDATE&#x2F;DELETE...</div></div></div></a><a class="pagination-related" href="/2026/12/07/postgresql-pg-stat-statements-query-attribution-deep-practice/" title="【PostgreSQL 深挖】pg_stat_statements 与查询性能归因：queryid 归一化、快照差分与计划漂移"><div class="cover" style="background: var(--default-bg-color)"></div><div class="info text-center"><div class="info-1"><div class="info-item-1"><i class="far fa-calendar-alt fa-fw"></i> 2026-12-07</div><div class="info-item-2">【PostgreSQL 深挖】pg_stat_statements 与查询性能归因：queryid 归一化、快照差分与计划漂移</div></div><div class="info-2"><div class="info-item-1">【PostgreSQL 深挖】pg_stat_statements 与查询性能归因前言PostgreSQL 的性能排查有一个绕不开的扩展：pg_stat_statements。几乎每篇 PG 调优文章都会写一句 CREATE EXTENSION pg_stat_statements; 然后 ORDER BY total_exec_time DESC LIMIT 10。 但真正上线之后你会发现，这个视图有几个非常容易踩的坑：  排第一的永远是 COMMIT，排第二的是 BEGIN； 一个慢查询被拆成了 5 个 queryid，因为 IN 列表长度不同； 明明周末跑批很慢，但 total_exec_time 排名里找不到它，因为它一天只跑一次； 加完索引后 mean_exec_time 降了，但业务变慢，因为 calls 涨了 10 倍； 视图里有个 queryid 突然消失，因为 pg_stat_statements.max 满了被淘汰。  这篇文章讲清楚 pg_stat_statements 的数据模型、归一化规则、差分采集方法与计划漂移识别，并给出 Java 侧的采集实现。  ...</div></div></div></a><a class="pagination-related" href="/2026/10/28/kafka-log-segment-sparse-index-deep-dive/" title="【Kafka 底层】日志段、稀疏索引与零拷贝读取深度解析：一条消息是怎么被存下来又找回去的"><div class="cover" style="background: var(--default-bg-color)"></div><div class="info text-center"><div class="info-1"><div class="info-item-1"><i class="far fa-calendar-alt fa-fw"></i> 2026-10-28</div><div class="info-item-2">【Kafka 底层】日志段、稀疏索引与零拷贝读取深度解析：一条消息是怎么被存下来又找回去的</div></div><div class="info-2"><div class="info-item-1">【Kafka 底层】日志段、稀疏索引与零拷贝读取深度解析前言Kafka 经常被描述成「用磁盘扛住百万级吞吐」的系统。第一次听到这个说法的人都会疑惑：磁盘不是最慢的吗？为什么用磁盘的 Kafka 能比很多内存队列还快？ 答案藏在三个设计里：  顺序写——把随机写变成 append，磁盘顺序写可以接近内存带宽； 稀疏索引 + 二分查找——用极小的索引文件把「找一条消息」从 O(n) 降到「二分 + 一次顺序扫」； 零拷贝——读消息时数据从 PageCache 直接进网卡，不经过 JVM 堆。  这篇文章从文件布局开始，一路讲到 LogSegment#translateOffset 的源码，把「存」和「取」两条链路都拆开。面试问「Kafka 为什么快」，只答「顺序写 + 零拷贝」是背诵；能讲到索引的稀疏粒度和 transferTo 的边界条件，才是真懂。 一、磁盘上的真实布局一个 topic 的一个 partition，在 broker 上就是一个目录： 123456789/kafka-logs/order-topic-0/├── 00000000000000000000.log   ...</div></div></div></a><a class="pagination-related" href="/2026/12/03/postgresql-index-types-gin-gist-brin-deep-dive/" title="【PostgreSQL 深挖】索引类型选型全解析：B-tree、GIN、GiST、BRIN 与部分&#x2F;表达式索引的 Java 落地"><div class="cover" style="background: var(--default-bg-color)"></div><div class="info text-center"><div class="info-1"><div class="info-item-1"><i class="far fa-calendar-alt fa-fw"></i> 2026-12-03</div><div class="info-item-2">【PostgreSQL 深挖】索引类型选型全解析：B-tree、GIN、GiST、BRIN 与部分&#x2F;表达式索引的 Java 落地</div></div><div class="info-2"><div class="info-item-1">【PostgreSQL 深挖】索引类型选型全解析：B-tree、GIN、GiST、BRIN 与部分&#x2F;表达式索引的 Java 落地前言MySQL 的索引世界基本围绕 B+ 树展开，而 PostgreSQL 把索引做成了可插拔的访问方法（Access Method）：B-tree 只是其中一种，此外还有 Hash、GIN、GiST、BRIN、SP-GiST。选错索引类型，轻则慢查询，重则写入放大十倍。 这篇文章解决三个问题：  五种索引各自适合什么数据与什么查询； 部分索引、表达式索引、INCLUDE 覆盖索引怎么用； Java（JPA &#x2F; MyBatis &#x2F; Flyway）落地时有哪些坑。  站内已有 postgresql-mvcc-autovacuum-bloat-deep-dive（MVCC 与膨胀）和 postgresql-performance-ha（高可用），本文专攻索引层，不重复。 一、五种索引访问方法对比   类型 结构 支持操作符 选择性 写入代价 典型场景    B-tree 平衡多路树 = &lt; &gt; BETWEEN IN、...</div></div></div></a></div></div></div><div class="aside-content" id="aside-content"><div class="card-widget card-info text-center"><div class="avatar-img"><img src="/img/butterfly-icon.png" onerror="this.onerror=null;this.src='/img/friend_404.gif'" alt="avatar"/></div><div class="author-info-name">东哥</div><div class="author-info-description">Java、SpringBoot、后端技术分享</div><div class="site-data"><a href="/archives/"><div class="headline">文章</div><div class="length-num">1052</div></a><a href="/tags/"><div class="headline">标签</div><div class="length-num">1138</div></a><a href="/categories/"><div class="headline">分类</div><div class="length-num">259</div></a></div><a id="card-info-btn" target="_blank" rel="noopener" href="https://github.com/jiweidong"><i class="fab fa-github"></i><span>关注我</span></a><div class="card-info-social-icons"><a class="social-icon" href="https://github.com/jiweidong" target="_blank" title="GitHub"><i class="fab fa-github" style="color: #24292e;"></i></a></div></div><div class="card-widget card-announcement"><div class="item-headline"><i class="fas fa-bullhorn fa-shake"></i><span>公告</span></div><div class="announcement_content">欢迎来到我的博客！分享技术和生活。</div></div><div class="sticky_layout"><div class="card-widget" id="card-toc"><div class="item-headline"><i class="fas fa-stream"></i><span>目录</span><span class="toc-percentage"></span></div><div class="toc-content"><ol class="toc"><li class="toc-item toc-level-1"><a class="toc-link" href="#%E3%80%90PostgreSQL-%E6%B7%B1%E6%8C%96%E3%80%91TOAST-%E8%A1%8C%E5%A4%96%E5%AD%98%E5%82%A8%E6%B7%B1%E5%BA%A6%E8%A7%A3%E6%9E%90"><span class="toc-number">1.</span> <span class="toc-text">【PostgreSQL 深挖】TOAST 行外存储深度解析</span></a><ol class="toc-child"><li class="toc-item toc-level-2"><a class="toc-link" href="#%E5%89%8D%E8%A8%80"><span class="toc-number">1.1.</span> <span class="toc-text">前言</span></a></li><li class="toc-item toc-level-2"><a class="toc-link" href="#%E4%B8%80%E3%80%81%E9%97%AE%E9%A2%98%E7%9A%84%E8%B5%B7%E7%82%B9%EF%BC%9A%E5%85%83%E7%BB%84%E4%B8%8D%E8%83%BD%E8%B7%A8%E9%A1%B5"><span class="toc-number">1.2.</span> <span class="toc-text">一、问题的起点：元组不能跨页</span></a></li><li class="toc-item toc-level-2"><a class="toc-link" href="#%E4%BA%8C%E3%80%81%E8%A7%A6%E5%8F%91%E6%9D%A1%E4%BB%B6%EF%BC%9A2KB-%E4%B8%8E-2KB"><span class="toc-number">1.3.</span> <span class="toc-text">二、触发条件：2KB 与 2KB</span></a></li><li class="toc-item toc-level-2"><a class="toc-link" href="#%E4%B8%89%E3%80%81%E5%9B%9B%E7%A7%8D%E5%AD%98%E5%82%A8%E7%AD%96%E7%95%A5%EF%BC%9A%E4%BB%80%E4%B9%88%E6%97%B6%E5%80%99%E5%8E%8B%E3%80%81%E4%BB%80%E4%B9%88%E6%97%B6%E5%80%99%E6%90%AC"><span class="toc-number">1.4.</span> <span class="toc-text">三、四种存储策略：什么时候压、什么时候搬</span></a></li><li class="toc-item toc-level-2"><a class="toc-link" href="#%E5%9B%9B%E3%80%81TOAST-%E8%A1%A8%E9%95%BF%E4%BB%80%E4%B9%88%E6%A0%B7"><span class="toc-number">1.5.</span> <span class="toc-text">四、TOAST 表长什么样</span></a></li><li class="toc-item toc-level-2"><a class="toc-link" href="#%E4%BA%94%E3%80%81%E5%8E%8B%E7%BC%A9%EF%BC%9Apglz-%E8%BF%98%E6%98%AF-lz4"><span class="toc-number">1.6.</span> <span class="toc-text">五、压缩：pglz 还是 lz4</span></a></li><li class="toc-item toc-level-2"><a class="toc-link" href="#%E5%85%AD%E3%80%81%E4%BA%94%E7%B1%BB%E7%9C%9F%E5%AE%9E%E7%97%87%E7%8A%B6%E4%B8%8E%E5%BD%92%E5%9B%A0"><span class="toc-number">1.7.</span> <span class="toc-text">六、五类真实症状与归因</span></a><ol class="toc-child"><li class="toc-item toc-level-3"><a class="toc-link" href="#%E7%97%87%E7%8A%B6-1%EF%BC%9ASELECT-%E6%85%A2%EF%BC%8C%E4%BD%86-SELECT-id-title-%E5%BE%88%E5%BF%AB"><span class="toc-number">1.7.1.</span> <span class="toc-text">症状 1：SELECT * 慢，但 SELECT id, title 很快</span></a></li><li class="toc-item toc-level-3"><a class="toc-link" href="#%E7%97%87%E7%8A%B6-2%EF%BC%9A%E8%A1%A8%E5%8F%AA%E6%9C%89-200MB%EF%BC%8C%E7%A3%81%E7%9B%98%E5%8D%A0%E4%BA%86-12GB"><span class="toc-number">1.7.2.</span> <span class="toc-text">症状 2：表只有 200MB，磁盘占了 12GB</span></a></li><li class="toc-item toc-level-3"><a class="toc-link" href="#%E7%97%87%E7%8A%B6-3%EF%BC%9A%E6%9B%B4%E6%96%B0%E4%B8%80%E4%B8%AA%E5%B0%8F%E5%AD%97%E6%AE%B5%EF%BC%8C%E5%8D%B4%E4%BA%A7%E7%94%9F%E5%B7%A8%E5%A4%A7%E5%86%99%E6%94%BE%E5%A4%A7"><span class="toc-number">1.7.3.</span> <span class="toc-text">症状 3：更新一个小字段，却产生巨大写放大</span></a></li><li class="toc-item toc-level-3"><a class="toc-link" href="#%E7%97%87%E7%8A%B6-4%EF%BC%9AVACUUM-%E8%BF%BD%E4%B8%8D%E4%B8%8A%EF%BC%8CTOAST-%E8%A1%A8%E8%86%A8%E8%83%80"><span class="toc-number">1.7.4.</span> <span class="toc-text">症状 4：VACUUM 追不上，TOAST 表膨胀</span></a></li><li class="toc-item toc-level-3"><a class="toc-link" href="#%E7%97%87%E7%8A%B6-5%EF%BC%9A%E9%80%BB%E8%BE%91%E5%A4%8D%E5%88%B6-CDC-%E4%BC%A0%E8%BE%93%E9%87%8F%E7%88%86%E7%82%B8"><span class="toc-number">1.7.5.</span> <span class="toc-text">症状 5：逻辑复制&#x2F;CDC 传输量爆炸</span></a></li></ol></li><li class="toc-item toc-level-2"><a class="toc-link" href="#%E4%B8%83%E3%80%81%E7%B4%A2%E5%BC%95%E4%B8%8E-TOAST-%E7%9A%84%E5%85%B3%E7%B3%BB"><span class="toc-number">1.8.</span> <span class="toc-text">七、索引与 TOAST 的关系</span></a></li><li class="toc-item toc-level-2"><a class="toc-link" href="#%E5%85%AB%E3%80%81Java-JPA-%E4%BE%A7%E8%90%BD%E5%9C%B0"><span class="toc-number">1.9.</span> <span class="toc-text">八、Java &#x2F; JPA 侧落地</span></a><ol class="toc-child"><li class="toc-item toc-level-3"><a class="toc-link" href="#1-Basic-fetch-LAZY-%E5%AF%B9%E5%9F%BA%E6%9C%AC%E7%B1%BB%E5%9E%8B%E6%97%A0%E6%95%88"><span class="toc-number">1.9.1.</span> <span class="toc-text">1. @Basic(fetch &#x3D; LAZY) 对基本类型无效</span></a></li><li class="toc-item toc-level-3"><a class="toc-link" href="#2-%E6%9C%80%E5%8F%AF%E9%9D%A0%E7%9A%84%E5%81%9A%E6%B3%95%EF%BC%9A%E6%8A%95%E5%BD%B1-DTO%EF%BC%8C%E4%B8%8D%E8%A6%81%E6%9F%A5%E5%AE%9E%E4%BD%93"><span class="toc-number">1.9.2.</span> <span class="toc-text">2. 最可靠的做法：投影 &#x2F; DTO，不要查实体</span></a></li><li class="toc-item toc-level-3"><a class="toc-link" href="#3-%E9%9C%80%E8%A6%81%E8%AF%BB%E5%A4%A7%E5%AD%97%E6%AE%B5%E6%97%B6%EF%BC%8C%E7%94%A8%E6%B5%81%E5%BC%8F-%E5%88%86%E6%AE%B5"><span class="toc-number">1.9.3.</span> <span class="toc-text">3. 需要读大字段时，用流式&#x2F;分段</span></a></li><li class="toc-item toc-level-3"><a class="toc-link" href="#4-%E9%AB%98%E9%A2%91%E5%B0%8F%E5%AD%97%E6%AE%B5%E6%9B%B4%E6%96%B0%EF%BC%8C%E5%BF%85%E9%A1%BB%E6%8B%86%E8%A1%A8"><span class="toc-number">1.9.4.</span> <span class="toc-text">4. 高频小字段更新，必须拆表</span></a></li><li class="toc-item toc-level-3"><a class="toc-link" href="#5-%E7%9B%91%E6%8E%A7%EF%BC%9A%E6%8A%8A-TOAST-%E5%A4%A7%E5%B0%8F%E5%81%9A%E8%BF%9B%E6%8C%87%E6%A0%87"><span class="toc-number">1.9.5.</span> <span class="toc-text">5. 监控：把 TOAST 大小做进指标</span></a></li></ol></li><li class="toc-item toc-level-2"><a class="toc-link" href="#%E4%B9%9D%E3%80%81%E4%B8%8E-MySQL-%E8%A1%8C%E6%BA%A2%E5%87%BA%E5%AF%B9%E6%AF%94"><span class="toc-number">1.10.</span> <span class="toc-text">九、与 MySQL 行溢出对比</span></a></li><li class="toc-item toc-level-2"><a class="toc-link" href="#%E5%8D%81%E3%80%81%E8%B8%A9%E5%9D%91%E6%B8%85%E5%8D%95"><span class="toc-number">1.11.</span> <span class="toc-text">十、踩坑清单</span></a></li><li class="toc-item toc-level-2"><a class="toc-link" href="#%E5%8D%81%E4%B8%80%E3%80%81%E9%9D%A2%E8%AF%95%E8%BF%BD%E9%97%AE"><span class="toc-number">1.12.</span> <span class="toc-text">十一、面试追问</span></a></li><li class="toc-item toc-level-2"><a class="toc-link" href="#%E5%B0%8F%E7%BB%93"><span class="toc-number">1.13.</span> <span class="toc-text">小结</span></a></li></ol></li></ol></div></div><div class="card-widget card-recent-post"><div class="item-headline"><i class="fas fa-history"></i><span>最新文章</span></div><div class="aside-list"><div class="aside-list-item no-cover"><div class="content"><a class="title" href="/2026/12/10/llm-prompt-optimization-dspy-mipro-deep-dive/" title="【AI 工程化】Prompt 自动优化深度解析：DSPy、MIPRO 与 TextGrad 的能力边界和 Java 落地">【AI 工程化】Prompt 自动优化深度解析：DSPy、MIPRO 与 TextGrad 的能力边界和 Java 落地</a><time datetime="2026-12-10T00:20:00.000Z" title="发表于 2026-12-10 08:20:00">2026-12-10</time></div></div><div class="aside-list-item no-cover"><div class="content"><a class="title" href="/2026/12/10/java-llm-request-coalescing-singleflight-deep-practice/" title="【Java AI】LLM 请求合并（Single-Flight）深度实战：同一 Prompt 并发 200 次，只打一次上游">【Java AI】LLM 请求合并（Single-Flight）深度实战：同一 Prompt 并发 200 次，只打一次上游</a><time datetime="2026-12-10T00:15:00.000Z" title="发表于 2026-12-10 08:15:00">2026-12-10</time></div></div><div class="aside-list-item no-cover"><div class="content"><a class="title" href="/2026/12/10/postgresql-logical-replication-slot-publication-deep-dive/" title="【PostgreSQL 深挖】逻辑复制深度解析：publication、slot 与 WAL 堆积的真实边界">【PostgreSQL 深挖】逻辑复制深度解析：publication、slot 与 WAL 堆积的真实边界</a><time datetime="2026-12-10T00:10:00.000Z" title="发表于 2026-12-10 08:10:00">2026-12-10</time></div></div><div class="aside-list-item no-cover"><div class="content"><a class="title" href="/2026/12/10/postgresql-toast-out-of-line-storage-deep-dive/" title="【PostgreSQL 深挖】TOAST 行外存储深度解析：一行 1MB 的 JSON 为什么没把 8KB 的页撑爆">【PostgreSQL 深挖】TOAST 行外存储深度解析：一行 1MB 的 JSON 为什么没把 8KB 的页撑爆</a><time datetime="2026-12-10T00:05:00.000Z" title="发表于 2026-12-10 08:05:00">2026-12-10</time></div></div><div class="aside-list-item no-cover"><div class="content"><a class="title" href="/2026/12/10/mysql-binlog-row-image-minimal-noblob-full-deep-dive/" title="【MySQL 底层】binlog_row_image 深度解析：MINIMAL、NOBLOB 与 FULL 如何悄悄改变复制与 CDC">【MySQL 底层】binlog_row_image 深度解析：MINIMAL、NOBLOB 与 FULL 如何悄悄改变复制与 CDC</a><time datetime="2026-12-10T00:00:00.000Z" title="发表于 2026-12-10 08:00:00">2026-12-10</time></div></div></div></div></div></div></main><footer id="footer"><div class="footer-other"><div class="footer-copyright"><span class="copyright">&copy;&nbsp;2025 - 2026 By 东哥</span></div><div class="footer_custom_text"><div style="line-height: 1.8;">
+  <span>❤️ 分享Java、SpringBoot、后端技术</span><br>
+  <span><a href="https://github.com/jiweidong/" target="_blank" rel="noopener">京ICP备2026000001号</a></span><br>
+  <span><a href="https://github.com/jiweidong" target="_blank" rel="noopener">GitHub</a> | 
+  <a href="/sitemap.xml" target="_blank">站点地图</a></span>
+</div>
+</div></div></footer></div><div id="rightside"><div id="rightside-config-hide"><button id="readmode" type="button" title="阅读模式"><i class="fas fa-book-open"></i></button><button id="darkmode" type="button" title="日间和夜间模式切换"><i class="fas fa-adjust"></i></button><button id="hide-aside-btn" type="button" title="单栏和双栏切换"><i class="fas fa-arrows-alt-h"></i></button></div><div id="rightside-config-show"><button id="rightside-config" type="button" title="设置"><i class="fas fa-cog fa-spin"></i></button><button class="close" id="mobile-toc-button" type="button" title="目录"><i class="fas fa-list-ul"></i></button><button id="go-up" type="button" title="回到顶部"><span class="scroll-percent"></span><i class="fas fa-arrow-up"></i></button></div></div><div><script src="/js/utils.js?v=5.6.1"></script><script src="/js/main.js?v=5.6.1"></script><div class="js-pjax"></div><script async data-pjax src="//busuanzi.ibruce.info/busuanzi/2.3/busuanzi.pure.mini.js"></script></div></body></html>

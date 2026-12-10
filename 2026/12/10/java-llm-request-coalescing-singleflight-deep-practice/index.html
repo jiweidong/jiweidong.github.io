@@ -1,0 +1,388 @@
+<!DOCTYPE html><html lang="zh-CN" data-theme="light"><head><meta charset="UTF-8"><meta http-equiv="X-UA-Compatible" content="IE=edge"><meta name="viewport" content="width=device-width, initial-scale=1.0,viewport-fit=cover"><title>【Java AI】LLM 请求合并（Single-Flight）深度实战：同一 Prompt 并发 200 次，只打一次上游 | 东哥的技术博客</title><meta name="author" content="东哥"><meta name="copyright" content="东哥"><meta name="format-detection" content="telephone=no"><meta name="theme-color" content="#ffffff"><meta name="description" content="【Java AI】LLM 请求合并（Single-Flight）深度实战前言先看一个真实账单。 某电商的「商品卖点总结」接口，首页一次渲染会请求 40 个商品的总结，而首页 QPS 峰值 300。同一时刻，同一个商品的总结请求会被不同用户、不同实例重复打到 LLM 上——因为缓存还没写回。 结果：单商品总结的 LLM 调用量是理论值的 18 倍，月账单 4700 美元，其中约 4200 美元是重复">
+<meta property="og:type" content="article">
+<meta property="og:title" content="【Java AI】LLM 请求合并（Single-Flight）深度实战：同一 Prompt 并发 200 次，只打一次上游">
+<meta property="og:url" content="https://jiweidong.github.io/2026/12/10/java-llm-request-coalescing-singleflight-deep-practice/index.html">
+<meta property="og:site_name" content="东哥的技术博客">
+<meta property="og:description" content="【Java AI】LLM 请求合并（Single-Flight）深度实战前言先看一个真实账单。 某电商的「商品卖点总结」接口，首页一次渲染会请求 40 个商品的总结，而首页 QPS 峰值 300。同一时刻，同一个商品的总结请求会被不同用户、不同实例重复打到 LLM 上——因为缓存还没写回。 结果：单商品总结的 LLM 调用量是理论值的 18 倍，月账单 4700 美元，其中约 4200 美元是重复">
+<meta property="og:locale" content="zh_CN">
+<meta property="og:image" content="https://jiweidong.github.io/img/butterfly-icon.png">
+<meta property="article:published_time" content="2026-12-10T00:15:00.000Z">
+<meta property="article:modified_time" content="2026-12-10T00:05:17.657Z">
+<meta property="article:author" content="东哥">
+<meta property="article:tag" content="AI">
+<meta property="article:tag" content="Java">
+<meta property="article:tag" content="Spring AI">
+<meta property="article:tag" content="缓存">
+<meta property="article:tag" content="虚拟线程">
+<meta name="twitter:card" content="summary">
+<meta name="twitter:image" content="https://jiweidong.github.io/img/butterfly-icon.png"><script type="application/ld+json">{
+  "@context": "https://schema.org",
+  "@type": "BlogPosting",
+  "headline": "【Java AI】LLM 请求合并（Single-Flight）深度实战：同一 Prompt 并发 200 次，只打一次上游",
+  "url": "https://jiweidong.github.io/2026/12/10/java-llm-request-coalescing-singleflight-deep-practice/",
+  "image": "https://jiweidong.github.io/img/butterfly-icon.png",
+  "datePublished": "2026-12-10T00:15:00.000Z",
+  "dateModified": "2026-12-10T00:05:17.657Z",
+  "author": [
+    {
+      "@type": "Person",
+      "name": "东哥",
+      "url": "https://jiweidong.github.io"
+    }
+  ]
+}</script><link rel="shortcut icon" href="/img/favicon.png"><link rel="canonical" href="https://jiweidong.github.io/2026/12/10/java-llm-request-coalescing-singleflight-deep-practice/index.html"><link rel="preconnect" href="//cdn.jsdelivr.net"/><link rel="preconnect" href="//busuanzi.ibruce.info"/><link rel="stylesheet" href="/css/index.css?v=5.6.1"><link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/@fortawesome/fontawesome-free@7.3.1/css/all.min.css"><script>
+    (() => {
+      
+    const saveToLocal = {
+      set: (key, value, ttl) => {
+        const data = { value }
+
+        if (ttl != null) {
+          data.expiry = Date.now() + ttl * 86400000
+        }
+
+        localStorage.setItem(key, JSON.stringify(data))
+      },
+      get: key => {
+        const itemStr = localStorage.getItem(key)
+        if (!itemStr) return
+
+        try {
+          const data = JSON.parse(itemStr)
+
+          if (data.expiry && Date.now() > data.expiry) {
+            localStorage.removeItem(key)
+            return
+          }
+
+          return data.value
+        } catch {
+          localStorage.removeItem(key)
+        }
+      }
+    }
+
+    const scriptCache = new Map()
+    const cssCache = new Map()
+    window.btf = {
+      saveToLocal,
+      getScript: (url, attr = {}) => {
+        if (scriptCache.has(url)) {
+          return scriptCache.get(url)
+        }
+
+        const promise = new Promise((resolve, reject) => {
+          const script = document.createElement('script')
+
+          script.src = url
+          script.async = true
+
+          for (const key in attr) {
+            script.setAttribute(key, attr[key])
+          }
+
+          script.onload = resolve
+          script.onerror = reject
+
+          document.head.appendChild(script)
+        })
+
+        scriptCache.set(url, promise)
+
+        return promise
+      },
+      getCSS: (url, id) => {
+        if (cssCache.has(url)) {
+          return cssCache.get(url)
+        }
+
+        const promise = new Promise((resolve, reject) => {
+          const link = document.createElement('link')
+
+          link.rel = 'stylesheet'
+          link.href = url
+
+          if (id) {
+            link.id = id
+          }
+
+          link.onload = resolve
+          link.onerror = reject
+
+          document.head.appendChild(link)
+        })
+
+        cssCache.set(url, promise)
+
+        return promise
+      },
+      addGlobalFn: (key, fn, name = false, parent = window) => {
+        if (!false && key.startsWith('pjax')) return
+        const globalFn = parent.globalFn || {}
+        globalFn[key] = globalFn[key] || {}
+        globalFn[key][name || Object.keys(globalFn[key]).length] = fn
+        parent.globalFn = globalFn
+      }
+    }
+  
+      
+      const metaThemeColor = document.querySelector('meta[name="theme-color"]')
+      const activateDarkMode = () => {
+        document.documentElement.dataset.theme = 'dark'
+        if (metaThemeColor !== null) {
+          metaThemeColor.setAttribute('content', '#0d0d0d')
+        }
+      }
+      const activateLightMode = () => {
+        document.documentElement.dataset.theme = 'light'
+        if (metaThemeColor !== null) {
+          metaThemeColor.setAttribute('content', '#ffffff')
+        }
+      }
+
+      btf.activateDarkMode = activateDarkMode
+      btf.activateLightMode = activateLightMode
+
+      const theme = saveToLocal.get('theme')
+    
+          theme === 'dark' ? activateDarkMode() : theme === 'light' ? activateLightMode() : null
+        
+      
+      const asideStatus = saveToLocal.get('aside-status')
+      if (asideStatus !== undefined) {
+        document.documentElement.classList.toggle('hide-aside', asideStatus === 'hide')
+      }
+    
+      
+    const detectApple = () => {
+      if (/iPad|iPhone|iPod|Macintosh/.test(navigator.userAgent)) {
+        document.documentElement.classList.add('apple')
+      }
+    }
+    detectApple()
+  
+    })()
+  </script><script>const GLOBAL_CONFIG = {
+  root: '/',
+  algolia: undefined,
+  localSearch: undefined,
+  translate: undefined,
+  highlight: {"plugin":"highlight.js","highlightCopy":true,"highlightLang":true,"highlightHeightLimit":false,"highlightFullpage":false,"highlightMacStyle":false},
+  copy: {
+    success: '复制成功',
+    error: '复制失败',
+    noSupport: '浏览器不支持'
+  },
+  relativeDate: {
+    homepage: false,
+    post: false
+  },
+  runtime: '',
+  dateSuffix: {
+    just: '刚刚',
+    min: '分钟前',
+    hour: '小时前',
+    day: '天前',
+    month: '个月前'
+  },
+  copyright: undefined,
+  lightbox: 'null',
+  Snackbar: undefined,
+  infinitegrid: {
+    js: 'https://cdn.jsdelivr.net/npm/@egjs/infinitegrid@4.13.0/dist/infinitegrid.min.js',
+    buttonText: '加载更多'
+  },
+  isPhotoFigcaption: false,
+  islazyloadPlugin: false,
+  isAnchor: false,
+  percent: {
+    toc: true,
+    rightside: false,
+  },
+  autoDarkmode: false
+}</script><script id="config-diff">var GLOBAL_CONFIG_SITE = {
+  title: '【Java AI】LLM 请求合并（Single-Flight）深度实战：同一 Prompt 并发 200 次，只打一次上游',
+  isHighlightShrink: false,
+  isToc: true,
+  pageType: 'post'
+}</script><link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/font-awesome/6.0.0-beta3/css/all.min.css"><meta name="generator" content="Hexo 8.1.2"></head><body><div id="sidebar"><div id="menu-mask"></div><div id="sidebar-menus"><div class="avatar-img text-center"><img src="/img/butterfly-icon.png" onerror="this.onerror=null;this.src='/img/friend_404.gif'" alt="avatar"/></div><div class="site-data text-center"><a href="/archives/"><div class="headline">文章</div><div class="length-num">1052</div></a><a href="/tags/"><div class="headline">标签</div><div class="length-num">1138</div></a><a href="/categories/"><div class="headline">分类</div><div class="length-num">259</div></a></div><div class="menus_items"><div class="menus_item"><a class="site-page" href="/"><i class="fa-fw fas fa-home"></i><span> 首页</span></a></div><div class="menus_item"><a class="site-page" href="/archives/"><i class="fa-fw fas fa-archive"></i><span> 归档</span></a></div><div class="menus_item"><a class="site-page" href="/categories/"><i class="fa-fw fas fa-folder-open"></i><span> 分类</span></a></div><div class="menus_item"><a class="site-page" href="/tags/"><i class="fa-fw fas fa-tags"></i><span> 标签</span></a></div><div class="menus_item"><a class="site-page" href="/about/"><i class="fa-fw fas fa-heart"></i><span> 关于</span></a></div></div></div></div><div class="post" id="body-wrap"><header class="post-bg" id="page-header"><nav id="nav"><span id="blog-info"><a class="nav-site-title" href="/"><span class="site-name">东哥的技术博客</span></a><a class="nav-page-title" href="/"><span class="site-name">【Java AI】LLM 请求合并（Single-Flight）深度实战：同一 Prompt 并发 200 次，只打一次上游</span><span class="site-name"><i class="fa-solid fa-circle-arrow-left"></i><span>  返回首页</span></span></a></span><div id="menus"><div class="menus_items"><div class="menus_item"><a class="site-page" href="/"><i class="fa-fw fas fa-home"></i><span> 首页</span></a></div><div class="menus_item"><a class="site-page" href="/archives/"><i class="fa-fw fas fa-archive"></i><span> 归档</span></a></div><div class="menus_item"><a class="site-page" href="/categories/"><i class="fa-fw fas fa-folder-open"></i><span> 分类</span></a></div><div class="menus_item"><a class="site-page" href="/tags/"><i class="fa-fw fas fa-tags"></i><span> 标签</span></a></div><div class="menus_item"><a class="site-page" href="/about/"><i class="fa-fw fas fa-heart"></i><span> 关于</span></a></div></div><div id="toggle-menu"><span class="site-page"><i class="fas fa-bars fa-fw"></i></span></div></div></nav><div id="post-info"><h1 class="post-title">【Java AI】LLM 请求合并（Single-Flight）深度实战：同一 Prompt 并发 200 次，只打一次上游</h1><div id="post-meta"><div class="meta-firstline"><span class="post-meta-date"><i class="far fa-calendar-alt fa-fw post-meta-icon"></i><span class="post-meta-label">发表于</span><time class="post-meta-date-created" datetime="2026-12-10T00:15:00.000Z" title="发表于 2026-12-10 08:15:00">2026-12-10</time><span class="post-meta-separator">|</span><i class="fas fa-history fa-fw post-meta-icon"></i><span class="post-meta-label">更新于</span><time class="post-meta-date-updated" datetime="2026-12-10T00:05:17.657Z" title="更新于 2026-12-10 08:05:17">2026-12-10</time></span><span class="post-meta-categories"><span class="post-meta-separator">|</span><i class="fas fa-inbox fa-fw post-meta-icon"></i><a class="post-meta-categories" href="/categories/AI-%E5%B7%A5%E7%A8%8B/">AI 工程</a></span></div><div class="meta-secondline"><span class="post-meta-separator">|</span><span class="post-meta-pv-cv" id="" data-flag-title=""><i class="far fa-eye fa-fw post-meta-icon"></i><span class="post-meta-label">浏览量:</span><span id="busuanzi_value_page_pv"><i class="fa-solid fa-spinner fa-spin"></i></span></span></div></div></div></header><main class="layout" id="content-inner"><div id="post"><article class="container post-content" id="article-container"><h1 id="【Java-AI】LLM-请求合并（Single-Flight）深度实战"><a href="#【Java-AI】LLM-请求合并（Single-Flight）深度实战" class="headerlink" title="【Java AI】LLM 请求合并（Single-Flight）深度实战"></a>【Java AI】LLM 请求合并（Single-Flight）深度实战</h1><h2 id="前言"><a href="#前言" class="headerlink" title="前言"></a>前言</h2><p>先看一个真实账单。</p>
+<p>某电商的「商品卖点总结」接口，首页一次渲染会请求 40 个商品的总结，而首页 QPS 峰值 300。同一时刻，同一个商品的总结请求会被不同用户、不同实例重复打到 LLM 上——因为缓存还没写回。</p>
+<p>结果：单商品总结的 LLM 调用量是理论值的 <strong>18 倍</strong>，月账单 4700 美元，其中约 4200 美元是重复计算。</p>
+<p>这不是缓存没做好，而是缓存有一个天然的窗口期：<strong>第一次请求还没返回时，缓存里什么都没有</strong>。这个窗口期在高并发下会被放大成「缓存击穿」，在 LLM 场景里比在数据库场景里贵得多——数据库一次击穿是一个查询，LLM 一次击穿是一次几万 token 的生成。</p>
+<p>解法是 <strong>single-flight &#x2F; 请求合并</strong>：同一个 key 的并发请求，只有一个真正打到上游，其余全部挂在这个请求的结果上。</p>
+<p>听起来简单，但落到 LLM 上有一堆坑：流式怎么共享、失败怎么传播、超时怎么算、租户怎么隔离。这篇文章把工程实现拆完。</p>
+<hr>
+<h2 id="一、先定位：单飞在缓存体系里的位置"><a href="#一、先定位：单飞在缓存体系里的位置" class="headerlink" title="一、先定位：单飞在缓存体系里的位置"></a>一、先定位：单飞在缓存体系里的位置</h2><p>LLM 侧的四层防线，职责完全不同：</p>
+<table>
+<thead>
+<tr>
+<th>层</th>
+<th>机制</th>
+<th>命中条件</th>
+<th>典型命中率</th>
+<th>省的是</th>
+</tr>
+</thead>
+<tbody><tr>
+<td>L1 精确缓存</td>
+<td>请求指纹完全一致（含 prompt 版本、模型、参数）</td>
+<td>完全相同</td>
+<td>20~40%</td>
+<td>重复调用</td>
+</tr>
+<tr>
+<td>L2 语义缓存</td>
+<td>向量相似度 &gt; 阈值</td>
+<td>语义近似</td>
+<td>5~20%</td>
+<td>近似调用</td>
+</tr>
+<tr>
+<td>L3 单飞合并</td>
+<td>同一 key <strong>正在飞行中</strong></td>
+<td>时间窗口内并发</td>
+<td>高并发时 30~70%</td>
+<td>并发重复</td>
+</tr>
+<tr>
+<td>L4 降级</td>
+<td>缓存空 + 上游超时 → 兜底内容</td>
+<td>—</td>
+<td>—</td>
+<td>可用性</td>
+</tr>
+</tbody></table>
+<p>关键区别：<strong>L1&#x2F;L2 是「时间维度的复用」，L3 是「并发维度的复用」。</strong> 语义缓存做得再好，也治不了「冷启动那一秒 200 个并发」。</p>
+<p>所以单飞不是缓存的替代，是缓存的<strong>前置</strong>：先合并并发，合并后的结果再写缓存。</p>
+<hr>
+<h2 id="二、原理：ConcurrentHashMap-CompletableFuture"><a href="#二、原理：ConcurrentHashMap-CompletableFuture" class="headerlink" title="二、原理：ConcurrentHashMap + CompletableFuture"></a>二、原理：<code>ConcurrentHashMap</code> + <code>CompletableFuture</code></h2><p>最小实现只有十几行：</p>
+<figure class="highlight java"><table><tr><td class="gutter"><pre><span class="line">1</span><br><span class="line">2</span><br><span class="line">3</span><br><span class="line">4</span><br><span class="line">5</span><br><span class="line">6</span><br><span class="line">7</span><br><span class="line">8</span><br><span class="line">9</span><br><span class="line">10</span><br><span class="line">11</span><br><span class="line">12</span><br><span class="line">13</span><br><span class="line">14</span><br><span class="line">15</span><br><span class="line">16</span><br><span class="line">17</span><br><span class="line">18</span><br><span class="line">19</span><br><span class="line">20</span><br><span class="line">21</span><br></pre></td><td class="code"><pre><span class="line"><span class="keyword">public</span> <span class="keyword">final</span> <span class="keyword">class</span> <span class="title class_">SimpleSingleFlight</span>&lt;K, V&gt; &#123;</span><br><span class="line">    <span class="keyword">private</span> <span class="keyword">final</span> ConcurrentHashMap&lt;K, CompletableFuture&lt;V&gt;&gt; inFlight = <span class="keyword">new</span> <span class="title class_">ConcurrentHashMap</span>&lt;&gt;();</span><br><span class="line"></span><br><span class="line">    <span class="keyword">public</span> V <span class="title function_">execute</span><span class="params">(K key, Supplier&lt;V&gt; loader)</span> <span class="keyword">throws</span> Exception &#123;</span><br><span class="line">        CompletableFuture&lt;V&gt; mine = <span class="keyword">new</span> <span class="title class_">CompletableFuture</span>&lt;&gt;();</span><br><span class="line">        CompletableFuture&lt;V&gt; existing = inFlight.putIfAbsent(key, mine);</span><br><span class="line">        <span class="keyword">if</span> (existing != <span class="literal">null</span>) &#123;</span><br><span class="line">            <span class="keyword">return</span> existing.get();          <span class="comment">// 搭车</span></span><br><span class="line">        &#125;</span><br><span class="line">        <span class="keyword">try</span> &#123;</span><br><span class="line">            <span class="type">V</span> <span class="variable">value</span> <span class="operator">=</span> loader.get();         <span class="comment">// 只有第一个线程真正执行</span></span><br><span class="line">            mine.complete(value);</span><br><span class="line">            <span class="keyword">return</span> value;</span><br><span class="line">        &#125; <span class="keyword">catch</span> (Throwable t) &#123;</span><br><span class="line">            mine.completeExceptionally(t);</span><br><span class="line">            <span class="keyword">throw</span> t;</span><br><span class="line">        &#125; <span class="keyword">finally</span> &#123;</span><br><span class="line">            inFlight.remove(key, mine);     <span class="comment">// 只删自己那一个</span></span><br><span class="line">        &#125;</span><br><span class="line">    &#125;</span><br><span class="line">&#125;</span><br></pre></td></tr></table></figure>
+
+<p>三个细节决定正确性：</p>
+<ol>
+<li><strong><code>putIfAbsent</code> 而不是 <code>computeIfAbsent</code></strong>。<code>computeIfAbsent</code> 在 mapping function 里做阻塞操作会锁住整个 bin，且 JDK 有「递归更新」检测，容易死锁。单飞的 loader 是网络调用，绝不能在 <code>computeIfAbsent</code> 里跑。</li>
+<li><strong><code>inFlight.remove(key, mine)</code> 要带 value 比对</strong>，否则可能误删后来者刚放进去的新 future。</li>
+<li><strong>移除必须在 <code>complete</code> 之后</strong>。反过来会出现「结果已好但 remove 前有人搭上了已完成的 future」——这其实没问题；真正的问题是 remove 在 complete 之前，会让后来的请求开启第二次上游调用。</li>
+</ol>
+<p>上面这版能解决 80% 的场景。但 LLM 不是普通 RPC，剩下 20% 才是要命的部分。</p>
+<hr>
+<h2 id="三、LLM-特有的四个难题"><a href="#三、LLM-特有的四个难题" class="headerlink" title="三、LLM 特有的四个难题"></a>三、LLM 特有的四个难题</h2><h3 id="难题-1：流式（SSE）无法「返回一个值」"><a href="#难题-1：流式（SSE）无法「返回一个值」" class="headerlink" title="难题 1：流式（SSE）无法「返回一个值」"></a>难题 1：流式（SSE）无法「返回一个值」</h3><p>LLM 的核心体验是流式首字延迟（TTFT）。如果单飞只支持「等全部生成完再返回」，那所有搭车者的 TTFT 都变成了「第一个请求的完整生成时间」——用户体验倒退。</p>
+<p>所以需要<strong>共享流</strong>：一个上游 SSE 流，广播给 N 个下游订阅者，并且要给「中途加入」的订阅者回放已收到的内容。</p>
+<h3 id="难题-2：失败不能缓存"><a href="#难题-2：失败不能缓存" class="headerlink" title="难题 2：失败不能缓存"></a>难题 2：失败不能缓存</h3><p>普通缓存会把失败结果丢掉；单飞不一样，失败必须<strong>广播给所有等待者</strong>（他们等了这么久，必须知道失败了），但<strong>绝不能写进 L1 缓存</strong>。否则一次网络抖动会让这个 key 在缓存 TTL 内永久失败。</p>
+<h3 id="难题-3：取消语义"><a href="#难题-3：取消语义" class="headerlink" title="难题 3：取消语义"></a>难题 3：取消语义</h3><p>10 个订阅者，9 个因为用户关闭页面断开了，剩下 1 个还在等。这时候上游该取消吗？不该。但如果 10 个全断了，上游必须取消——否则你在为一个没人要的结果付 token 钱。</p>
+<p>这叫<strong>引用计数取消</strong>：<code>refCount == 0</code> 才 cancel 上游。</p>
+<h3 id="难题-4：超时预算不对称"><a href="#难题-4：超时预算不对称" class="headerlink" title="难题 4：超时预算不对称"></a>难题 4：超时预算不对称</h3><p>第一个请求的 deadline 是 30s，第 25 秒来的搭车者只剩 5s 预算。他不能等满 30s，否则他的调用方早就超时了。所以每个订阅者要有<strong>独立的等待超时</strong>，超时后自己降级返回，但不影响上游继续跑（上游的结果仍会写缓存，供后续请求命中）。</p>
+<hr>
+<h2 id="四、完整实现：支持流式、引用计数与独立超时"><a href="#四、完整实现：支持流式、引用计数与独立超时" class="headerlink" title="四、完整实现：支持流式、引用计数与独立超时"></a>四、完整实现：支持流式、引用计数与独立超时</h2><p>先定义事件模型（对齐 OpenAI&#x2F;Anthropic 的流式语义）：</p>
+<figure class="highlight java"><table><tr><td class="gutter"><pre><span class="line">1</span><br><span class="line">2</span><br><span class="line">3</span><br><span class="line">4</span><br><span class="line">5</span><br></pre></td><td class="code"><pre><span class="line"><span class="keyword">public</span> <span class="keyword">sealed</span> <span class="keyword">interface</span> <span class="title class_">LlmEvent</span> <span class="keyword">permits</span> Delta, Done, Failed &#123;</span><br><span class="line">    <span class="keyword">record</span> <span class="title class_">Delta</span><span class="params">(String text)</span> <span class="keyword">implements</span> <span class="title class_">LlmEvent</span> &#123;&#125;</span><br><span class="line">    <span class="keyword">record</span> <span class="title class_">Done</span><span class="params">(String finishReason, <span class="type">int</span> promptTokens, <span class="type">int</span> completionTokens)</span> <span class="keyword">implements</span> <span class="title class_">LlmEvent</span> &#123;&#125;</span><br><span class="line">    <span class="keyword">record</span> <span class="title class_">Failed</span><span class="params">(String code, String message, <span class="type">boolean</span> retryable)</span> <span class="keyword">implements</span> <span class="title class_">LlmEvent</span> &#123;&#125;</span><br><span class="line">&#125;</span><br></pre></td></tr></table></figure>
+
+<h3 id="1-共享流的核心：环形缓冲-订阅者列表"><a href="#1-共享流的核心：环形缓冲-订阅者列表" class="headerlink" title="1. 共享流的核心：环形缓冲 + 订阅者列表"></a>1. 共享流的核心：环形缓冲 + 订阅者列表</h3><figure class="highlight java"><table><tr><td class="gutter"><pre><span class="line">1</span><br><span class="line">2</span><br><span class="line">3</span><br><span class="line">4</span><br><span class="line">5</span><br><span class="line">6</span><br><span class="line">7</span><br><span class="line">8</span><br><span class="line">9</span><br><span class="line">10</span><br><span class="line">11</span><br><span class="line">12</span><br><span class="line">13</span><br><span class="line">14</span><br><span class="line">15</span><br><span class="line">16</span><br><span class="line">17</span><br><span class="line">18</span><br><span class="line">19</span><br><span class="line">20</span><br><span class="line">21</span><br><span class="line">22</span><br><span class="line">23</span><br><span class="line">24</span><br><span class="line">25</span><br><span class="line">26</span><br><span class="line">27</span><br><span class="line">28</span><br><span class="line">29</span><br><span class="line">30</span><br><span class="line">31</span><br><span class="line">32</span><br><span class="line">33</span><br><span class="line">34</span><br><span class="line">35</span><br><span class="line">36</span><br><span class="line">37</span><br><span class="line">38</span><br><span class="line">39</span><br></pre></td><td class="code"><pre><span class="line"><span class="keyword">final</span> <span class="keyword">class</span> <span class="title class_">SharedLlmStream</span> &#123;</span><br><span class="line">    <span class="keyword">private</span> <span class="keyword">final</span> List&lt;LlmEvent&gt; history = <span class="keyword">new</span> <span class="title class_">ArrayList</span>&lt;&gt;();   <span class="comment">// 已产生的事件（用于回放）</span></span><br><span class="line">    <span class="keyword">private</span> <span class="keyword">final</span> List&lt;Consumer&lt;LlmEvent&gt;&gt; subscribers = <span class="keyword">new</span> <span class="title class_">CopyOnWriteArrayList</span>&lt;&gt;();</span><br><span class="line">    <span class="keyword">private</span> <span class="keyword">final</span> <span class="type">AtomicInteger</span> <span class="variable">refCount</span> <span class="operator">=</span> <span class="keyword">new</span> <span class="title class_">AtomicInteger</span>();</span><br><span class="line">    <span class="keyword">private</span> <span class="keyword">volatile</span> <span class="type">boolean</span> <span class="variable">finished</span> <span class="operator">=</span> <span class="literal">false</span>;</span><br><span class="line">    <span class="keyword">private</span> <span class="keyword">volatile</span> LlmEvent terminal;                          <span class="comment">// Done 或 Failed</span></span><br><span class="line"></span><br><span class="line">    <span class="comment">/** 订阅：先回放历史，再挂到实时通道 */</span></span><br><span class="line">    <span class="keyword">synchronized</span> <span class="keyword">void</span> <span class="title function_">subscribe</span><span class="params">(Consumer&lt;LlmEvent&gt; sink)</span> &#123;</span><br><span class="line">        refCount.incrementAndGet();</span><br><span class="line">        <span class="keyword">for</span> (LlmEvent e : history) &#123;</span><br><span class="line">            sink.accept(e);          <span class="comment">// 回放：保证中途加入者拿到完整前缀</span></span><br><span class="line">        &#125;</span><br><span class="line">        <span class="keyword">if</span> (terminal != <span class="literal">null</span>) &#123;</span><br><span class="line">            sink.accept(terminal);</span><br><span class="line">        &#125; <span class="keyword">else</span> &#123;</span><br><span class="line">            subscribers.add(sink);</span><br><span class="line">        &#125;</span><br><span class="line">    &#125;</span><br><span class="line"></span><br><span class="line">    <span class="keyword">synchronized</span> <span class="keyword">void</span> <span class="title function_">publish</span><span class="params">(LlmEvent e)</span> &#123;</span><br><span class="line">        <span class="keyword">if</span> (finished) <span class="keyword">return</span>;</span><br><span class="line">        history.add(e);</span><br><span class="line">        <span class="keyword">if</span> (e <span class="keyword">instanceof</span> Done || e <span class="keyword">instanceof</span> Failed) &#123;</span><br><span class="line">            finished = <span class="literal">true</span>;</span><br><span class="line">            terminal = e;</span><br><span class="line">        &#125;</span><br><span class="line">        <span class="keyword">for</span> (Consumer&lt;LlmEvent&gt; s : subscribers) &#123;</span><br><span class="line">            <span class="keyword">try</span> &#123;</span><br><span class="line">                s.accept(e);</span><br><span class="line">            &#125; <span class="keyword">catch</span> (Exception ex) &#123;</span><br><span class="line">                subscribers.remove(s);   <span class="comment">// 慢/坏订阅者剔除，不能拖累全场</span></span><br><span class="line">            &#125;</span><br><span class="line">        &#125;</span><br><span class="line">        <span class="keyword">if</span> (finished) subscribers.clear();</span><br><span class="line">    &#125;</span><br><span class="line"></span><br><span class="line">    <span class="type">int</span> <span class="title function_">release</span><span class="params">()</span> &#123; <span class="keyword">return</span> refCount.decrementAndGet(); &#125;</span><br><span class="line">&#125;</span><br></pre></td></tr></table></figure>
+
+<p>三个设计决策要说清楚：</p>
+<ul>
+<li><strong>history 只存事件，不存拼接后的字符串</strong>。存字符串会导致中途加入者拿到一个巨大的首包，破坏流式体验。</li>
+<li><strong>history 要有上限</strong>（比如 2000 个事件或 512KB），超出后停止回放，改发一个「请重新请求」的终止事件。否则一个 100K token 的生成会把内存吃光。</li>
+<li><strong>慢订阅者直接剔除</strong>，不阻塞 <code>publish</code>。LLM 流是单向广播，为一个卡住的客户端拖慢所有人是灾难。</li>
+</ul>
+<h3 id="2-合并器"><a href="#2-合并器" class="headerlink" title="2. 合并器"></a>2. 合并器</h3><figure class="highlight java"><table><tr><td class="gutter"><pre><span class="line">1</span><br><span class="line">2</span><br><span class="line">3</span><br><span class="line">4</span><br><span class="line">5</span><br><span class="line">6</span><br><span class="line">7</span><br><span class="line">8</span><br><span class="line">9</span><br><span class="line">10</span><br><span class="line">11</span><br><span class="line">12</span><br><span class="line">13</span><br><span class="line">14</span><br><span class="line">15</span><br><span class="line">16</span><br><span class="line">17</span><br><span class="line">18</span><br><span class="line">19</span><br><span class="line">20</span><br><span class="line">21</span><br><span class="line">22</span><br><span class="line">23</span><br><span class="line">24</span><br><span class="line">25</span><br><span class="line">26</span><br><span class="line">27</span><br><span class="line">28</span><br><span class="line">29</span><br><span class="line">30</span><br><span class="line">31</span><br><span class="line">32</span><br><span class="line">33</span><br><span class="line">34</span><br><span class="line">35</span><br><span class="line">36</span><br><span class="line">37</span><br><span class="line">38</span><br><span class="line">39</span><br><span class="line">40</span><br><span class="line">41</span><br><span class="line">42</span><br><span class="line">43</span><br><span class="line">44</span><br><span class="line">45</span><br><span class="line">46</span><br></pre></td><td class="code"><pre><span class="line"><span class="meta">@Component</span></span><br><span class="line"><span class="keyword">public</span> <span class="keyword">class</span> <span class="title class_">LlmCoalescer</span> &#123;</span><br><span class="line"></span><br><span class="line">    <span class="keyword">private</span> <span class="keyword">final</span> ConcurrentHashMap&lt;String, Flight&gt; flights = <span class="keyword">new</span> <span class="title class_">ConcurrentHashMap</span>&lt;&gt;();</span><br><span class="line">    <span class="keyword">private</span> <span class="keyword">final</span> ChatModel chatModel;     <span class="comment">// Spring AI 的 ChatModel / StreamingChatModel</span></span><br><span class="line">    <span class="keyword">private</span> <span class="keyword">final</span> MeterRegistry meters;</span><br><span class="line"></span><br><span class="line">    <span class="keyword">public</span> SharedLlmStream <span class="title function_">joinOrStart</span><span class="params">(String key, LlmRequest req)</span> &#123;</span><br><span class="line">        <span class="type">SharedLlmStream</span> <span class="variable">stream</span> <span class="operator">=</span> <span class="keyword">new</span> <span class="title class_">SharedLlmStream</span>();</span><br><span class="line">        <span class="type">Flight</span> <span class="variable">mine</span> <span class="operator">=</span> <span class="keyword">new</span> <span class="title class_">Flight</span>(stream, req);</span><br><span class="line">        <span class="type">Flight</span> <span class="variable">existing</span> <span class="operator">=</span> flights.putIfAbsent(key, mine);</span><br><span class="line"></span><br><span class="line">        <span class="keyword">if</span> (existing != <span class="literal">null</span>) &#123;</span><br><span class="line">            meters.counter(<span class="string">&quot;llm.coalesce.hit&quot;</span>).increment();</span><br><span class="line">            existing.stream.subscribe(noop -&gt; &#123;&#125;);   <span class="comment">// 仅计数用（真实场景由调用方订阅）</span></span><br><span class="line">            <span class="keyword">return</span> existing.stream;</span><br><span class="line">        &#125;</span><br><span class="line"></span><br><span class="line">        meters.counter(<span class="string">&quot;llm.coalesce.start&quot;</span>).increment();</span><br><span class="line">        startUpstream(key, mine);</span><br><span class="line">        <span class="keyword">return</span> stream;</span><br><span class="line">    &#125;</span><br><span class="line"></span><br><span class="line">    <span class="keyword">private</span> <span class="keyword">void</span> <span class="title function_">startUpstream</span><span class="params">(String key, Flight flight)</span> &#123;</span><br><span class="line">        Thread.ofVirtual().name(<span class="string">&quot;llm-flight-&quot;</span>, <span class="number">0</span>).start(() -&gt; &#123;</span><br><span class="line">            <span class="keyword">try</span> &#123;</span><br><span class="line">                Flux&lt;LlmEvent&gt; upstream = streamingChatModel.stream(flight.req.toPrompt());</span><br><span class="line">                upstream.subscribe(</span><br><span class="line">                    chunk -&gt; flight.stream.publish(<span class="keyword">new</span> <span class="title class_">Delta</span>(chunk.getText())),</span><br><span class="line">                    err  -&gt; finish(key, flight, <span class="keyword">new</span> <span class="title class_">Failed</span>(<span class="string">&quot;UPSTREAM&quot;</span>, err.getMessage(), <span class="literal">true</span>)),</span><br><span class="line">                    ()   -&gt; finish(key, flight, <span class="keyword">new</span> <span class="title class_">Done</span>(<span class="string">&quot;stop&quot;</span>, <span class="number">0</span>, <span class="number">0</span>))</span><br><span class="line">                );</span><br><span class="line">            &#125; <span class="keyword">catch</span> (Throwable t) &#123;</span><br><span class="line">                finish(key, flight, <span class="keyword">new</span> <span class="title class_">Failed</span>(<span class="string">&quot;START&quot;</span>, t.getMessage(), <span class="literal">false</span>));</span><br><span class="line">            &#125;</span><br><span class="line">        &#125;);</span><br><span class="line">    &#125;</span><br><span class="line"></span><br><span class="line">    <span class="keyword">private</span> <span class="keyword">void</span> <span class="title function_">finish</span><span class="params">(String key, Flight flight, LlmEvent terminal)</span> &#123;</span><br><span class="line">        flight.stream.publish(terminal);</span><br><span class="line">        flights.remove(key, flight);      <span class="comment">// 先 publish 再 remove：保证不会漏掉搭车者</span></span><br><span class="line">        <span class="keyword">if</span> (terminal <span class="keyword">instanceof</span> Done done) &#123;</span><br><span class="line">            cache.put(key, flight.accumulated(), Duration.ofMinutes(<span class="number">30</span>));  <span class="comment">// 只缓存成功</span></span><br><span class="line">        &#125;</span><br><span class="line">    &#125;</span><br><span class="line">&#125;</span><br></pre></td></tr></table></figure>
+
+<p>注意 <code>finish</code> 里的顺序：<strong>先 publish 终止事件，再 remove。</strong> 如果先 remove，会有一个窗口期让新请求创建第二个 flight，而旧 flight 的结果刚好写进缓存——两次调用，白花钱。</p>
+<h3 id="3-调用方：独立超时-自己降级"><a href="#3-调用方：独立超时-自己降级" class="headerlink" title="3. 调用方：独立超时 + 自己降级"></a>3. 调用方：独立超时 + 自己降级</h3><figure class="highlight java"><table><tr><td class="gutter"><pre><span class="line">1</span><br><span class="line">2</span><br><span class="line">3</span><br><span class="line">4</span><br><span class="line">5</span><br><span class="line">6</span><br><span class="line">7</span><br><span class="line">8</span><br><span class="line">9</span><br><span class="line">10</span><br><span class="line">11</span><br><span class="line">12</span><br><span class="line">13</span><br><span class="line">14</span><br><span class="line">15</span><br><span class="line">16</span><br><span class="line">17</span><br><span class="line">18</span><br><span class="line">19</span><br><span class="line">20</span><br><span class="line">21</span><br><span class="line">22</span><br><span class="line">23</span><br><span class="line">24</span><br><span class="line">25</span><br><span class="line">26</span><br><span class="line">27</span><br><span class="line">28</span><br><span class="line">29</span><br><span class="line">30</span><br></pre></td><td class="code"><pre><span class="line"><span class="keyword">public</span> SseEmitter <span class="title function_">stream</span><span class="params">(String productId, Duration myBudget)</span> &#123;</span><br><span class="line">    <span class="type">String</span> <span class="variable">key</span> <span class="operator">=</span> keyOf(productId);</span><br><span class="line">    <span class="type">SharedLlmStream</span> <span class="variable">stream</span> <span class="operator">=</span> coalescer.joinOrStart(key, requestFor(productId));</span><br><span class="line"></span><br><span class="line">    <span class="type">SseEmitter</span> <span class="variable">emitter</span> <span class="operator">=</span> <span class="keyword">new</span> <span class="title class_">SseEmitter</span>(myBudget.toMillis());</span><br><span class="line">    <span class="type">AtomicBoolean</span> <span class="variable">closed</span> <span class="operator">=</span> <span class="keyword">new</span> <span class="title class_">AtomicBoolean</span>();</span><br><span class="line"></span><br><span class="line">    stream.subscribe(event -&gt; &#123;</span><br><span class="line">        <span class="keyword">if</span> (closed.get()) <span class="keyword">return</span>;</span><br><span class="line">        <span class="keyword">try</span> &#123;</span><br><span class="line">            <span class="keyword">switch</span> (event) &#123;</span><br><span class="line">                <span class="keyword">case</span> LlmEvent.Delta d -&gt; emitter.send(SseEmitter.event().data(d.text()));</span><br><span class="line">                <span class="keyword">case</span> LlmEvent.Done done -&gt; &#123; emitter.complete(); closed.set(<span class="literal">true</span>); &#125;</span><br><span class="line">                <span class="keyword">case</span> LlmEvent.Failed f -&gt; &#123; emitter.completeWithError(<span class="keyword">new</span> <span class="title class_">RuntimeException</span>(f.message())); closed.set(<span class="literal">true</span>); &#125;</span><br><span class="line">            &#125;</span><br><span class="line">        &#125; <span class="keyword">catch</span> (IOException e) &#123;</span><br><span class="line">            closed.set(<span class="literal">true</span>);</span><br><span class="line">            emitter.completeWithError(e);</span><br><span class="line">        &#125;</span><br><span class="line">    &#125;);</span><br><span class="line"></span><br><span class="line">    <span class="comment">// 引用计数：客户端断开 → 减引用；归零才取消上游</span></span><br><span class="line">    emitter.onCompletion(() -&gt; release(key, stream));</span><br><span class="line">    emitter.onTimeout(() -&gt; &#123; </span><br><span class="line">        closed.set(<span class="literal">true</span>);</span><br><span class="line">        emitter.complete();</span><br><span class="line">        release(key, stream);</span><br><span class="line">    &#125;);</span><br><span class="line">    <span class="keyword">return</span> emitter;</span><br><span class="line">&#125;</span><br></pre></td></tr></table></figure>
+
+<p><code>myBudget</code> 就是「我这个请求还能等多久」。它小于上游的生成时间时，调用方会先拿到超时，但上游继续跑完并写缓存——下一个请求直接命中。</p>
+<hr>
+<h2 id="五、key-设计：这里错了会出数据泄露"><a href="#五、key-设计：这里错了会出数据泄露" class="headerlink" title="五、key 设计：这里错了会出数据泄露"></a>五、key 设计：这里错了会出数据泄露</h2><p>LLM 单飞的 key 必须是「<strong>结果可互换</strong>」的充分条件。少一个维度会串数据，多一个维度会降低命中率。</p>
+<figure class="highlight java"><table><tr><td class="gutter"><pre><span class="line">1</span><br><span class="line">2</span><br><span class="line">3</span><br><span class="line">4</span><br><span class="line">5</span><br><span class="line">6</span><br><span class="line">7</span><br><span class="line">8</span><br><span class="line">9</span><br><span class="line">10</span><br><span class="line">11</span><br><span class="line">12</span><br><span class="line">13</span><br></pre></td><td class="code"><pre><span class="line">String <span class="title function_">keyOf</span><span class="params">(LlmRequest r)</span> &#123;</span><br><span class="line">    <span class="keyword">return</span> sha256(String.join(<span class="string">&quot;\u0001&quot;</span>,</span><br><span class="line">        r.tenantId(),            <span class="comment">// ① 必须：跨租户绝不能合并</span></span><br><span class="line">        r.modelId(),             <span class="comment">// ② 必须：不同模型结果不同</span></span><br><span class="line">        r.modelVersion(),        <span class="comment">// ③ 建议：同模型不同快照结果会漂移</span></span><br><span class="line">        r.promptTemplateId() + <span class="string">&quot;:&quot;</span> + r.promptVersion(),  <span class="comment">// ④ 必须</span></span><br><span class="line">        r.temperature() == <span class="number">0</span> ? <span class="string">&quot;t0&quot;</span> : <span class="string">&quot;tn&quot;</span>,              <span class="comment">// ⑤ 建议：只区分是否确定性</span></span><br><span class="line">        String.valueOf(r.maxTokens()),</span><br><span class="line">        normalize(r.variables()),        <span class="comment">// ⑥ 必须：变量排序后序列化</span></span><br><span class="line">        r.toolsHash(),                   <span class="comment">// ⑦ 有工具调用时</span></span><br><span class="line">        r.responseFormat()               <span class="comment">// ⑧ JSON schema 影响输出</span></span><br><span class="line">    ));</span><br><span class="line">&#125;</span><br></pre></td></tr></table></figure>
+
+<p>几个容易漏的：</p>
+<ul>
+<li><strong><code>temperature &gt; 0</code> 的请求原则上不该单飞</strong>，因为每次结果本来就不同，合并等于「把随机性抹掉」。实务上可以合并（省钱的收益大于随机性损失），但要在产品层确认可接受。</li>
+<li><strong><code>tenantId</code> 必须在 key 里</strong>，哪怕上游 prompt 完全一样。否则 A 租户的私有文档摘要会被 B 租户拿到——这是 PII 级别的安全事故。</li>
+<li><strong>用户相关的上下文（如用户画像、权限范围）</strong> 要么进 key，要么不进 prompt。半进半出最危险。</li>
+<li><strong><code>variables</code> 必须排序后序列化</strong>（用 TreeMap 或规范 JSON），否则字段顺序不同会算出不同 key，命中率归零。</li>
+</ul>
+<hr>
+<h2 id="六、与限流的联动：单飞是「免费的限流器」"><a href="#六、与限流的联动：单飞是「免费的限流器」" class="headerlink" title="六、与限流的联动：单飞是「免费的限流器」"></a>六、与限流的联动：单飞是「免费的限流器」</h2><p>假设上游 RPM 限制 600，单实例 QPS 50，平均 3 个并发请求同一个 key：</p>
+<ul>
+<li>不合并：50 QPS × 60 &#x3D; 3000 RPM，<strong>5 倍超限</strong>，触发 429。</li>
+<li>合并后：50 &#x2F; 3 ≈ 17 QPS → 1020 RPM，接近上限。</li>
+<li>再把 TTL 缓存接上：可能降到 600 以下。</li>
+</ul>
+<p>所以顺序应该是：<strong>单飞 → 令牌预扣 → 上游调用</strong>。先合并再扣令牌，能显著降低配额消耗：</p>
+<figure class="highlight java"><table><tr><td class="gutter"><pre><span class="line">1</span><br><span class="line">2</span><br><span class="line">3</span><br></pre></td><td class="code"><pre><span class="line"><span class="keyword">if</span> (flightCreated) &#123;                      <span class="comment">// 只有真正发起的请求才扣配额</span></span><br><span class="line">    tokenBucket.tryAcquire(estimatedTokens);</span><br><span class="line">&#125;</span><br></pre></td></tr></table></figure>
+
+<hr>
+<h2 id="七、观测：五个必须有单飞的指标"><a href="#七、观测：五个必须有单飞的指标" class="headerlink" title="七、观测：五个必须有单飞的指标"></a>七、观测：五个必须有单飞的指标</h2><table>
+<thead>
+<tr>
+<th>指标</th>
+<th>含义</th>
+<th>健康值</th>
+</tr>
+</thead>
+<tbody><tr>
+<td><code>llm.coalesce.ratio</code></td>
+<td>搭车数 &#x2F; 总请求数</td>
+<td>高并发下 0.3~0.7</td>
+</tr>
+<tr>
+<td><code>llm.coalesce.wait.p99</code></td>
+<td>搭车者等待时长</td>
+<td>应接近上游 p99，不能更高</td>
+</tr>
+<tr>
+<td><code>llm.coalesce.abandoned</code></td>
+<td>搭车者超时&#x2F;断开数</td>
+<td>&lt; 5%</td>
+</tr>
+<tr>
+<td><code>llm.coalesce.flight.size</code></td>
+<td>单个 flight 的订阅者数</td>
+<td>观察热点 key</td>
+</tr>
+<tr>
+<td><code>llm.coalesce.orphan</code></td>
+<td>无人订阅但仍在跑的 flight</td>
+<td>应为 0（有就是引用计数漏了）</td>
+</tr>
+</tbody></table>
+<p><code>llm.coalesce.orphan</code> 尤其重要：它意味着你在为没人要的结果付钱。用定时任务扫一遍：</p>
+<figure class="highlight java"><table><tr><td class="gutter"><pre><span class="line">1</span><br><span class="line">2</span><br><span class="line">3</span><br><span class="line">4</span><br><span class="line">5</span><br><span class="line">6</span><br><span class="line">7</span><br><span class="line">8</span><br><span class="line">9</span><br><span class="line">10</span><br></pre></td><td class="code"><pre><span class="line"><span class="meta">@Scheduled(fixedDelay = 10_000)</span></span><br><span class="line"><span class="keyword">void</span> <span class="title function_">reapOrphans</span><span class="params">()</span> &#123;</span><br><span class="line">    flights.forEach((k, f) -&gt; &#123;</span><br><span class="line">        <span class="keyword">if</span> (f.stream.refCount() == <span class="number">0</span> &amp;&amp; f.ageMillis() &gt; <span class="number">5_000</span>) &#123;</span><br><span class="line">            f.cancel();</span><br><span class="line">            flights.remove(k, f);</span><br><span class="line">            meters.counter(<span class="string">&quot;llm.coalesce.orphan&quot;</span>).increment();</span><br><span class="line">        &#125;</span><br><span class="line">    &#125;);</span><br><span class="line">&#125;</span><br></pre></td></tr></table></figure>
+
+<hr>
+<h2 id="八、踩坑清单"><a href="#八、踩坑清单" class="headerlink" title="八、踩坑清单"></a>八、踩坑清单</h2><ol>
+<li><strong>在 <code>computeIfAbsent</code> 里做网络调用</strong> → 锁 bin、可能死锁。用 <code>putIfAbsent</code>。</li>
+<li><strong>失败结果写进缓存</strong> → 一次抖动导致该 key 在 TTL 内永久失败。只缓存 <code>Done</code>。</li>
+<li><strong>key 不含租户</strong> → 跨租户数据泄露。这是最严重的一类。</li>
+<li><strong><code>variables</code> 未规范化</strong> → 字段顺序不同，key 不同，命中率接近 0。</li>
+<li><strong>搭车者超时后没减引用</strong> → <code>refCount</code> 永远大于 0，上游为空气烧 token。</li>
+<li><strong>回放无上限</strong> → 长生成把堆吃满。history 要有字节上限。</li>
+<li><strong><code>publish</code> 里同步调用订阅者</strong> → 一个慢客户端拖慢整个流。要么剔除，要么异步投递。</li>
+<li><strong><code>remove</code> 早于 <code>publish</code></strong> → 双 flight 窗口，重复计费。</li>
+<li><strong>对 <code>temperature&gt;0</code> 的创作类请求强行合并</strong> → 用户发现「每次刷新文案都一样」，产品投诉。</li>
+<li><strong>多实例部署时误以为单飞跨实例生效</strong> → 本地 map 只合并本实例。跨实例要么上 Redis 分布式锁 + 结果广播（代价高，通常不值得），要么靠入口一致性哈希把同 key 打到同实例。</li>
+</ol>
+<p>第 10 条值得展开：<strong>单飞是进程内的，别指望它跨节点。</strong> 真正跨节点需要「分布式协调 + 结果扇出」，延迟和复杂度都不划算。更现实的做法是：入口按 key 做一致性哈希（Nginx <code>hash $arg_product_id consistent</code>），让同 key 落到同一实例，再叠加本地单飞。</p>
+<hr>
+<h2 id="九、面试追问"><a href="#九、面试追问" class="headerlink" title="九、面试追问"></a>九、面试追问</h2><p><strong>Q1：单飞和缓存有什么区别？</strong><br>答：缓存解决「已经算过的复用」，单飞解决「正在算的复用」。前者是时间维度，后者是并发维度，两者互补。</p>
+<p><strong>Q2：单飞的 key 里为什么要放租户 ID？</strong><br>答：因为单飞的本质是「结果共享」，共享的前提是「结果可互换」。跨租户的数据不可互换，放进去就是数据泄露。</p>
+<p><strong>Q3：流式场景怎么共享？</strong><br>答：维护一个「已产生事件」的有界缓冲，新订阅者先回放缓冲再接实时流；终止事件要能被后加入者立刻收到。</p>
+<p><strong>Q4：如何处理取消？</strong><br>答：引用计数。最后一个订阅者离开才取消上游，否则取消会让还在等的人拿不到结果。</p>
+<p><strong>Q5：单飞会不会放大尾延迟？</strong><br>答：会。第一个请求的耗时变成所有人的耗时。所以要有「独立等待预算」：搭车者超时后自己降级，而不是陪着等。</p>
+<p><strong>Q6：跨实例单飞怎么做？</strong><br>答：一般不做。用入口一致性哈希把同 key 打到同实例 + 本地单飞；跨实例需要分布式协调与结果广播，收益通常不抵复杂度。</p>
+<hr>
+<h2 id="小结"><a href="#小结" class="headerlink" title="小结"></a>小结</h2><ul>
+<li>单飞治的是「缓存击穿窗口内的并发重复」，是缓存的<strong>前置</strong>而不是替代。</li>
+<li>最小实现是 <code>putIfAbsent</code> + <code>CompletableFuture</code>，但 LLM 场景必须解决流式共享、失败不缓存、引用计数取消、独立超时预算四件事。</li>
+<li>key 必须包含租户、模型版本、prompt 版本、规范化的变量；<code>temperature&gt;0</code> 慎合并。</li>
+<li>单飞天然是限流器：先合并再扣令牌，能省下大量配额。</li>
+<li>监控里最关键的是 <code>orphan</code>（为空气烧钱）和 <code>ratio</code>（合并效率）。</li>
+</ul>
+<p>如果这套做下来，前面那个电商的例子通常能把 LLM 调用量压到原来的 1&#x2F;5~1&#x2F;10，而且首字延迟几乎不变——因为搭车者等的是同一个流，不是排队。</p>
+</article><div class="post-copyright"><div class="post-copyright__author"><span class="post-copyright-meta"><i class="fas fa-circle-user fa-fw"></i>文章作者: </span><span class="post-copyright-info"><a href="https://jiweidong.github.io">东哥</a></span></div><div class="post-copyright__type"><span class="post-copyright-meta"><i class="fas fa-square-arrow-up-right fa-fw"></i>文章链接: </span><span class="post-copyright-info"><a href="https://jiweidong.github.io/2026/12/10/java-llm-request-coalescing-singleflight-deep-practice/">https://jiweidong.github.io/2026/12/10/java-llm-request-coalescing-singleflight-deep-practice/</a></span></div><div class="post-copyright__notice"><span class="post-copyright-meta"><i class="fas fa-circle-exclamation fa-fw"></i>版权声明: </span><span class="post-copyright-info">本博客所有文章除特别声明外，均采用 <a href="https://creativecommons.org/licenses/by-nc-sa/4.0/" target="_blank">CC BY-NC-SA 4.0</a> 许可协议。转载请注明来源 <a href="https://jiweidong.github.io" target="_blank">东哥的技术博客</a>！</span></div></div><div class="tag_share"><div class="post-meta__tag-list"><a class="post-meta__tags" href="/tags/Java/">Java</a><a class="post-meta__tags" href="/tags/%E8%99%9A%E6%8B%9F%E7%BA%BF%E7%A8%8B/">虚拟线程</a><a class="post-meta__tags" href="/tags/AI/">AI</a><a class="post-meta__tags" href="/tags/Spring-AI/">Spring AI</a><a class="post-meta__tags" href="/tags/%E7%BC%93%E5%AD%98/">缓存</a></div><div class="post-share"><div class="social-share" data-image="/img/butterfly-icon.png" data-sites="facebook,x,wechat,weibo,qq"></div><link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/butterfly-extsrc@1.1.6/sharejs/dist/css/share.min.css" media="print" onload="this.media='all'"><script src="https://cdn.jsdelivr.net/npm/butterfly-extsrc@1.1.6/sharejs/dist/js/social-share.min.js" defer></script></div></div><nav class="pagination-post" id="pagination"><a class="pagination-related" href="/2026/12/10/llm-prompt-optimization-dspy-mipro-deep-dive/" title="【AI 工程化】Prompt 自动优化深度解析：DSPy、MIPRO 与 TextGrad 的能力边界和 Java 落地"><div class="cover" style="background: var(--default-bg-color)"></div><div class="info"><div class="info-1"><div class="info-item-1">上一篇</div><div class="info-item-2">【AI 工程化】Prompt 自动优化深度解析：DSPy、MIPRO 与 TextGrad 的能力边界和 Java 落地</div></div><div class="info-2"><div class="info-item-1">【AI 工程化】Prompt 自动优化深度解析前言手写 prompt 有一个天花板，而且这个天花板比大多数人以为的低。 一个典型的迭代过程是这样的：业务同学说「分类效果不好」，你改了一版 prompt，抽 10 条看看，觉得「好像好一点」，上线，过两天又有人说不准。你回头想复现上一版更好的效果，发现 prompt 已经被改了 6 轮，没人记得哪版最好。 三个根本问题：  不可复现：改了什么、为什么好，说不清。 局部最优：人在几十个 token 里做微调，很快就会陷入「怎么改都差不多」。 不可迁移：换模型（比如从 GPT 换到国产模型）之后，精心调的 prompt 全部作废。  2023 年以后出现了一类解法：把 prompt 当作可训练参数，用数据 + 指标去搜索它。代表是 DSPy（Stanford）、OPRO（Google DeepMind）、TextGrad、EvoPrompt。 这篇文章讲清楚它们的机制、边界，以及最关键的——Java 团队怎么用（优化在离线，运行时还是在 Java）。  一、核心思想：把 prompt 拆成「程序」而不是「字符串」手写 prompt 的形...</div></div></div></a><a class="pagination-related" href="/2026/12/10/postgresql-logical-replication-slot-publication-deep-dive/" title="【PostgreSQL 深挖】逻辑复制深度解析：publication、slot 与 WAL 堆积的真实边界"><div class="cover" style="background: var(--default-bg-color)"></div><div class="info text-right"><div class="info-1"><div class="info-item-1">下一篇</div><div class="info-item-2">【PostgreSQL 深挖】逻辑复制深度解析：publication、slot 与 WAL 堆积的真实边界</div></div><div class="info-2"><div class="info-item-1">【PostgreSQL 深挖】逻辑复制深度解析前言物理复制（streaming replication）复制的是「页的字节流」，从库是主库的逐字节镜像；逻辑复制复制的是「行的变化」，订阅端可以把数据落到结构不同的表里。 这个差别听起来只是实现细节，实际上决定了三件大事：  大版本升级：物理复制要求主从同版本同架构，逻辑复制可以 15 → 17 平滑切； 拆库&#x2F;合库：逻辑复制可以只订阅部分表，甚至只订阅部分列&#x2F;部分行（PG 15+）； CDC 与异构同步：逻辑解码输出可以喂给 Kafka、ES、数仓。  但代价是：逻辑复制不做 DDL、不做序列、不做大对象，而且一个不消费的 slot 会把 WAL 攒到磁盘爆掉。 这篇文章把这条链路拆开：从 wal_level、output plugin，到 slot 的 restart_lsn 语义，再到 Java 侧自研消费者的代码。  一、物理复制 vs 逻辑复制   维度 物理复制 逻辑复制    传输内容 WAL 页&#x2F;记录（物理块地址） 逻辑行变更（INSERT&#x2F;UPDATE&#x2F;DELETE...</div></div></div></a></nav><div class="relatedPosts"><div class="headline"><i class="fas fa-thumbs-up fa-fw"></i><span>相关推荐</span></div><div class="relatedPosts-list"><a class="pagination-related" href="/2026/10/23/java-llm-cache-semantic-cache-deep-practice/" title="【Java AI】大模型缓存深度实战：精确缓存、语义缓存与命中率治理"><div class="cover" style="background: var(--default-bg-color)"></div><div class="info text-center"><div class="info-1"><div class="info-item-1"><i class="far fa-calendar-alt fa-fw"></i> 2026-10-23</div><div class="info-item-2">【Java AI】大模型缓存深度实战：精确缓存、语义缓存与命中率治理</div></div><div class="info-2"><div class="info-item-1">【Java AI】大模型缓存深度实战：精确缓存、语义缓存与命中率治理前言做 AI 应用上线后，第二个账单周期通常会让人清醒一下。 一个中等规模的企业知识库问答：日活 2000，人均 15 次对话，每次对话 2.5 轮，平均输入 1800 token、输出 400 token。按某主流模型每百万 token 输入 2 元、输出 8 元粗算： 123日 token = 2000 × 15 × 2.5 × (1800 + 400) = 165,000,000日成本 ≈ 165 × (2 × 0.82 + 8 × 0.18) ≈ 165 × 3.08 ≈ 508 元月成本 ≈ 1.5 万元  而真实流量里，重复或近似重复的请求占比通常在 25%–60%：  「怎么开发票」被 300 个人问过； 「你们的退款政策是什么」被换着花样问了 50 遍； 前端在同一秒内对同一个按钮发了两次请求； Agent 的同一个子步骤在重试时又算了一遍。  这些流量全都在重复买同样的 token。缓存是 AI 应用里ROI 最高的一项优化，没有之一。 但这套缓存和 Redis 缓存商品详情完全不是一回事：LL...</div></div></div></a><a class="pagination-related" href="/2026/10/26/java-ai-project-portfolio-guide/" title="【AI 转型】AI 应用开发项目作品集实战：6 个可写进简历的落地项目"><div class="cover" style="background: var(--default-bg-color)"></div><div class="info text-center"><div class="info-1"><div class="info-item-1"><i class="far fa-calendar-alt fa-fw"></i> 2026-10-26</div><div class="info-item-2">【AI 转型】AI 应用开发项目作品集实战：6 个可写进简历的落地项目</div></div><div class="info-2"><div class="info-item-1">【AI 转型】AI 应用开发项目作品集实战：6 个可写进简历的落地项目前言「我在学大模型，也调过 OpenAI API，但简历上不知道写什么。」 这是我最近被问得最多的一句话。问题不在技术，而在没有可验证的产出。招聘方看 AI 应用开发岗，不会因为你「了解 RAG 概念」给你发 offer，而是要看：  你有没有跑通过一条完整的链路（数据 → 检索 → 生成 → 评测）。 你有没有处理过真实工程问题（延迟、成本、权限、幻觉）。 你能不能说清楚取舍（为什么用这个向量库、为什么这么切分）。  所以作品集的核心不是「多」，而是每个项目都能讲出 3 个决策 + 2 个指标 + 1 个踩坑。 这篇文章给 6 个项目，全部用 Java 技术栈落地（Spring AI &#x2F; LangChain4j &#x2F; WebFlux &#x2F; pgvector &#x2F; MCP），每个都给出目标、架构、难点、可量化指标和简历写法。按难度递增排列，建议至少做前 3 个。 一、招聘方到底在看什么   维度 具体看什么 作品集怎么体现    工程完整度 有没有从 0 到 1 跑通 READ...</div></div></div></a><a class="pagination-related" href="/2026/11/03/java-mcp-server-production-deep-practice/" title="【Java AI】MCP Server 生产化深度实战：会话粘滞、工具级限流与审计闭环"><div class="cover" style="background: var(--default-bg-color)"></div><div class="info text-center"><div class="info-1"><div class="info-item-1"><i class="far fa-calendar-alt fa-fw"></i> 2026-11-03</div><div class="info-item-2">【Java AI】MCP Server 生产化深度实战：会话粘滞、工具级限流与审计闭环</div></div><div class="info-2"><div class="info-item-1">【Java AI】MCP Server 生产化深度实战前言MCP（Model Context Protocol）的教程已经很多了：写个 @Tool 方法，起个 SSE 端点，Claude Desktop 一连，工具就跑起来了。 但真把它放到生产环境，问题会成堆出现：  部署了 3 个副本，客户端一连就随机打到不同 Pod，initialize 之后的调用全部 400 某个 Agent 疯狂调 search_docs，把整个 MCP Server 拖垮，没有工具级限流 出事了要复盘：谁在什么时候调了什么工具、参数是什么、返回多大、耗时多少——一条审计都没有 一个租户的工具调用超时了，客户端取消，服务端还在跑，白烧 CPU 工具返回 5MB JSON，直接把模型上下文撑爆  这篇是「把 MCP Server 变成可运维服务」的工程笔记。协议基础（JSON-RPC 消息格式、capabilities 协商、transport）这里不重复，直接讲生产化要解决的六件事。  一、先理清 MCP 的有状态性这是所有生产问题的源头。 1.1 握手期建立了什么12345678Client     ...</div></div></div></a><a class="pagination-related" href="/2026/10/24/java-embedding-search-deep-practice/" title="【Java AI】Embedding 与语义检索深度实战：向量化、相似度度量与增量更新"><div class="cover" style="background: var(--default-bg-color)"></div><div class="info text-center"><div class="info-1"><div class="info-item-1"><i class="far fa-calendar-alt fa-fw"></i> 2026-10-24</div><div class="info-item-2">【Java AI】Embedding 与语义检索深度实战：向量化、相似度度量与增量更新</div></div><div class="info-2"><div class="info-item-1">【Java AI】Embedding 与语义检索深度实战：向量化、相似度度量与增量更新前言LIKE &#39;%退款%&#39; 这种检索有个致命缺陷：用户问「钱什么时候退回来」，它一条都匹配不上。语义检索要解决的正是这个问题——把文本映射到向量空间，用「距离」代替「字面匹配」。 但真正落地时，Embedding 远不是「调个 API 拿个 float 数组」那么简单。你会踩到这些坑：  余弦相似度算出 0.83，到底算不算「相关」？阈值怎么定？ 换了 embedding 模型，为什么老数据全部失效、召回暴跌？ 文档改了一个字，要不要全量重算 200 万条向量？ 归一化忘了做，内积和余弦算出来的排序完全不同； 1024 维向量存 float[]，1000 万条吃掉多少内存？  这篇文章用 Java 视角把这条链路讲透：向量化 → 相似度度量 → 索引 → 增量更新 → 评测。代码基于 Spring AI 的 EmbeddingModel 抽象，换模型只需改配置。  一、Embedding 到底在做什么Embedding 模型是一个函数： 1f: text → R^d     d ...</div></div></div></a><a class="pagination-related" href="/2026/11/26/java-agent-parallel-tool-calls-orchestration-deep-practice/" title="【Java AI】Agent 并行工具调用深度实战：依赖分析、虚拟线程编排与部分失败治理"><div class="cover" style="background: var(--default-bg-color)"></div><div class="info text-center"><div class="info-1"><div class="info-item-1"><i class="far fa-calendar-alt fa-fw"></i> 2026-11-26</div><div class="info-item-2">【Java AI】Agent 并行工具调用深度实战：依赖分析、虚拟线程编排与部分失败治理</div></div><div class="info-2"><div class="info-item-1">【Java AI】Agent 并行工具调用深度实战前言一个查订单的 Agent，用户问：「帮我看看订单 A1001 和 A1002 哪个先到，顺便查下这两个包裹的物流。」 模型很聪明，一次返回了三个工具调用：  getOrder(A1001) getOrder(A1002) getLogistics(A1001)、getLogistics(A1002)  如果串行执行，每个 600ms，总耗时 2.4s；如果全部并行，理论上 600ms 就能完成。但很多团队做完并行之后，反而出现了新问题：  两个工具同时改同一个订单，后写的覆盖先写的； 工具结果回填顺序错乱，模型把 A1001 的物流安到了 A1002 上； 一个工具超时，整个 CompletableFuture.allOf 抛异常，其他已经成功的结果全丢了； 并行度不设上限，一次 20 个工具把下游数据库打挂。  并行工具调用不是「把 for 循环换成 parallelStream」。它涉及协议语义、依赖分析、并发控制、结果组装、失败策略五个层面。  分工说明：站内已有《Agent 工作流编排》（跨步骤 DAG、状态机、人工介...</div></div></div></a><a class="pagination-related" href="/2026/11/22/java-ai-code-review-agent-deep-practice/" title="【Java AI】AI 代码评审 Agent 深度实战：PR diff 解析、规则检索、行级评论与 CI 门禁"><div class="cover" style="background: var(--default-bg-color)"></div><div class="info text-center"><div class="info-1"><div class="info-item-1"><i class="far fa-calendar-alt fa-fw"></i> 2026-11-22</div><div class="info-item-2">【Java AI】AI 代码评审 Agent 深度实战：PR diff 解析、规则检索、行级评论与 CI 门禁</div></div><div class="info-2"><div class="info-item-1">【Java AI】AI 代码评审 Agent 深度实战前言2026 年，「AI 帮我看下这个 PR」已经不稀奇。稀奇的是：它说的话团队愿意听。 大多数团队接入通用 AI Review 工具后的结局是：前两周新鲜，第三周开始被 ai-review: ignore 淹没，最后关掉。原因不外乎三个：  不懂上下文：只看 diff，不知道这个方法被谁调用、这个字段有历史坑； 不懂团队规范：把「必须用构造器注入」说成「建议」，把真正的空指针风险漏掉； 噪音太大：一个 PR 提 40 条意见，30 条是「考虑添加注释」。  真正有价值的 AI 评审 Agent，核心不在模型，而在上下文工程 + 规则检索 + 输出收敛 + 误报治理。这篇文章用 Java 技术栈（Spring Boot + Spring AI + JGit）从头搭一套，并给出生产化的关键参数。  一、先想清楚：AI 评审该做什么、不该做什么   类型 适合 AI 说明    空指针、资源未关闭、并发隐患 ✅ 高价值 模式明确，模型擅长   边界条件、异常吞掉、日志缺失 ✅ 高价值 需要理解语义   命名、格式、import 顺...</div></div></div></a></div></div></div><div class="aside-content" id="aside-content"><div class="card-widget card-info text-center"><div class="avatar-img"><img src="/img/butterfly-icon.png" onerror="this.onerror=null;this.src='/img/friend_404.gif'" alt="avatar"/></div><div class="author-info-name">东哥</div><div class="author-info-description">Java、SpringBoot、后端技术分享</div><div class="site-data"><a href="/archives/"><div class="headline">文章</div><div class="length-num">1052</div></a><a href="/tags/"><div class="headline">标签</div><div class="length-num">1138</div></a><a href="/categories/"><div class="headline">分类</div><div class="length-num">259</div></a></div><a id="card-info-btn" target="_blank" rel="noopener" href="https://github.com/jiweidong"><i class="fab fa-github"></i><span>关注我</span></a><div class="card-info-social-icons"><a class="social-icon" href="https://github.com/jiweidong" target="_blank" title="GitHub"><i class="fab fa-github" style="color: #24292e;"></i></a></div></div><div class="card-widget card-announcement"><div class="item-headline"><i class="fas fa-bullhorn fa-shake"></i><span>公告</span></div><div class="announcement_content">欢迎来到我的博客！分享技术和生活。</div></div><div class="sticky_layout"><div class="card-widget" id="card-toc"><div class="item-headline"><i class="fas fa-stream"></i><span>目录</span><span class="toc-percentage"></span></div><div class="toc-content"><ol class="toc"><li class="toc-item toc-level-1"><a class="toc-link" href="#%E3%80%90Java-AI%E3%80%91LLM-%E8%AF%B7%E6%B1%82%E5%90%88%E5%B9%B6%EF%BC%88Single-Flight%EF%BC%89%E6%B7%B1%E5%BA%A6%E5%AE%9E%E6%88%98"><span class="toc-number">1.</span> <span class="toc-text">【Java AI】LLM 请求合并（Single-Flight）深度实战</span></a><ol class="toc-child"><li class="toc-item toc-level-2"><a class="toc-link" href="#%E5%89%8D%E8%A8%80"><span class="toc-number">1.1.</span> <span class="toc-text">前言</span></a></li><li class="toc-item toc-level-2"><a class="toc-link" href="#%E4%B8%80%E3%80%81%E5%85%88%E5%AE%9A%E4%BD%8D%EF%BC%9A%E5%8D%95%E9%A3%9E%E5%9C%A8%E7%BC%93%E5%AD%98%E4%BD%93%E7%B3%BB%E9%87%8C%E7%9A%84%E4%BD%8D%E7%BD%AE"><span class="toc-number">1.2.</span> <span class="toc-text">一、先定位：单飞在缓存体系里的位置</span></a></li><li class="toc-item toc-level-2"><a class="toc-link" href="#%E4%BA%8C%E3%80%81%E5%8E%9F%E7%90%86%EF%BC%9AConcurrentHashMap-CompletableFuture"><span class="toc-number">1.3.</span> <span class="toc-text">二、原理：ConcurrentHashMap + CompletableFuture</span></a></li><li class="toc-item toc-level-2"><a class="toc-link" href="#%E4%B8%89%E3%80%81LLM-%E7%89%B9%E6%9C%89%E7%9A%84%E5%9B%9B%E4%B8%AA%E9%9A%BE%E9%A2%98"><span class="toc-number">1.4.</span> <span class="toc-text">三、LLM 特有的四个难题</span></a><ol class="toc-child"><li class="toc-item toc-level-3"><a class="toc-link" href="#%E9%9A%BE%E9%A2%98-1%EF%BC%9A%E6%B5%81%E5%BC%8F%EF%BC%88SSE%EF%BC%89%E6%97%A0%E6%B3%95%E3%80%8C%E8%BF%94%E5%9B%9E%E4%B8%80%E4%B8%AA%E5%80%BC%E3%80%8D"><span class="toc-number">1.4.1.</span> <span class="toc-text">难题 1：流式（SSE）无法「返回一个值」</span></a></li><li class="toc-item toc-level-3"><a class="toc-link" href="#%E9%9A%BE%E9%A2%98-2%EF%BC%9A%E5%A4%B1%E8%B4%A5%E4%B8%8D%E8%83%BD%E7%BC%93%E5%AD%98"><span class="toc-number">1.4.2.</span> <span class="toc-text">难题 2：失败不能缓存</span></a></li><li class="toc-item toc-level-3"><a class="toc-link" href="#%E9%9A%BE%E9%A2%98-3%EF%BC%9A%E5%8F%96%E6%B6%88%E8%AF%AD%E4%B9%89"><span class="toc-number">1.4.3.</span> <span class="toc-text">难题 3：取消语义</span></a></li><li class="toc-item toc-level-3"><a class="toc-link" href="#%E9%9A%BE%E9%A2%98-4%EF%BC%9A%E8%B6%85%E6%97%B6%E9%A2%84%E7%AE%97%E4%B8%8D%E5%AF%B9%E7%A7%B0"><span class="toc-number">1.4.4.</span> <span class="toc-text">难题 4：超时预算不对称</span></a></li></ol></li><li class="toc-item toc-level-2"><a class="toc-link" href="#%E5%9B%9B%E3%80%81%E5%AE%8C%E6%95%B4%E5%AE%9E%E7%8E%B0%EF%BC%9A%E6%94%AF%E6%8C%81%E6%B5%81%E5%BC%8F%E3%80%81%E5%BC%95%E7%94%A8%E8%AE%A1%E6%95%B0%E4%B8%8E%E7%8B%AC%E7%AB%8B%E8%B6%85%E6%97%B6"><span class="toc-number">1.5.</span> <span class="toc-text">四、完整实现：支持流式、引用计数与独立超时</span></a><ol class="toc-child"><li class="toc-item toc-level-3"><a class="toc-link" href="#1-%E5%85%B1%E4%BA%AB%E6%B5%81%E7%9A%84%E6%A0%B8%E5%BF%83%EF%BC%9A%E7%8E%AF%E5%BD%A2%E7%BC%93%E5%86%B2-%E8%AE%A2%E9%98%85%E8%80%85%E5%88%97%E8%A1%A8"><span class="toc-number">1.5.1.</span> <span class="toc-text">1. 共享流的核心：环形缓冲 + 订阅者列表</span></a></li><li class="toc-item toc-level-3"><a class="toc-link" href="#2-%E5%90%88%E5%B9%B6%E5%99%A8"><span class="toc-number">1.5.2.</span> <span class="toc-text">2. 合并器</span></a></li><li class="toc-item toc-level-3"><a class="toc-link" href="#3-%E8%B0%83%E7%94%A8%E6%96%B9%EF%BC%9A%E7%8B%AC%E7%AB%8B%E8%B6%85%E6%97%B6-%E8%87%AA%E5%B7%B1%E9%99%8D%E7%BA%A7"><span class="toc-number">1.5.3.</span> <span class="toc-text">3. 调用方：独立超时 + 自己降级</span></a></li></ol></li><li class="toc-item toc-level-2"><a class="toc-link" href="#%E4%BA%94%E3%80%81key-%E8%AE%BE%E8%AE%A1%EF%BC%9A%E8%BF%99%E9%87%8C%E9%94%99%E4%BA%86%E4%BC%9A%E5%87%BA%E6%95%B0%E6%8D%AE%E6%B3%84%E9%9C%B2"><span class="toc-number">1.6.</span> <span class="toc-text">五、key 设计：这里错了会出数据泄露</span></a></li><li class="toc-item toc-level-2"><a class="toc-link" href="#%E5%85%AD%E3%80%81%E4%B8%8E%E9%99%90%E6%B5%81%E7%9A%84%E8%81%94%E5%8A%A8%EF%BC%9A%E5%8D%95%E9%A3%9E%E6%98%AF%E3%80%8C%E5%85%8D%E8%B4%B9%E7%9A%84%E9%99%90%E6%B5%81%E5%99%A8%E3%80%8D"><span class="toc-number">1.7.</span> <span class="toc-text">六、与限流的联动：单飞是「免费的限流器」</span></a></li><li class="toc-item toc-level-2"><a class="toc-link" href="#%E4%B8%83%E3%80%81%E8%A7%82%E6%B5%8B%EF%BC%9A%E4%BA%94%E4%B8%AA%E5%BF%85%E9%A1%BB%E6%9C%89%E5%8D%95%E9%A3%9E%E7%9A%84%E6%8C%87%E6%A0%87"><span class="toc-number">1.8.</span> <span class="toc-text">七、观测：五个必须有单飞的指标</span></a></li><li class="toc-item toc-level-2"><a class="toc-link" href="#%E5%85%AB%E3%80%81%E8%B8%A9%E5%9D%91%E6%B8%85%E5%8D%95"><span class="toc-number">1.9.</span> <span class="toc-text">八、踩坑清单</span></a></li><li class="toc-item toc-level-2"><a class="toc-link" href="#%E4%B9%9D%E3%80%81%E9%9D%A2%E8%AF%95%E8%BF%BD%E9%97%AE"><span class="toc-number">1.10.</span> <span class="toc-text">九、面试追问</span></a></li><li class="toc-item toc-level-2"><a class="toc-link" href="#%E5%B0%8F%E7%BB%93"><span class="toc-number">1.11.</span> <span class="toc-text">小结</span></a></li></ol></li></ol></div></div><div class="card-widget card-recent-post"><div class="item-headline"><i class="fas fa-history"></i><span>最新文章</span></div><div class="aside-list"><div class="aside-list-item no-cover"><div class="content"><a class="title" href="/2026/12/10/llm-prompt-optimization-dspy-mipro-deep-dive/" title="【AI 工程化】Prompt 自动优化深度解析：DSPy、MIPRO 与 TextGrad 的能力边界和 Java 落地">【AI 工程化】Prompt 自动优化深度解析：DSPy、MIPRO 与 TextGrad 的能力边界和 Java 落地</a><time datetime="2026-12-10T00:20:00.000Z" title="发表于 2026-12-10 08:20:00">2026-12-10</time></div></div><div class="aside-list-item no-cover"><div class="content"><a class="title" href="/2026/12/10/java-llm-request-coalescing-singleflight-deep-practice/" title="【Java AI】LLM 请求合并（Single-Flight）深度实战：同一 Prompt 并发 200 次，只打一次上游">【Java AI】LLM 请求合并（Single-Flight）深度实战：同一 Prompt 并发 200 次，只打一次上游</a><time datetime="2026-12-10T00:15:00.000Z" title="发表于 2026-12-10 08:15:00">2026-12-10</time></div></div><div class="aside-list-item no-cover"><div class="content"><a class="title" href="/2026/12/10/postgresql-logical-replication-slot-publication-deep-dive/" title="【PostgreSQL 深挖】逻辑复制深度解析：publication、slot 与 WAL 堆积的真实边界">【PostgreSQL 深挖】逻辑复制深度解析：publication、slot 与 WAL 堆积的真实边界</a><time datetime="2026-12-10T00:10:00.000Z" title="发表于 2026-12-10 08:10:00">2026-12-10</time></div></div><div class="aside-list-item no-cover"><div class="content"><a class="title" href="/2026/12/10/postgresql-toast-out-of-line-storage-deep-dive/" title="【PostgreSQL 深挖】TOAST 行外存储深度解析：一行 1MB 的 JSON 为什么没把 8KB 的页撑爆">【PostgreSQL 深挖】TOAST 行外存储深度解析：一行 1MB 的 JSON 为什么没把 8KB 的页撑爆</a><time datetime="2026-12-10T00:05:00.000Z" title="发表于 2026-12-10 08:05:00">2026-12-10</time></div></div><div class="aside-list-item no-cover"><div class="content"><a class="title" href="/2026/12/10/mysql-binlog-row-image-minimal-noblob-full-deep-dive/" title="【MySQL 底层】binlog_row_image 深度解析：MINIMAL、NOBLOB 与 FULL 如何悄悄改变复制与 CDC">【MySQL 底层】binlog_row_image 深度解析：MINIMAL、NOBLOB 与 FULL 如何悄悄改变复制与 CDC</a><time datetime="2026-12-10T00:00:00.000Z" title="发表于 2026-12-10 08:00:00">2026-12-10</time></div></div></div></div></div></div></main><footer id="footer"><div class="footer-other"><div class="footer-copyright"><span class="copyright">&copy;&nbsp;2025 - 2026 By 东哥</span></div><div class="footer_custom_text"><div style="line-height: 1.8;">
+  <span>❤️ 分享Java、SpringBoot、后端技术</span><br>
+  <span><a href="https://github.com/jiweidong/" target="_blank" rel="noopener">京ICP备2026000001号</a></span><br>
+  <span><a href="https://github.com/jiweidong" target="_blank" rel="noopener">GitHub</a> | 
+  <a href="/sitemap.xml" target="_blank">站点地图</a></span>
+</div>
+</div></div></footer></div><div id="rightside"><div id="rightside-config-hide"><button id="readmode" type="button" title="阅读模式"><i class="fas fa-book-open"></i></button><button id="darkmode" type="button" title="日间和夜间模式切换"><i class="fas fa-adjust"></i></button><button id="hide-aside-btn" type="button" title="单栏和双栏切换"><i class="fas fa-arrows-alt-h"></i></button></div><div id="rightside-config-show"><button id="rightside-config" type="button" title="设置"><i class="fas fa-cog fa-spin"></i></button><button class="close" id="mobile-toc-button" type="button" title="目录"><i class="fas fa-list-ul"></i></button><button id="go-up" type="button" title="回到顶部"><span class="scroll-percent"></span><i class="fas fa-arrow-up"></i></button></div></div><div><script src="/js/utils.js?v=5.6.1"></script><script src="/js/main.js?v=5.6.1"></script><div class="js-pjax"></div><script async data-pjax src="//busuanzi.ibruce.info/busuanzi/2.3/busuanzi.pure.mini.js"></script></div></body></html>

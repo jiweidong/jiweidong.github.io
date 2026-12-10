@@ -1,0 +1,520 @@
+<!DOCTYPE html><html lang="zh-CN" data-theme="light"><head><meta charset="UTF-8"><meta http-equiv="X-UA-Compatible" content="IE=edge"><meta name="viewport" content="width=device-width, initial-scale=1.0,viewport-fit=cover"><title>【PostgreSQL 深挖】逻辑复制深度解析：publication、slot 与 WAL 堆积的真实边界 | 东哥的技术博客</title><meta name="author" content="东哥"><meta name="copyright" content="东哥"><meta name="format-detection" content="telephone=no"><meta name="theme-color" content="#ffffff"><meta name="description" content="【PostgreSQL 深挖】逻辑复制深度解析前言物理复制（streaming replication）复制的是「页的字节流」，从库是主库的逐字节镜像；逻辑复制复制的是「行的变化」，订阅端可以把数据落到结构不同的表里。 这个差别听起来只是实现细节，实际上决定了三件大事：  大版本升级：物理复制要求主从同版本同架构，逻辑复制可以 15 → 17 平滑切； 拆库&#x2F;合库：逻辑复制可以只订阅部分">
+<meta property="og:type" content="article">
+<meta property="og:title" content="【PostgreSQL 深挖】逻辑复制深度解析：publication、slot 与 WAL 堆积的真实边界">
+<meta property="og:url" content="https://jiweidong.github.io/2026/12/10/postgresql-logical-replication-slot-publication-deep-dive/index.html">
+<meta property="og:site_name" content="东哥的技术博客">
+<meta property="og:description" content="【PostgreSQL 深挖】逻辑复制深度解析前言物理复制（streaming replication）复制的是「页的字节流」，从库是主库的逐字节镜像；逻辑复制复制的是「行的变化」，订阅端可以把数据落到结构不同的表里。 这个差别听起来只是实现细节，实际上决定了三件大事：  大版本升级：物理复制要求主从同版本同架构，逻辑复制可以 15 → 17 平滑切； 拆库&#x2F;合库：逻辑复制可以只订阅部分">
+<meta property="og:locale" content="zh_CN">
+<meta property="og:image" content="https://jiweidong.github.io/img/butterfly-icon.png">
+<meta property="article:published_time" content="2026-12-10T00:10:00.000Z">
+<meta property="article:modified_time" content="2026-12-10T00:04:36.961Z">
+<meta property="article:author" content="东哥">
+<meta property="article:tag" content="CDC">
+<meta property="article:tag" content="Java">
+<meta property="article:tag" content="PostgreSQL">
+<meta property="article:tag" content="WAL">
+<meta property="article:tag" content="逻辑复制">
+<meta name="twitter:card" content="summary">
+<meta name="twitter:image" content="https://jiweidong.github.io/img/butterfly-icon.png"><script type="application/ld+json">{
+  "@context": "https://schema.org",
+  "@type": "BlogPosting",
+  "headline": "【PostgreSQL 深挖】逻辑复制深度解析：publication、slot 与 WAL 堆积的真实边界",
+  "url": "https://jiweidong.github.io/2026/12/10/postgresql-logical-replication-slot-publication-deep-dive/",
+  "image": "https://jiweidong.github.io/img/butterfly-icon.png",
+  "datePublished": "2026-12-10T00:10:00.000Z",
+  "dateModified": "2026-12-10T00:04:36.961Z",
+  "author": [
+    {
+      "@type": "Person",
+      "name": "东哥",
+      "url": "https://jiweidong.github.io"
+    }
+  ]
+}</script><link rel="shortcut icon" href="/img/favicon.png"><link rel="canonical" href="https://jiweidong.github.io/2026/12/10/postgresql-logical-replication-slot-publication-deep-dive/index.html"><link rel="preconnect" href="//cdn.jsdelivr.net"/><link rel="preconnect" href="//busuanzi.ibruce.info"/><link rel="stylesheet" href="/css/index.css?v=5.6.1"><link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/@fortawesome/fontawesome-free@7.3.1/css/all.min.css"><script>
+    (() => {
+      
+    const saveToLocal = {
+      set: (key, value, ttl) => {
+        const data = { value }
+
+        if (ttl != null) {
+          data.expiry = Date.now() + ttl * 86400000
+        }
+
+        localStorage.setItem(key, JSON.stringify(data))
+      },
+      get: key => {
+        const itemStr = localStorage.getItem(key)
+        if (!itemStr) return
+
+        try {
+          const data = JSON.parse(itemStr)
+
+          if (data.expiry && Date.now() > data.expiry) {
+            localStorage.removeItem(key)
+            return
+          }
+
+          return data.value
+        } catch {
+          localStorage.removeItem(key)
+        }
+      }
+    }
+
+    const scriptCache = new Map()
+    const cssCache = new Map()
+    window.btf = {
+      saveToLocal,
+      getScript: (url, attr = {}) => {
+        if (scriptCache.has(url)) {
+          return scriptCache.get(url)
+        }
+
+        const promise = new Promise((resolve, reject) => {
+          const script = document.createElement('script')
+
+          script.src = url
+          script.async = true
+
+          for (const key in attr) {
+            script.setAttribute(key, attr[key])
+          }
+
+          script.onload = resolve
+          script.onerror = reject
+
+          document.head.appendChild(script)
+        })
+
+        scriptCache.set(url, promise)
+
+        return promise
+      },
+      getCSS: (url, id) => {
+        if (cssCache.has(url)) {
+          return cssCache.get(url)
+        }
+
+        const promise = new Promise((resolve, reject) => {
+          const link = document.createElement('link')
+
+          link.rel = 'stylesheet'
+          link.href = url
+
+          if (id) {
+            link.id = id
+          }
+
+          link.onload = resolve
+          link.onerror = reject
+
+          document.head.appendChild(link)
+        })
+
+        cssCache.set(url, promise)
+
+        return promise
+      },
+      addGlobalFn: (key, fn, name = false, parent = window) => {
+        if (!false && key.startsWith('pjax')) return
+        const globalFn = parent.globalFn || {}
+        globalFn[key] = globalFn[key] || {}
+        globalFn[key][name || Object.keys(globalFn[key]).length] = fn
+        parent.globalFn = globalFn
+      }
+    }
+  
+      
+      const metaThemeColor = document.querySelector('meta[name="theme-color"]')
+      const activateDarkMode = () => {
+        document.documentElement.dataset.theme = 'dark'
+        if (metaThemeColor !== null) {
+          metaThemeColor.setAttribute('content', '#0d0d0d')
+        }
+      }
+      const activateLightMode = () => {
+        document.documentElement.dataset.theme = 'light'
+        if (metaThemeColor !== null) {
+          metaThemeColor.setAttribute('content', '#ffffff')
+        }
+      }
+
+      btf.activateDarkMode = activateDarkMode
+      btf.activateLightMode = activateLightMode
+
+      const theme = saveToLocal.get('theme')
+    
+          theme === 'dark' ? activateDarkMode() : theme === 'light' ? activateLightMode() : null
+        
+      
+      const asideStatus = saveToLocal.get('aside-status')
+      if (asideStatus !== undefined) {
+        document.documentElement.classList.toggle('hide-aside', asideStatus === 'hide')
+      }
+    
+      
+    const detectApple = () => {
+      if (/iPad|iPhone|iPod|Macintosh/.test(navigator.userAgent)) {
+        document.documentElement.classList.add('apple')
+      }
+    }
+    detectApple()
+  
+    })()
+  </script><script>const GLOBAL_CONFIG = {
+  root: '/',
+  algolia: undefined,
+  localSearch: undefined,
+  translate: undefined,
+  highlight: {"plugin":"highlight.js","highlightCopy":true,"highlightLang":true,"highlightHeightLimit":false,"highlightFullpage":false,"highlightMacStyle":false},
+  copy: {
+    success: '复制成功',
+    error: '复制失败',
+    noSupport: '浏览器不支持'
+  },
+  relativeDate: {
+    homepage: false,
+    post: false
+  },
+  runtime: '',
+  dateSuffix: {
+    just: '刚刚',
+    min: '分钟前',
+    hour: '小时前',
+    day: '天前',
+    month: '个月前'
+  },
+  copyright: undefined,
+  lightbox: 'null',
+  Snackbar: undefined,
+  infinitegrid: {
+    js: 'https://cdn.jsdelivr.net/npm/@egjs/infinitegrid@4.13.0/dist/infinitegrid.min.js',
+    buttonText: '加载更多'
+  },
+  isPhotoFigcaption: false,
+  islazyloadPlugin: false,
+  isAnchor: false,
+  percent: {
+    toc: true,
+    rightside: false,
+  },
+  autoDarkmode: false
+}</script><script id="config-diff">var GLOBAL_CONFIG_SITE = {
+  title: '【PostgreSQL 深挖】逻辑复制深度解析：publication、slot 与 WAL 堆积的真实边界',
+  isHighlightShrink: false,
+  isToc: true,
+  pageType: 'post'
+}</script><link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/font-awesome/6.0.0-beta3/css/all.min.css"><meta name="generator" content="Hexo 8.1.2"></head><body><div id="sidebar"><div id="menu-mask"></div><div id="sidebar-menus"><div class="avatar-img text-center"><img src="/img/butterfly-icon.png" onerror="this.onerror=null;this.src='/img/friend_404.gif'" alt="avatar"/></div><div class="site-data text-center"><a href="/archives/"><div class="headline">文章</div><div class="length-num">1052</div></a><a href="/tags/"><div class="headline">标签</div><div class="length-num">1138</div></a><a href="/categories/"><div class="headline">分类</div><div class="length-num">259</div></a></div><div class="menus_items"><div class="menus_item"><a class="site-page" href="/"><i class="fa-fw fas fa-home"></i><span> 首页</span></a></div><div class="menus_item"><a class="site-page" href="/archives/"><i class="fa-fw fas fa-archive"></i><span> 归档</span></a></div><div class="menus_item"><a class="site-page" href="/categories/"><i class="fa-fw fas fa-folder-open"></i><span> 分类</span></a></div><div class="menus_item"><a class="site-page" href="/tags/"><i class="fa-fw fas fa-tags"></i><span> 标签</span></a></div><div class="menus_item"><a class="site-page" href="/about/"><i class="fa-fw fas fa-heart"></i><span> 关于</span></a></div></div></div></div><div class="post" id="body-wrap"><header class="post-bg" id="page-header"><nav id="nav"><span id="blog-info"><a class="nav-site-title" href="/"><span class="site-name">东哥的技术博客</span></a><a class="nav-page-title" href="/"><span class="site-name">【PostgreSQL 深挖】逻辑复制深度解析：publication、slot 与 WAL 堆积的真实边界</span><span class="site-name"><i class="fa-solid fa-circle-arrow-left"></i><span>  返回首页</span></span></a></span><div id="menus"><div class="menus_items"><div class="menus_item"><a class="site-page" href="/"><i class="fa-fw fas fa-home"></i><span> 首页</span></a></div><div class="menus_item"><a class="site-page" href="/archives/"><i class="fa-fw fas fa-archive"></i><span> 归档</span></a></div><div class="menus_item"><a class="site-page" href="/categories/"><i class="fa-fw fas fa-folder-open"></i><span> 分类</span></a></div><div class="menus_item"><a class="site-page" href="/tags/"><i class="fa-fw fas fa-tags"></i><span> 标签</span></a></div><div class="menus_item"><a class="site-page" href="/about/"><i class="fa-fw fas fa-heart"></i><span> 关于</span></a></div></div><div id="toggle-menu"><span class="site-page"><i class="fas fa-bars fa-fw"></i></span></div></div></nav><div id="post-info"><h1 class="post-title">【PostgreSQL 深挖】逻辑复制深度解析：publication、slot 与 WAL 堆积的真实边界</h1><div id="post-meta"><div class="meta-firstline"><span class="post-meta-date"><i class="far fa-calendar-alt fa-fw post-meta-icon"></i><span class="post-meta-label">发表于</span><time class="post-meta-date-created" datetime="2026-12-10T00:10:00.000Z" title="发表于 2026-12-10 08:10:00">2026-12-10</time><span class="post-meta-separator">|</span><i class="fas fa-history fa-fw post-meta-icon"></i><span class="post-meta-label">更新于</span><time class="post-meta-date-updated" datetime="2026-12-10T00:04:36.961Z" title="更新于 2026-12-10 08:04:36">2026-12-10</time></span><span class="post-meta-categories"><span class="post-meta-separator">|</span><i class="fas fa-inbox fa-fw post-meta-icon"></i><a class="post-meta-categories" href="/categories/PostgreSQL-%E6%B7%B1%E6%8C%96/">PostgreSQL 深挖</a></span></div><div class="meta-secondline"><span class="post-meta-separator">|</span><span class="post-meta-pv-cv" id="" data-flag-title=""><i class="far fa-eye fa-fw post-meta-icon"></i><span class="post-meta-label">浏览量:</span><span id="busuanzi_value_page_pv"><i class="fa-solid fa-spinner fa-spin"></i></span></span></div></div></div></header><main class="layout" id="content-inner"><div id="post"><article class="container post-content" id="article-container"><h1 id="【PostgreSQL-深挖】逻辑复制深度解析"><a href="#【PostgreSQL-深挖】逻辑复制深度解析" class="headerlink" title="【PostgreSQL 深挖】逻辑复制深度解析"></a>【PostgreSQL 深挖】逻辑复制深度解析</h1><h2 id="前言"><a href="#前言" class="headerlink" title="前言"></a>前言</h2><p>物理复制（streaming replication）复制的是「页的字节流」，从库是主库的逐字节镜像；逻辑复制复制的是「行的变化」，订阅端可以把数据落到结构不同的表里。</p>
+<p>这个差别听起来只是实现细节，实际上决定了三件大事：</p>
+<ol>
+<li><strong>大版本升级</strong>：物理复制要求主从同版本同架构，逻辑复制可以 15 → 17 平滑切；</li>
+<li><strong>拆库&#x2F;合库</strong>：逻辑复制可以只订阅部分表，甚至只订阅部分列&#x2F;部分行（PG 15+）；</li>
+<li><strong>CDC 与异构同步</strong>：逻辑解码输出可以喂给 Kafka、ES、数仓。</li>
+</ol>
+<p>但代价是：<strong>逻辑复制不做 DDL、不做序列、不做大对象，而且一个不消费的 slot 会把 WAL 攒到磁盘爆掉。</strong></p>
+<p>这篇文章把这条链路拆开：从 <code>wal_level</code>、output plugin，到 slot 的 <code>restart_lsn</code> 语义，再到 Java 侧自研消费者的代码。</p>
+<hr>
+<h2 id="一、物理复制-vs-逻辑复制"><a href="#一、物理复制-vs-逻辑复制" class="headerlink" title="一、物理复制 vs 逻辑复制"></a>一、物理复制 vs 逻辑复制</h2><table>
+<thead>
+<tr>
+<th>维度</th>
+<th>物理复制</th>
+<th>逻辑复制</th>
+</tr>
+</thead>
+<tbody><tr>
+<td>传输内容</td>
+<td>WAL 页&#x2F;记录（物理块地址）</td>
+<td>逻辑行变更（INSERT&#x2F;UPDATE&#x2F;DELETE&#x2F;TRUNCATE）</td>
+</tr>
+<tr>
+<td>版本要求</td>
+<td>主从同大版本、同架构</td>
+<td>可跨大版本（受类型兼容限制）</td>
+</tr>
+<tr>
+<td>粒度</td>
+<td>整个实例</td>
+<td>库 → 表 → 列 → 行（PG15+）</td>
+</tr>
+<tr>
+<td>DDL</td>
+<td>自动跟随</td>
+<td><strong>不复制</strong>，需手工&#x2F;工具同步</td>
+</tr>
+<tr>
+<td>序列</td>
+<td>跟随</td>
+<td><strong>不复制</strong>，需手工 <code>setval</code></td>
+</tr>
+<tr>
+<td>大对象（lo）</td>
+<td>跟随</td>
+<td><strong>不复制</strong></td>
+</tr>
+<tr>
+<td>只读从库</td>
+<td>是</td>
+<td>否（订阅端可写，容易冲突）</td>
+</tr>
+<tr>
+<td>典型用途</td>
+<td>HA、读写分离</td>
+<td>升级、拆库、CDC、多活</td>
+</tr>
+<tr>
+<td>延迟</td>
+<td>毫秒级</td>
+<td>十毫秒~秒级（apply 单&#x2F;并行 worker）</td>
+</tr>
+</tbody></table>
+<p>一句话：<strong>物理复制保命，逻辑复制搬家。</strong></p>
+<hr>
+<h2 id="二、链路组成：四个角色"><a href="#二、链路组成：四个角色" class="headerlink" title="二、链路组成：四个角色"></a>二、链路组成：四个角色</h2><figure class="highlight plaintext"><table><tr><td class="gutter"><pre><span class="line">1</span><br><span class="line">2</span><br><span class="line">3</span><br><span class="line">4</span><br><span class="line">5</span><br></pre></td><td class="code"><pre><span class="line">主库                                         订阅端</span><br><span class="line">┌──────────────┐    walsender + 逻辑解码    ┌──────────────┐</span><br><span class="line">│ WAL ──▶ slot │ ────────────────────────▶ │ apply worker │</span><br><span class="line">│ publication  │      (pgoutput 协议)       │ subscription │</span><br><span class="line">└──────────────┘                            └──────────────┘</span><br></pre></td></tr></table></figure>
+
+<table>
+<thead>
+<tr>
+<th>角色</th>
+<th>作用</th>
+<th>关键参数</th>
+</tr>
+</thead>
+<tbody><tr>
+<td><code>wal_level</code></td>
+<td>决定 WAL 里有多少信息</td>
+<td>必须 <code>logical</code></td>
+</tr>
+<tr>
+<td>replication slot（逻辑）</td>
+<td>记录「消费到哪」，防止 WAL 被回收</td>
+<td><code>max_replication_slots</code></td>
+</tr>
+<tr>
+<td>publication</td>
+<td>声明「发布哪些表&#x2F;哪些操作&#x2F;哪些列&#x2F;哪些行」</td>
+<td>—</td>
+</tr>
+<tr>
+<td>subscription</td>
+<td>声明「从哪个库订阅哪个 publication」</td>
+<td><code>max_logical_replication_workers</code>、<code>max_worker_processes</code></td>
+</tr>
+</tbody></table>
+<p>必要配置（主库）：</p>
+<figure class="highlight ini"><table><tr><td class="gutter"><pre><span class="line">1</span><br><span class="line">2</span><br><span class="line">3</span><br></pre></td><td class="code"><pre><span class="line"><span class="attr">wal_level</span> = logical</span><br><span class="line"><span class="attr">max_replication_slots</span> = <span class="number">20</span></span><br><span class="line"><span class="attr">max_wal_senders</span> = <span class="number">20</span></span><br></pre></td></tr></table></figure>
+
+<p>订阅端：</p>
+<figure class="highlight ini"><table><tr><td class="gutter"><pre><span class="line">1</span><br><span class="line">2</span><br><span class="line">3</span><br></pre></td><td class="code"><pre><span class="line"><span class="attr">max_logical_replication_workers</span> = <span class="number">8</span>   <span class="comment"># 每个订阅至少 1 个 apply worker</span></span><br><span class="line"><span class="attr">max_worker_processes</span> = <span class="number">16</span>             <span class="comment"># 要大于上面</span></span><br><span class="line"><span class="attr">max_sync_workers_per_subscription</span> = <span class="number">4</span> <span class="comment"># 初始同步并行度</span></span><br></pre></td></tr></table></figure>
+
+<p>改 <code>wal_level</code> 需要重启；改 slot 数量需要重启。上线前确认好，别在生产上临时改。</p>
+<hr>
+<h2 id="三、publication：发布什么"><a href="#三、publication：发布什么" class="headerlink" title="三、publication：发布什么"></a>三、publication：发布什么</h2><figure class="highlight sql"><table><tr><td class="gutter"><pre><span class="line">1</span><br><span class="line">2</span><br><span class="line">3</span><br><span class="line">4</span><br><span class="line">5</span><br><span class="line">6</span><br><span class="line">7</span><br><span class="line">8</span><br><span class="line">9</span><br><span class="line">10</span><br><span class="line">11</span><br><span class="line">12</span><br><span class="line">13</span><br><span class="line">14</span><br><span class="line">15</span><br><span class="line">16</span><br></pre></td><td class="code"><pre><span class="line"><span class="comment">-- 最小形态</span></span><br><span class="line"><span class="keyword">CREATE</span> PUBLICATION pub_orders <span class="keyword">FOR</span> <span class="keyword">TABLE</span> orders;</span><br><span class="line"></span><br><span class="line"><span class="comment">-- 全部表（新增表会自动纳入，危险的便利）</span></span><br><span class="line"><span class="keyword">CREATE</span> PUBLICATION pub_all <span class="keyword">FOR</span> <span class="keyword">ALL</span> TABLES;</span><br><span class="line"></span><br><span class="line"><span class="comment">-- 指定操作（默认全开）</span></span><br><span class="line"><span class="keyword">CREATE</span> PUBLICATION pub_orders <span class="keyword">FOR</span> <span class="keyword">TABLE</span> orders</span><br><span class="line">  <span class="keyword">WITH</span> (publish <span class="operator">=</span> <span class="string">&#x27;insert, update, delete&#x27;</span>);   <span class="comment">-- 去掉 truncate</span></span><br><span class="line"></span><br><span class="line"><span class="comment">-- PG 15+：列过滤 + 行过滤</span></span><br><span class="line"><span class="keyword">CREATE</span> PUBLICATION pub_orders <span class="keyword">FOR</span> <span class="keyword">TABLE</span> orders (id, status, amount, updated_at)</span><br><span class="line">  <span class="keyword">WHERE</span> (status <span class="operator">&lt;&gt;</span> <span class="string">&#x27;archived&#x27;</span>);</span><br><span class="line"></span><br><span class="line"><span class="comment">-- PG 15+：schema 级</span></span><br><span class="line"><span class="keyword">CREATE</span> PUBLICATION pub_sales <span class="keyword">FOR</span> TABLES <span class="keyword">IN</span> SCHEMA sales;</span><br></pre></td></tr></table></figure>
+
+<p>三个容易踩的点：</p>
+<ol>
+<li><strong><code>FOR ALL TABLES</code> 会自动纳入新表</strong>，包括你不想同步的内部表（审计、临时表）。要用显式列表。</li>
+<li><strong>行过滤要求表上有主键或 <code>REPLICA IDENTITY</code></strong>，且过滤条件里不能用非 immutable 函数（<code>now()</code> 不行）。</li>
+<li><strong><code>publish=&#39;insert&#39;</code> 只发 INSERT</strong>，但订阅端表如果有唯一约束，后续 UPDATE 不来会导致数据永久不一致。过滤要成体系，不是随手删一项。</li>
+</ol>
+<h3 id="REPLICA-IDENTITY：UPDATE-DELETE-的定位依据"><a href="#REPLICA-IDENTITY：UPDATE-DELETE-的定位依据" class="headerlink" title="REPLICA IDENTITY：UPDATE&#x2F;DELETE 的定位依据"></a>REPLICA IDENTITY：UPDATE&#x2F;DELETE 的定位依据</h3><p>这是逻辑复制版的「前像」问题，和 MySQL 的 <code>binlog_row_image</code> 是同一类问题：</p>
+<figure class="highlight sql"><table><tr><td class="gutter"><pre><span class="line">1</span><br><span class="line">2</span><br><span class="line">3</span><br><span class="line">4</span><br><span class="line">5</span><br><span class="line">6</span><br><span class="line">7</span><br><span class="line">8</span><br><span class="line">9</span><br><span class="line">10</span><br><span class="line">11</span><br></pre></td><td class="code"><pre><span class="line"><span class="comment">-- 默认：用主键（若有）</span></span><br><span class="line"><span class="keyword">ALTER TABLE</span> orders REPLICA <span class="keyword">IDENTITY</span> <span class="keyword">DEFAULT</span>;</span><br><span class="line"></span><br><span class="line"><span class="comment">-- 用唯一索引（无主键表）</span></span><br><span class="line"><span class="keyword">ALTER TABLE</span> orders REPLICA <span class="keyword">IDENTITY</span> <span class="keyword">USING</span> INDEX uk_order_no;</span><br><span class="line"></span><br><span class="line"><span class="comment">-- 全列作为前像（无主键且无唯一索引，最贵）</span></span><br><span class="line"><span class="keyword">ALTER TABLE</span> orders REPLICA <span class="keyword">IDENTITY</span> <span class="keyword">FULL</span>;</span><br><span class="line"></span><br><span class="line"><span class="comment">-- 什么都不带（只能 INSERT，不能 UPDATE/DELETE）</span></span><br><span class="line"><span class="keyword">ALTER TABLE</span> orders REPLICA <span class="keyword">IDENTITY</span> NOTHING;</span><br></pre></td></tr></table></figure>
+
+<p><code>REPLICA IDENTITY FULL</code> 会把整行旧值写进 WAL，宽表上写放大非常可观——和 <code>binlog_row_image=FULL</code> 完全同构。<strong>这是两个数据库共同的真理：复制语义的成本，最终都落在「前像要多完整」上。</strong></p>
+<hr>
+<h2 id="四、slot：最容易被忽视的磁盘杀手"><a href="#四、slot：最容易被忽视的磁盘杀手" class="headerlink" title="四、slot：最容易被忽视的磁盘杀手"></a>四、slot：最容易被忽视的磁盘杀手</h2><p>逻辑 slot 的核心字段：</p>
+<figure class="highlight sql"><table><tr><td class="gutter"><pre><span class="line">1</span><br><span class="line">2</span><br><span class="line">3</span><br><span class="line">4</span><br></pre></td><td class="code"><pre><span class="line"><span class="keyword">SELECT</span> slot_name, plugin, slot_type, active,</span><br><span class="line">       restart_lsn, confirmed_flush_lsn,</span><br><span class="line">       pg_size_pretty(pg_wal_lsn_diff(pg_current_wal_lsn(), restart_lsn)) <span class="keyword">AS</span> retained</span><br><span class="line"><span class="keyword">FROM</span> pg_replication_slots;</span><br></pre></td></tr></table></figure>
+
+<p>语义要点：</p>
+<ul>
+<li><code>restart_lsn</code>：<strong>最老还需要保留的 WAL 位置</strong>。checkpoint 时 PG 不会回收这个位置之后的 WAL。</li>
+<li><code>confirmed_flush_lsn</code>：订阅端确认消费到的位置。</li>
+<li><code>retained</code>：这个 slot 攒了多少 WAL。</li>
+</ul>
+<p>后果非常直接：<strong>订阅端挂掉 3 天，主库就会为它保留 3 天的 WAL。</strong> 一个 500GB 的库每天 200GB WAL，三天就是 600GB——磁盘写满，主库进入只读甚至崩溃。</p>
+<p>必须设一道保险：</p>
+<figure class="highlight sql"><table><tr><td class="gutter"><pre><span class="line">1</span><br><span class="line">2</span><br><span class="line">3</span><br></pre></td><td class="code"><pre><span class="line"><span class="comment">-- 单个 slot 最多允许攒 50GB，超过就强制失效（订阅端需要重建）</span></span><br><span class="line"><span class="keyword">ALTER</span> <span class="keyword">SYSTEM</span> <span class="keyword">SET</span> max_slot_wal_keep_size <span class="operator">=</span> <span class="string">&#x27;50GB&#x27;</span>;</span><br><span class="line"><span class="keyword">SELECT</span> pg_reload_conf();</span><br></pre></td></tr></table></figure>
+
+<p>失效后 <code>pg_replication_slots</code> 里 <code>wal_status</code> 变成 <code>lost</code>，订阅端报：</p>
+<figure class="highlight plaintext"><table><tr><td class="gutter"><pre><span class="line">1</span><br></pre></td><td class="code"><pre><span class="line">ERROR: replication slot &quot;sub_orders&quot; has been invalidated</span><br></pre></td></tr></table></figure>
+
+<p>这时只能重建订阅（重新全量同步）——<strong>所以这是一道「宁可断同步，不可炸主库」的保险，必须配。</strong></p>
+<p>监控 SQL（接 Prometheus）：</p>
+<figure class="highlight sql"><table><tr><td class="gutter"><pre><span class="line">1</span><br><span class="line">2</span><br><span class="line">3</span><br><span class="line">4</span><br><span class="line">5</span><br></pre></td><td class="code"><pre><span class="line"><span class="keyword">SELECT</span> slot_name,</span><br><span class="line">       active,</span><br><span class="line">       pg_wal_lsn_diff(pg_current_wal_lsn(), restart_lsn) <span class="keyword">AS</span> retained_bytes</span><br><span class="line"><span class="keyword">FROM</span> pg_replication_slots</span><br><span class="line"><span class="keyword">WHERE</span> slot_type <span class="operator">=</span> <span class="string">&#x27;logical&#x27;</span>;</span><br></pre></td></tr></table></figure>
+
+<p>告警阈值：<code>retained_bytes &gt; 10GB</code> 或 <code>active = false</code> 超过 10 分钟。</p>
+<hr>
+<h2 id="五、逻辑复制「不复制」的东西"><a href="#五、逻辑复制「不复制」的东西" class="headerlink" title="五、逻辑复制「不复制」的东西"></a>五、逻辑复制「不复制」的东西</h2><p>这是最容易在迁移项目里翻车的地方。列表如下：</p>
+<table>
+<thead>
+<tr>
+<th>对象</th>
+<th>是否复制</th>
+<th>应对</th>
+</tr>
+</thead>
+<tbody><tr>
+<td>DML（INSERT&#x2F;UPDATE&#x2F;DELETE&#x2F;TRUNCATE）</td>
+<td>✅</td>
+<td>—</td>
+</tr>
+<tr>
+<td>DDL（CREATE&#x2F;ALTER&#x2F;DROP）</td>
+<td>❌</td>
+<td>迁移窗口内双写 schema 变更脚本；或用 <code>pg_ddl_trigger</code> 类工具</td>
+</tr>
+<tr>
+<td>序列（sequence）</td>
+<td>❌</td>
+<td>切换前 <code>setval</code> 到当前最大值 + 安全余量</td>
+</tr>
+<tr>
+<td>大对象（<code>lo</code>）</td>
+<td>❌</td>
+<td>改用 <code>bytea</code>&#x2F;对象存储</td>
+</tr>
+<tr>
+<td>权限、角色</td>
+<td>❌</td>
+<td>单独脚本同步</td>
+</tr>
+<tr>
+<td>索引、约束</td>
+<td>部分（订阅端自己建）</td>
+<td>订阅前先建好表结构与索引</td>
+</tr>
+<tr>
+<td><code>TRUNCATE</code></td>
+<td>✅（可关）</td>
+<td>注意会清空订阅端整表</td>
+</tr>
+<tr>
+<td>两阶段提交</td>
+<td>PG15+ 需显式 <code>two_phase = true</code></td>
+<td>否则 prepared transaction 内容丢失</td>
+</tr>
+</tbody></table>
+<p><strong>序列是最阴的</strong>：迁移切流后，新主库的 <code>orders_id_seq</code> 还停在旧值，第一批 INSERT 直接主键冲突。标准做法：</p>
+<figure class="highlight sql"><table><tr><td class="gutter"><pre><span class="line">1</span><br><span class="line">2</span><br></pre></td><td class="code"><pre><span class="line"><span class="comment">-- 切换前在目标库执行</span></span><br><span class="line"><span class="keyword">SELECT</span> setval(<span class="string">&#x27;orders_id_seq&#x27;</span>, (<span class="keyword">SELECT</span> <span class="built_in">max</span>(id) <span class="keyword">FROM</span> orders) <span class="operator">+</span> <span class="number">10000</span>);</span><br></pre></td></tr></table></figure>
+
+<p>留 1 万的余量给「切换窗口内旧库还在写入」的情况。</p>
+<hr>
+<h2 id="六、初始同步：大表期间-slot-会攒多少-WAL"><a href="#六、初始同步：大表期间-slot-会攒多少-WAL" class="headerlink" title="六、初始同步：大表期间 slot 会攒多少 WAL"></a>六、初始同步：大表期间 slot 会攒多少 WAL</h2><figure class="highlight sql"><table><tr><td class="gutter"><pre><span class="line">1</span><br><span class="line">2</span><br><span class="line">3</span><br><span class="line">4</span><br><span class="line">5</span><br><span class="line">6</span><br><span class="line">7</span><br><span class="line">8</span><br><span class="line">9</span><br><span class="line">10</span><br></pre></td><td class="code"><pre><span class="line"><span class="keyword">CREATE</span> SUBSCRIPTION sub_orders</span><br><span class="line">CONNECTION <span class="string">&#x27;host=pg-primary dbname=shop user=repl password=***&#x27;</span></span><br><span class="line">PUBLICATION pub_orders</span><br><span class="line"><span class="keyword">WITH</span> (</span><br><span class="line">  copy_data <span class="operator">=</span> <span class="literal">true</span>,                  <span class="comment">-- 初始全量</span></span><br><span class="line">  create_slot <span class="operator">=</span> <span class="literal">true</span>,                <span class="comment">-- 自动建 slot</span></span><br><span class="line">  slot_name <span class="operator">=</span> <span class="string">&#x27;sub_orders&#x27;</span>,</span><br><span class="line">  streaming <span class="operator">=</span> <span class="string">&#x27;parallel&#x27;</span>,            <span class="comment">-- PG16+</span></span><br><span class="line">  <span class="type">binary</span> <span class="operator">=</span> <span class="literal">false</span>                     <span class="comment">-- 文本协议更兼容，二进制更快</span></span><br><span class="line">);</span><br></pre></td></tr></table></figure>
+
+<p>关键认知：<strong><code>copy_data=true</code> 时，slot 从「创建那一刻」就开始保留 WAL，而全量 COPY 可能要跑几小时。</strong> 这期间的 WAL 全部攒着，等 COPY 完成后才追平。</p>
+<p>两个优化：</p>
+<ol>
+<li><strong>提前建 slot + 手工 <code>pg_dump</code> 预置数据</strong>，让 slot 的起点尽量贴近切换点；</li>
+<li><strong>大表分批</strong>：先订阅小表，大表单独一个 publication，在业务低峰做。</li>
+</ol>
+<figure class="highlight sql"><table><tr><td class="gutter"><pre><span class="line">1</span><br><span class="line">2</span><br><span class="line">3</span><br><span class="line">4</span><br><span class="line">5</span><br></pre></td><td class="code"><pre><span class="line"><span class="comment">-- 手工预置后，从指定 LSN 开始订阅</span></span><br><span class="line"><span class="keyword">CREATE</span> SUBSCRIPTION sub_big</span><br><span class="line">CONNECTION <span class="string">&#x27;...&#x27;</span> PUBLICATION pub_big</span><br><span class="line"><span class="keyword">WITH</span> (copy_data <span class="operator">=</span> <span class="literal">false</span>, create_slot <span class="operator">=</span> <span class="literal">false</span>, slot_name <span class="operator">=</span> <span class="string">&#x27;sub_big&#x27;</span>);</span><br><span class="line"><span class="comment">-- 需要先把 slot 建在 dump 时的 LSN 上</span></span><br></pre></td></tr></table></figure>
+
+<hr>
+<h2 id="七、冲突：订阅端可写带来的报错"><a href="#七、冲突：订阅端可写带来的报错" class="headerlink" title="七、冲突：订阅端可写带来的报错"></a>七、冲突：订阅端可写带来的报错</h2><p>逻辑复制的订阅端是<strong>可写</strong>的，所以一定会遇到冲突：</p>
+<figure class="highlight plaintext"><table><tr><td class="gutter"><pre><span class="line">1</span><br><span class="line">2</span><br></pre></td><td class="code"><pre><span class="line">ERROR: duplicate key value violates unique constraint &quot;orders_pkey&quot;</span><br><span class="line">DETAIL: Key (id)=(12345) already exists.</span><br></pre></td></tr></table></figure>
+
+<p>发生后 apply worker 直接退出，<code>pg_stat_subscription</code> 里 <code>pid</code> 变空，延迟无限增长。</p>
+<p>处理步骤：</p>
+<figure class="highlight sql"><table><tr><td class="gutter"><pre><span class="line">1</span><br><span class="line">2</span><br><span class="line">3</span><br><span class="line">4</span><br><span class="line">5</span><br><span class="line">6</span><br><span class="line">7</span><br></pre></td><td class="code"><pre><span class="line"><span class="comment">-- 1. 看状态</span></span><br><span class="line"><span class="keyword">SELECT</span> subname, pid, relid, received_lsn, latest_end_lsn, last_msg_send_time</span><br><span class="line"><span class="keyword">FROM</span> pg_stat_subscription;</span><br><span class="line"></span><br><span class="line"><span class="comment">-- 2. 找到冲突行，人工裁决（删除订阅端脏数据 or 跳过该事务）</span></span><br><span class="line"><span class="comment">-- 3. 跳过：把 origin 推进到出错事务之后（危险，会丢这个事务）</span></span><br><span class="line"><span class="keyword">SELECT</span> pg_replication_origin_advance(<span class="string">&#x27;pg_16385&#x27;</span>, <span class="string">&#x27;0/1A2B3C4&#x27;</span>);</span><br></pre></td></tr></table></figure>
+
+<p>生产建议：</p>
+<ul>
+<li>订阅端<strong>只读</strong>（撤销写权限），从根上避免冲突；</li>
+<li>或给订阅加 <code>disable_on_error = false</code>（PG16+），让 worker 记录错误继续跑，把冲突行落到死信表；</li>
+<li>监控 <code>pg_stat_subscription_stats</code>（PG15+）的 <code>apply_error_count</code>。</li>
+</ul>
+<hr>
+<h2 id="八、性能：单-worker-是默认瓶颈"><a href="#八、性能：单-worker-是默认瓶颈" class="headerlink" title="八、性能：单 worker 是默认瓶颈"></a>八、性能：单 worker 是默认瓶颈</h2><p>PG 15 之前，一个订阅只有<strong>一个 apply worker</strong>，串行应用所有变更。这意味着单表高写入时，逻辑复制延迟可以到分钟级。</p>
+<p>PG 16 引入并行 apply：</p>
+<figure class="highlight ini"><table><tr><td class="gutter"><pre><span class="line">1</span><br></pre></td><td class="code"><pre><span class="line"><span class="attr">max_parallel_apply_workers_per_subscription</span> = <span class="number">4</span></span><br></pre></td></tr></table></figure>
+
+<figure class="highlight sql"><table><tr><td class="gutter"><pre><span class="line">1</span><br></pre></td><td class="code"><pre><span class="line"><span class="keyword">ALTER</span> SUBSCRIPTION sub_orders <span class="keyword">SET</span> (streaming <span class="operator">=</span> <span class="string">&#x27;parallel&#x27;</span>);</span><br></pre></td></tr></table></figure>
+
+<p>注意并行 apply 只对<strong>没有冲突依赖</strong>的事务并行，且要求 <code>streaming = parallel|on</code> 的协议支持。实际加速比通常 1.5~3 倍，不要期待线性。</p>
+<p>和 MySQL 对比：</p>
+<table>
+<thead>
+<tr>
+<th>能力</th>
+<th>PostgreSQL</th>
+<th>MySQL</th>
+</tr>
+</thead>
+<tbody><tr>
+<td>并行回放单位</td>
+<td>事务（streaming 模式按 LSN 分块）</td>
+<td>事务（LOGICAL_CLOCK &#x2F; WRITESET）</td>
+</tr>
+<tr>
+<td>依赖判定</td>
+<td>提交顺序 + 冲突检测</td>
+<td>行哈希 &#x2F; 组提交时间戳</td>
+</tr>
+<tr>
+<td>并行度参数</td>
+<td><code>max_parallel_apply_workers_per_subscription</code></td>
+<td><code>replica_parallel_workers</code></td>
+</tr>
+<tr>
+<td>冲突后果</td>
+<td>worker 退出，需人工</td>
+<td>报 1032&#x2F;1062，<code>sql_slave_skip_counter</code></td>
+</tr>
+</tbody></table>
+<p>两者的共同瓶颈都是「<strong>热点行&#x2F;热点表无法并行</strong>」。如果你的写入集中在一张表的少数行上，加并行度没有任何用。</p>
+<hr>
+<h2 id="九、Java-侧：不用-Debezium，自研逻辑解码消费者"><a href="#九、Java-侧：不用-Debezium，自研逻辑解码消费者" class="headerlink" title="九、Java 侧：不用 Debezium，自研逻辑解码消费者"></a>九、Java 侧：不用 Debezium，自研逻辑解码消费者</h2><p>Debezium 很好用，但有时你只需要「拿变更 + 写 ES」，这时用 <code>pgjdbc</code> 的复制流更轻。</p>
+<figure class="highlight java"><table><tr><td class="gutter"><pre><span class="line">1</span><br><span class="line">2</span><br><span class="line">3</span><br><span class="line">4</span><br><span class="line">5</span><br><span class="line">6</span><br><span class="line">7</span><br><span class="line">8</span><br><span class="line">9</span><br><span class="line">10</span><br><span class="line">11</span><br><span class="line">12</span><br><span class="line">13</span><br><span class="line">14</span><br><span class="line">15</span><br><span class="line">16</span><br><span class="line">17</span><br><span class="line">18</span><br><span class="line">19</span><br><span class="line">20</span><br><span class="line">21</span><br><span class="line">22</span><br><span class="line">23</span><br><span class="line">24</span><br><span class="line">25</span><br><span class="line">26</span><br><span class="line">27</span><br><span class="line">28</span><br><span class="line">29</span><br><span class="line">30</span><br><span class="line">31</span><br><span class="line">32</span><br><span class="line">33</span><br><span class="line">34</span><br><span class="line">35</span><br><span class="line">36</span><br><span class="line">37</span><br><span class="line">38</span><br><span class="line">39</span><br></pre></td><td class="code"><pre><span class="line"><span class="type">String</span> <span class="variable">url</span> <span class="operator">=</span> <span class="string">&quot;jdbc:postgresql://pg-primary:5432/shop&quot;</span></span><br><span class="line">        + <span class="string">&quot;?replication=database&quot;</span>       <span class="comment">// 必须是 replication 模式</span></span><br><span class="line">        + <span class="string">&quot;&amp;user=repl&amp;password=***&quot;</span>;</span><br><span class="line"></span><br><span class="line"><span class="type">PGConnection</span> <span class="variable">conn</span> <span class="operator">=</span> (PGConnection) DriverManager.getConnection(url);</span><br><span class="line"></span><br><span class="line"><span class="comment">// 创建 slot（幂等：已存在会抛异常，捕获即可）</span></span><br><span class="line"><span class="keyword">try</span> (<span class="type">Statement</span> <span class="variable">st</span> <span class="operator">=</span> conn.createStatement()) &#123;</span><br><span class="line">    st.execute(<span class="string">&quot;SELECT pg_create_logical_replication_slot(&#x27;app_orders&#x27;, &#x27;pgoutput&#x27;)&quot;</span>);</span><br><span class="line">&#125; <span class="keyword">catch</span> (SQLException ignore) &#123; <span class="comment">/* 已存在 */</span> &#125;</span><br><span class="line"></span><br><span class="line"><span class="comment">// 从上次确认的 LSN 开始（持久化在业务库里）</span></span><br><span class="line"><span class="type">LogSequenceNumber</span> <span class="variable">startLsn</span> <span class="operator">=</span> loadCheckpoint();  <span class="comment">// 或用 pg_current_wal_lsn()</span></span><br><span class="line"></span><br><span class="line"><span class="type">PGReplicationStream</span> <span class="variable">stream</span> <span class="operator">=</span> conn.getReplicationAPI()</span><br><span class="line">        .replicationStream()</span><br><span class="line">        .logical()</span><br><span class="line">        .withSlotName(<span class="string">&quot;app_orders&quot;</span>)</span><br><span class="line">        .withSlotOption(<span class="string">&quot;proto_version&quot;</span>, <span class="number">1</span>)</span><br><span class="line">        .withSlotOption(<span class="string">&quot;publication_names&quot;</span>, <span class="string">&quot;pub_orders&quot;</span>)</span><br><span class="line">        .withSlotOption(<span class="string">&quot;messages&quot;</span>, <span class="literal">true</span>)</span><br><span class="line">        .withStartPosition(startLsn)</span><br><span class="line">        .withStatusInterval(<span class="number">10</span>, TimeUnit.SECONDS)</span><br><span class="line">        .start();</span><br><span class="line"></span><br><span class="line"><span class="keyword">while</span> (running) &#123;</span><br><span class="line">    <span class="type">ByteBuffer</span> <span class="variable">buffer</span> <span class="operator">=</span> stream.readPending();   <span class="comment">// 非阻塞</span></span><br><span class="line">    <span class="keyword">if</span> (buffer == <span class="literal">null</span>) &#123;</span><br><span class="line">        <span class="comment">// 必须定期回传状态，否则主库不知道你消费到哪，WAL 会一直攒</span></span><br><span class="line">        stream.setAppliedLSN(stream.getLastReceiveLSN());</span><br><span class="line">        stream.setFlushedLSN(stream.getLastReceiveLSN());</span><br><span class="line">        Thread.sleep(<span class="number">10</span>);</span><br><span class="line">        <span class="keyword">continue</span>;</span><br><span class="line">    &#125;</span><br><span class="line">    <span class="type">PgOutputMessage</span> <span class="variable">msg</span> <span class="operator">=</span> PgOutputParser.parse(buffer);  <span class="comment">// 自行解析或引 pgoutput 解码库</span></span><br><span class="line">    handle(msg);                                          <span class="comment">// 业务处理</span></span><br><span class="line">    stream.setAppliedLSN(msg.lsn());</span><br><span class="line">    stream.setFlushedLSN(msg.lsn());</span><br><span class="line">&#125;</span><br></pre></td></tr></table></figure>
+
+<p>三个必须注意的点：</p>
+<ol>
+<li><strong><code>setAppliedLSN</code> &#x2F; <code>setFlushedLSN</code> 不回传 &#x3D; WAL 永远不释放。</strong> 这是自研消费者第一大事故原因，比业务 bug 更常见。</li>
+<li><strong>checkpoint 要自己持久化</strong>，且必须是「业务处理成功之后」的 LSN（at-least-once）。想做到幂等，就在目标端用主键 upsert + 版本号。</li>
+<li><strong><code>readPending</code> 是非阻塞</strong>，要自己控制循环节奏；用 <code>read()</code> 会阻塞，无法优雅停机。</li>
+</ol>
+<p>一个幂等 upsert 的落地：</p>
+<figure class="highlight java"><table><tr><td class="gutter"><pre><span class="line">1</span><br><span class="line">2</span><br><span class="line">3</span><br><span class="line">4</span><br><span class="line">5</span><br><span class="line">6</span><br><span class="line">7</span><br><span class="line">8</span><br><span class="line">9</span><br></pre></td><td class="code"><pre><span class="line"><span class="comment">// 目标端 MySQL：用主键 + 更新时间做条件更新，防止乱序覆盖</span></span><br><span class="line"><span class="type">String</span> <span class="variable">sql</span> <span class="operator">=</span> <span class="string">&quot;&quot;&quot;</span></span><br><span class="line"><span class="string">    INSERT INTO order_view (id, status, amount, src_updated_at)</span></span><br><span class="line"><span class="string">    VALUES (?, ?, ?, ?)</span></span><br><span class="line"><span class="string">    ON DUPLICATE KEY UPDATE</span></span><br><span class="line"><span class="string">      status = IF(VALUES(src_updated_at) &gt;= src_updated_at, VALUES(status), status),</span></span><br><span class="line"><span class="string">      amount = IF(VALUES(src_updated_at) &gt;= src_updated_at, VALUES(amount), amount),</span></span><br><span class="line"><span class="string">      src_updated_at = GREATEST(src_updated_at, VALUES(src_updated_at))</span></span><br><span class="line"><span class="string">    &quot;&quot;&quot;</span>;</span><br></pre></td></tr></table></figure>
+
+<hr>
+<h2 id="十、三种真实架构用法"><a href="#十、三种真实架构用法" class="headerlink" title="十、三种真实架构用法"></a>十、三种真实架构用法</h2><h3 id="1-大版本升级（15-→-17）零停机"><a href="#1-大版本升级（15-→-17）零停机" class="headerlink" title="1. 大版本升级（15 → 17）零停机"></a>1. 大版本升级（15 → 17）零停机</h3><figure class="highlight plaintext"><table><tr><td class="gutter"><pre><span class="line">1</span><br><span class="line">2</span><br><span class="line">3</span><br></pre></td><td class="code"><pre><span class="line">PG15(主) ──逻辑复制──▶ PG17(新主，只读)</span><br><span class="line">                         │</span><br><span class="line">     切换：停写 → 追平 LSN → 序列 setval → 改 DNS/连接串 → 恢复写</span><br></pre></td></tr></table></figure>
+
+<p>关键：切换前确认 <code>pg_stat_subscription</code> 的 <code>received_lsn = latest_end_lsn</code>，并用 <code>pg_current_wal_lsn()</code> 比对；序列一定要 <code>setval</code>。</p>
+<h3 id="2-拆库（单库-→-按业务分库）"><a href="#2-拆库（单库-→-按业务分库）" class="headerlink" title="2. 拆库（单库 → 按业务分库）"></a>2. 拆库（单库 → 按业务分库）</h3><p>每个目标库订阅一个 publication（只含自己的表）。行过滤可以把「共用表」按 <code>tenant_id</code> 拆开——这是 PG15+ 行过滤最实用的场景。</p>
+<h3 id="3-CDC-到搜索-数仓"><a href="#3-CDC-到搜索-数仓" class="headerlink" title="3. CDC 到搜索&#x2F;数仓"></a>3. CDC 到搜索&#x2F;数仓</h3><p>逻辑解码 → Kafka → Flink&#x2F;Java 消费者 → ES。相比 Debezium 的优势是少一个组件，劣势是没有 schema 历史管理、没有 snapshot 协调。</p>
+<hr>
+<h2 id="十一、踩坑清单"><a href="#十一、踩坑清单" class="headerlink" title="十一、踩坑清单"></a>十一、踩坑清单</h2><ol>
+<li><strong>slot 不消费导致主库磁盘满</strong>：必须配 <code>max_slot_wal_keep_size</code>。</li>
+<li><strong><code>wal_level</code> 改了没重启</strong>：<code>SHOW wal_level</code> 不是 <code>logical</code> 就建不了 slot。</li>
+<li><strong>订阅端表结构与主库不一致</strong>（列顺序&#x2F;类型），apply 时报类型转换错误。</li>
+<li><strong><code>copy_data=true</code> 期间 WAL 暴涨</strong>：大表提前 dump + <code>copy_data=false</code>。</li>
+<li><strong>切换后序列没 <code>setval</code></strong>，主键冲突。</li>
+<li><strong>DDL 不同步</strong>：加列后订阅端报 <code>column &quot;xxx&quot; of relation does not exist</code>，worker 退出。</li>
+<li><strong><code>REPLICA IDENTITY FULL</code> 在宽表上写放大</strong>：无主键表先补主键。</li>
+<li><strong>订阅端被业务写入产生唯一键冲突</strong>，worker 静默退出，延迟指标才报警。</li>
+<li><strong><code>binary=true</code> 跨版本不兼容</strong>：类型 OID 变了会解码失败，升级场景用文本协议。</li>
+<li><strong>一个 publication 里表太多</strong>：单个 apply worker 串行，延迟被最慢的表拖死，按业务拆分订阅。</li>
+</ol>
+<hr>
+<h2 id="十二、面试追问"><a href="#十二、面试追问" class="headerlink" title="十二、面试追问"></a>十二、面试追问</h2><p><strong>Q1：逻辑复制为什么不能跨版本物理复制那样「直接可用」？</strong><br>答：物理复制传的是页字节，页格式&#x2F;系统目录在版本间会变；逻辑复制传的是行变更的逻辑表示，只要类型兼容就能跨版本。</p>
+<p><strong>Q2：<code>restart_lsn</code> 和 <code>confirmed_flush_lsn</code> 的区别？</strong><br>答：<code>restart_lsn</code> 是「最老必须保留的 WAL」，决定磁盘占用；<code>confirmed_flush_lsn</code> 是「订阅端已确认消费到哪」。前者 &lt;&#x3D; 后者，差额就是可能重复投递的窗口（at-least-once）。</p>
+<p><strong>Q3：为什么逻辑复制不复制序列？</strong><br>答：序列的 <code>nextval</code> 不进 WAL 的逻辑解码输出（它不是行变更）。所以切换后必须手工 <code>setval</code>。</p>
+<p><strong>Q4：订阅端出现主键冲突怎么办？</strong><br>答：先确认冲突来源（订阅端被写脏 &#x2F; 双写 &#x2F; 重放）。人工裁决后用 <code>pg_replication_origin_advance</code> 跳过，或重建订阅。根治办法是订阅端只读。</p>
+<p><strong>Q5：逻辑复制延迟大，怎么优化？</strong><br>答：先看是不是单 apply worker 串行（PG&lt;16 无解，只能拆订阅）；再确认是不是大事务（一个 100 万行的 DELETE 会阻塞后续）；最后看订阅端写入是否是瓶颈（索引太多、触发器、外键）。</p>
+<p><strong>Q6：<code>REPLICA IDENTITY FULL</code> 和 MySQL 的 <code>binlog_row_image=FULL</code> 有什么共性？</strong><br>答：都是「为了让下游能定位&#x2F;重建行，必须携带完整前像」，代价都是写放大。本质是复制语义决定成本。</p>
+<hr>
+<h2 id="小结"><a href="#小结" class="headerlink" title="小结"></a>小结</h2><ul>
+<li>逻辑复制 &#x3D; WAL 逻辑解码 + slot 位点 + publication 声明 + apply worker；它复制行变更，不复制 DDL&#x2F;序列&#x2F;大对象。</li>
+<li><strong>slot 是磁盘杀手</strong>，必须配 <code>max_slot_wal_keep_size</code> 并监控 <code>retained_bytes</code>。</li>
+<li><code>REPLICA IDENTITY</code> 决定 UPDATE&#x2F;DELETE 能否定位，和 MySQL 的 row image 是同一类取舍。</li>
+<li>大版本升级&#x2F;拆库&#x2F;CDC 是三大正解场景；切换前必须 <code>setval</code> 序列、对齐 schema。</li>
+<li>Java 自研消费者最容易犯的错是<strong>不回传 LSN</strong>，其次是没做幂等。</li>
+</ul>
+<p>到这里，今天的三篇「深挖」——MySQL 的 row image、PG 的 TOAST、PG 的逻辑复制——都是同一个主题的不同侧面：<strong>存储与复制的语义契约，决定了你在应用层要付多少代价。</strong></p>
+</article><div class="post-copyright"><div class="post-copyright__author"><span class="post-copyright-meta"><i class="fas fa-circle-user fa-fw"></i>文章作者: </span><span class="post-copyright-info"><a href="https://jiweidong.github.io">东哥</a></span></div><div class="post-copyright__type"><span class="post-copyright-meta"><i class="fas fa-square-arrow-up-right fa-fw"></i>文章链接: </span><span class="post-copyright-info"><a href="https://jiweidong.github.io/2026/12/10/postgresql-logical-replication-slot-publication-deep-dive/">https://jiweidong.github.io/2026/12/10/postgresql-logical-replication-slot-publication-deep-dive/</a></span></div><div class="post-copyright__notice"><span class="post-copyright-meta"><i class="fas fa-circle-exclamation fa-fw"></i>版权声明: </span><span class="post-copyright-info">本博客所有文章除特别声明外，均采用 <a href="https://creativecommons.org/licenses/by-nc-sa/4.0/" target="_blank">CC BY-NC-SA 4.0</a> 许可协议。转载请注明来源 <a href="https://jiweidong.github.io" target="_blank">东哥的技术博客</a>！</span></div></div><div class="tag_share"><div class="post-meta__tag-list"><a class="post-meta__tags" href="/tags/Java/">Java</a><a class="post-meta__tags" href="/tags/CDC/">CDC</a><a class="post-meta__tags" href="/tags/PostgreSQL/">PostgreSQL</a><a class="post-meta__tags" href="/tags/%E9%80%BB%E8%BE%91%E5%A4%8D%E5%88%B6/">逻辑复制</a><a class="post-meta__tags" href="/tags/WAL/">WAL</a></div><div class="post-share"><div class="social-share" data-image="/img/butterfly-icon.png" data-sites="facebook,x,wechat,weibo,qq"></div><link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/butterfly-extsrc@1.1.6/sharejs/dist/css/share.min.css" media="print" onload="this.media='all'"><script src="https://cdn.jsdelivr.net/npm/butterfly-extsrc@1.1.6/sharejs/dist/js/social-share.min.js" defer></script></div></div><nav class="pagination-post" id="pagination"><a class="pagination-related" href="/2026/12/10/java-llm-request-coalescing-singleflight-deep-practice/" title="【Java AI】LLM 请求合并（Single-Flight）深度实战：同一 Prompt 并发 200 次，只打一次上游"><div class="cover" style="background: var(--default-bg-color)"></div><div class="info"><div class="info-1"><div class="info-item-1">上一篇</div><div class="info-item-2">【Java AI】LLM 请求合并（Single-Flight）深度实战：同一 Prompt 并发 200 次，只打一次上游</div></div><div class="info-2"><div class="info-item-1">【Java AI】LLM 请求合并（Single-Flight）深度实战前言先看一个真实账单。 某电商的「商品卖点总结」接口，首页一次渲染会请求 40 个商品的总结，而首页 QPS 峰值 300。同一时刻，同一个商品的总结请求会被不同用户、不同实例重复打到 LLM 上——因为缓存还没写回。 结果：单商品总结的 LLM 调用量是理论值的 18 倍，月账单 4700 美元，其中约 4200 美元是重复计算。 这不是缓存没做好，而是缓存有一个天然的窗口期：第一次请求还没返回时，缓存里什么都没有。这个窗口期在高并发下会被放大成「缓存击穿」，在 LLM 场景里比在数据库场景里贵得多——数据库一次击穿是一个查询，LLM 一次击穿是一次几万 token 的生成。 解法是 single-flight &#x2F; 请求合并：同一个 key 的并发请求，只有一个真正打到上游，其余全部挂在这个请求的结果上。 听起来简单，但落到 LLM 上有一堆坑：流式怎么共享、失败怎么传播、超时怎么算、租户怎么隔离。这篇文章把工程实现拆完。  一、先定位：单飞在缓存体系里的位置LLM 侧的四层防线，职责完全不同： ...</div></div></div></a><a class="pagination-related" href="/2026/12/10/postgresql-toast-out-of-line-storage-deep-dive/" title="【PostgreSQL 深挖】TOAST 行外存储深度解析：一行 1MB 的 JSON 为什么没把 8KB 的页撑爆"><div class="cover" style="background: var(--default-bg-color)"></div><div class="info text-right"><div class="info-1"><div class="info-item-1">下一篇</div><div class="info-item-2">【PostgreSQL 深挖】TOAST 行外存储深度解析：一行 1MB 的 JSON 为什么没把 8KB 的页撑爆</div></div><div class="info-2"><div class="info-item-1">【PostgreSQL 深挖】TOAST 行外存储深度解析前言PostgreSQL 的页是 8KB。这是它从 1990 年代继承下来的物理约束，也是很多性能现象的根因。 但现实里，一张表存着 jsonb 大字段、text 长文、bytea 附件，单行轻松到几 MB——它并没有报错，也没有把页撑爆。救场的就是 TOAST（The Oversized-Attribute Storage Technique）。 TOAST 是 PG 里最「隐形」的子系统：平时你感觉不到它，一旦出问题就是三类典型症状——SELECT * 慢得离谱、表不大但磁盘炸了、更新一个字段却产生十倍写放大、VACUUM 永远追不上。 这篇文章把 TOAST 从页结构讲到 Java 侧的 JPA 落地。  一、问题的起点：元组不能跨页PG 的存储单位是页（block），默认 8KB： 123+--------------------------------------------------+| PageHeader (24B) | ItemId 数组 | 空闲空间 | 元组... |+---------------...</div></div></div></a></nav><div class="relatedPosts"><div class="headline"><i class="fas fa-thumbs-up fa-fw"></i><span>相关推荐</span></div><div class="relatedPosts-list"><a class="pagination-related" href="/2026/11/26/postgresql-mvcc-autovacuum-bloat-deep-dive/" title="【PostgreSQL 深挖】MVCC、VACUUM 与表膨胀治理：从 xmin&#x2F;xmax 到事务 ID 回卷"><div class="cover" style="background: var(--default-bg-color)"></div><div class="info text-center"><div class="info-1"><div class="info-item-1"><i class="far fa-calendar-alt fa-fw"></i> 2026-11-26</div><div class="info-item-2">【PostgreSQL 深挖】MVCC、VACUUM 与表膨胀治理：从 xmin&#x2F;xmax 到事务 ID 回卷</div></div><div class="info-2"><div class="info-item-1">【PostgreSQL 深挖】MVCC、VACUUM 与表膨胀治理前言MySQL 背景的工程师第一次接手 PostgreSQL，最容易产生一种错觉：SQL 差不多、事务差不多、索引也差不多，应该很快就能上手。 然后线上就会出现这些现象：  一张只有 200 万行的表，物理大小 40GB，SELECT count(*) 越来越慢； 磁盘监控天天告警，DELETE 了 80% 的数据，空间一点没释放； 某天凌晨数据库突然只能读不能写，日志里出现 database is not accepting commands to avoid wraparound data loss； pg_stat_activity 里一堆 idle in transaction，autovacuum 明明在跑，死元组却越积越多。  这些问题的根都在同一个地方：PostgreSQL 的 MVCC 是「原地写新版本」，旧版本必须靠 VACUUM 回收。而 MySQL InnoDB 的 MVCC 是「undo 回滚段 + 原地更新」，旧版本由 purge 线程在后台清理。两套机制的运维心智完全不同。 本文从元组结...</div></div></div></a><a class="pagination-related" href="/2026/12/10/mysql-binlog-row-image-minimal-noblob-full-deep-dive/" title="【MySQL 底层】binlog_row_image 深度解析：MINIMAL、NOBLOB 与 FULL 如何悄悄改变复制与 CDC"><div class="cover" style="background: var(--default-bg-color)"></div><div class="info text-center"><div class="info-1"><div class="info-item-1"><i class="far fa-calendar-alt fa-fw"></i> 2026-12-10</div><div class="info-item-2">【MySQL 底层】binlog_row_image 深度解析：MINIMAL、NOBLOB 与 FULL 如何悄悄改变复制与 CDC</div></div><div class="info-2"><div class="info-item-1">【MySQL 底层】binlog_row_image 深度解析前言大多数团队对 binlog 的认知停在「ROW 格式比 STATEMENT 安全」这一层，于是把 binlog_format=ROW 当成终点。但 ROW 格式内部还有一个更细的开关：binlog_row_image，它决定了一条 ROW event 里到底携带哪些列。 这个参数默认值是 FULL，所以很多人从没注意过它。可一旦有人为了「省 binlog 空间、省跨机房带宽」把它改成 MINIMAL，事故往往在几周后才浮现：Canal 同步到 Elasticsearch 的文档字段莫名变空、下游缓存被半行数据覆盖、Debezium 抛 NullPointerException、从库回放报 1032 Can&#39;t find record。 这篇文章把 binlog_row_image 拆到底：它写什么、为什么这么写、改了会破坏谁、以及 Java 侧怎么防。  一、先看清楚一条 UPDATE 在 binlog 里长什么样ROW 格式下，一条 UPDATE t SET b=2 WHERE id=1 会写成三个 ev...</div></div></div></a><a class="pagination-related" href="/2026/12/05/postgresql-wal-checkpoint-full-page-writes-deep-dive/" title="【PostgreSQL 深挖】WAL、Checkpoint 与全页写深度解析：一条 UPDATE 为什么写了 5 倍的数据"><div class="cover" style="background: var(--default-bg-color)"></div><div class="info text-center"><div class="info-1"><div class="info-item-1"><i class="far fa-calendar-alt fa-fw"></i> 2026-12-05</div><div class="info-item-2">【PostgreSQL 深挖】WAL、Checkpoint 与全页写深度解析：一条 UPDATE 为什么写了 5 倍的数据</div></div><div class="info-2"><div class="info-item-1">【PostgreSQL 深挖】WAL、Checkpoint 与全页写深度解析前言很多人第一次看 PostgreSQL 的磁盘写入量都会怀疑监控坏了：  业务侧明明只 UPDATE 了一行 200 字节的记录，pg_stat_wal.wal_bytes 却涨了 1KB 以上；再一看云盘 IO，写放大到了 4~6 倍。  这不是 bug，是 PostgreSQL 用磁盘写放大换崩溃一致性的结果。它由三件事叠加而成：  WAL 先写日志（Write-Ahead Logging）——数据页不能先落盘，日志必须先落盘； 全页写（full_page_writes）——checkpoint 之后每个数据页的第一次修改，要把整个 8KB 页写进 WAL，防止半写页（torn page）； checkpoint 刷脏 + WAL 回收——周期性地把共享缓冲区里的脏页刷到磁盘，并推进可回收的 WAL 位置。  这三件事互相耦合：checkpoint 越稀疏，崩溃恢复越慢、WAL 越多；checkpoint 越频繁，全页写越多、IO 尖刺越明显。调 PostgreSQL 的写性能，本质就是在”恢复时间...</div></div></div></a><a class="pagination-related" href="/2026/12/10/postgresql-toast-out-of-line-storage-deep-dive/" title="【PostgreSQL 深挖】TOAST 行外存储深度解析：一行 1MB 的 JSON 为什么没把 8KB 的页撑爆"><div class="cover" style="background: var(--default-bg-color)"></div><div class="info text-center"><div class="info-1"><div class="info-item-1"><i class="far fa-calendar-alt fa-fw"></i> 2026-12-10</div><div class="info-item-2">【PostgreSQL 深挖】TOAST 行外存储深度解析：一行 1MB 的 JSON 为什么没把 8KB 的页撑爆</div></div><div class="info-2"><div class="info-item-1">【PostgreSQL 深挖】TOAST 行外存储深度解析前言PostgreSQL 的页是 8KB。这是它从 1990 年代继承下来的物理约束，也是很多性能现象的根因。 但现实里，一张表存着 jsonb 大字段、text 长文、bytea 附件，单行轻松到几 MB——它并没有报错，也没有把页撑爆。救场的就是 TOAST（The Oversized-Attribute Storage Technique）。 TOAST 是 PG 里最「隐形」的子系统：平时你感觉不到它，一旦出问题就是三类典型症状——SELECT * 慢得离谱、表不大但磁盘炸了、更新一个字段却产生十倍写放大、VACUUM 永远追不上。 这篇文章把 TOAST 从页结构讲到 Java 侧的 JPA 落地。  一、问题的起点：元组不能跨页PG 的存储单位是页（block），默认 8KB： 123+--------------------------------------------------+| PageHeader (24B) | ItemId 数组 | 空闲空间 | 元组... |+---------------...</div></div></div></a><a class="pagination-related" href="/2026/12/07/postgresql-pg-stat-statements-query-attribution-deep-practice/" title="【PostgreSQL 深挖】pg_stat_statements 与查询性能归因：queryid 归一化、快照差分与计划漂移"><div class="cover" style="background: var(--default-bg-color)"></div><div class="info text-center"><div class="info-1"><div class="info-item-1"><i class="far fa-calendar-alt fa-fw"></i> 2026-12-07</div><div class="info-item-2">【PostgreSQL 深挖】pg_stat_statements 与查询性能归因：queryid 归一化、快照差分与计划漂移</div></div><div class="info-2"><div class="info-item-1">【PostgreSQL 深挖】pg_stat_statements 与查询性能归因前言PostgreSQL 的性能排查有一个绕不开的扩展：pg_stat_statements。几乎每篇 PG 调优文章都会写一句 CREATE EXTENSION pg_stat_statements; 然后 ORDER BY total_exec_time DESC LIMIT 10。 但真正上线之后你会发现，这个视图有几个非常容易踩的坑：  排第一的永远是 COMMIT，排第二的是 BEGIN； 一个慢查询被拆成了 5 个 queryid，因为 IN 列表长度不同； 明明周末跑批很慢，但 total_exec_time 排名里找不到它，因为它一天只跑一次； 加完索引后 mean_exec_time 降了，但业务变慢，因为 calls 涨了 10 倍； 视图里有个 queryid 突然消失，因为 pg_stat_statements.max 满了被淘汰。  这篇文章讲清楚 pg_stat_statements 的数据模型、归一化规则、差分采集方法与计划漂移识别，并给出 Java 侧的采集实现。  ...</div></div></div></a><a class="pagination-related" href="/2026/12/03/postgresql-index-types-gin-gist-brin-deep-dive/" title="【PostgreSQL 深挖】索引类型选型全解析：B-tree、GIN、GiST、BRIN 与部分&#x2F;表达式索引的 Java 落地"><div class="cover" style="background: var(--default-bg-color)"></div><div class="info text-center"><div class="info-1"><div class="info-item-1"><i class="far fa-calendar-alt fa-fw"></i> 2026-12-03</div><div class="info-item-2">【PostgreSQL 深挖】索引类型选型全解析：B-tree、GIN、GiST、BRIN 与部分&#x2F;表达式索引的 Java 落地</div></div><div class="info-2"><div class="info-item-1">【PostgreSQL 深挖】索引类型选型全解析：B-tree、GIN、GiST、BRIN 与部分&#x2F;表达式索引的 Java 落地前言MySQL 的索引世界基本围绕 B+ 树展开，而 PostgreSQL 把索引做成了可插拔的访问方法（Access Method）：B-tree 只是其中一种，此外还有 Hash、GIN、GiST、BRIN、SP-GiST。选错索引类型，轻则慢查询，重则写入放大十倍。 这篇文章解决三个问题：  五种索引各自适合什么数据与什么查询； 部分索引、表达式索引、INCLUDE 覆盖索引怎么用； Java（JPA &#x2F; MyBatis &#x2F; Flyway）落地时有哪些坑。  站内已有 postgresql-mvcc-autovacuum-bloat-deep-dive（MVCC 与膨胀）和 postgresql-performance-ha（高可用），本文专攻索引层，不重复。 一、五种索引访问方法对比   类型 结构 支持操作符 选择性 写入代价 典型场景    B-tree 平衡多路树 = &lt; &gt; BETWEEN IN、...</div></div></div></a></div></div></div><div class="aside-content" id="aside-content"><div class="card-widget card-info text-center"><div class="avatar-img"><img src="/img/butterfly-icon.png" onerror="this.onerror=null;this.src='/img/friend_404.gif'" alt="avatar"/></div><div class="author-info-name">东哥</div><div class="author-info-description">Java、SpringBoot、后端技术分享</div><div class="site-data"><a href="/archives/"><div class="headline">文章</div><div class="length-num">1052</div></a><a href="/tags/"><div class="headline">标签</div><div class="length-num">1138</div></a><a href="/categories/"><div class="headline">分类</div><div class="length-num">259</div></a></div><a id="card-info-btn" target="_blank" rel="noopener" href="https://github.com/jiweidong"><i class="fab fa-github"></i><span>关注我</span></a><div class="card-info-social-icons"><a class="social-icon" href="https://github.com/jiweidong" target="_blank" title="GitHub"><i class="fab fa-github" style="color: #24292e;"></i></a></div></div><div class="card-widget card-announcement"><div class="item-headline"><i class="fas fa-bullhorn fa-shake"></i><span>公告</span></div><div class="announcement_content">欢迎来到我的博客！分享技术和生活。</div></div><div class="sticky_layout"><div class="card-widget" id="card-toc"><div class="item-headline"><i class="fas fa-stream"></i><span>目录</span><span class="toc-percentage"></span></div><div class="toc-content"><ol class="toc"><li class="toc-item toc-level-1"><a class="toc-link" href="#%E3%80%90PostgreSQL-%E6%B7%B1%E6%8C%96%E3%80%91%E9%80%BB%E8%BE%91%E5%A4%8D%E5%88%B6%E6%B7%B1%E5%BA%A6%E8%A7%A3%E6%9E%90"><span class="toc-number">1.</span> <span class="toc-text">【PostgreSQL 深挖】逻辑复制深度解析</span></a><ol class="toc-child"><li class="toc-item toc-level-2"><a class="toc-link" href="#%E5%89%8D%E8%A8%80"><span class="toc-number">1.1.</span> <span class="toc-text">前言</span></a></li><li class="toc-item toc-level-2"><a class="toc-link" href="#%E4%B8%80%E3%80%81%E7%89%A9%E7%90%86%E5%A4%8D%E5%88%B6-vs-%E9%80%BB%E8%BE%91%E5%A4%8D%E5%88%B6"><span class="toc-number">1.2.</span> <span class="toc-text">一、物理复制 vs 逻辑复制</span></a></li><li class="toc-item toc-level-2"><a class="toc-link" href="#%E4%BA%8C%E3%80%81%E9%93%BE%E8%B7%AF%E7%BB%84%E6%88%90%EF%BC%9A%E5%9B%9B%E4%B8%AA%E8%A7%92%E8%89%B2"><span class="toc-number">1.3.</span> <span class="toc-text">二、链路组成：四个角色</span></a></li><li class="toc-item toc-level-2"><a class="toc-link" href="#%E4%B8%89%E3%80%81publication%EF%BC%9A%E5%8F%91%E5%B8%83%E4%BB%80%E4%B9%88"><span class="toc-number">1.4.</span> <span class="toc-text">三、publication：发布什么</span></a><ol class="toc-child"><li class="toc-item toc-level-3"><a class="toc-link" href="#REPLICA-IDENTITY%EF%BC%9AUPDATE-DELETE-%E7%9A%84%E5%AE%9A%E4%BD%8D%E4%BE%9D%E6%8D%AE"><span class="toc-number">1.4.1.</span> <span class="toc-text">REPLICA IDENTITY：UPDATE&#x2F;DELETE 的定位依据</span></a></li></ol></li><li class="toc-item toc-level-2"><a class="toc-link" href="#%E5%9B%9B%E3%80%81slot%EF%BC%9A%E6%9C%80%E5%AE%B9%E6%98%93%E8%A2%AB%E5%BF%BD%E8%A7%86%E7%9A%84%E7%A3%81%E7%9B%98%E6%9D%80%E6%89%8B"><span class="toc-number">1.5.</span> <span class="toc-text">四、slot：最容易被忽视的磁盘杀手</span></a></li><li class="toc-item toc-level-2"><a class="toc-link" href="#%E4%BA%94%E3%80%81%E9%80%BB%E8%BE%91%E5%A4%8D%E5%88%B6%E3%80%8C%E4%B8%8D%E5%A4%8D%E5%88%B6%E3%80%8D%E7%9A%84%E4%B8%9C%E8%A5%BF"><span class="toc-number">1.6.</span> <span class="toc-text">五、逻辑复制「不复制」的东西</span></a></li><li class="toc-item toc-level-2"><a class="toc-link" href="#%E5%85%AD%E3%80%81%E5%88%9D%E5%A7%8B%E5%90%8C%E6%AD%A5%EF%BC%9A%E5%A4%A7%E8%A1%A8%E6%9C%9F%E9%97%B4-slot-%E4%BC%9A%E6%94%92%E5%A4%9A%E5%B0%91-WAL"><span class="toc-number">1.7.</span> <span class="toc-text">六、初始同步：大表期间 slot 会攒多少 WAL</span></a></li><li class="toc-item toc-level-2"><a class="toc-link" href="#%E4%B8%83%E3%80%81%E5%86%B2%E7%AA%81%EF%BC%9A%E8%AE%A2%E9%98%85%E7%AB%AF%E5%8F%AF%E5%86%99%E5%B8%A6%E6%9D%A5%E7%9A%84%E6%8A%A5%E9%94%99"><span class="toc-number">1.8.</span> <span class="toc-text">七、冲突：订阅端可写带来的报错</span></a></li><li class="toc-item toc-level-2"><a class="toc-link" href="#%E5%85%AB%E3%80%81%E6%80%A7%E8%83%BD%EF%BC%9A%E5%8D%95-worker-%E6%98%AF%E9%BB%98%E8%AE%A4%E7%93%B6%E9%A2%88"><span class="toc-number">1.9.</span> <span class="toc-text">八、性能：单 worker 是默认瓶颈</span></a></li><li class="toc-item toc-level-2"><a class="toc-link" href="#%E4%B9%9D%E3%80%81Java-%E4%BE%A7%EF%BC%9A%E4%B8%8D%E7%94%A8-Debezium%EF%BC%8C%E8%87%AA%E7%A0%94%E9%80%BB%E8%BE%91%E8%A7%A3%E7%A0%81%E6%B6%88%E8%B4%B9%E8%80%85"><span class="toc-number">1.10.</span> <span class="toc-text">九、Java 侧：不用 Debezium，自研逻辑解码消费者</span></a></li><li class="toc-item toc-level-2"><a class="toc-link" href="#%E5%8D%81%E3%80%81%E4%B8%89%E7%A7%8D%E7%9C%9F%E5%AE%9E%E6%9E%B6%E6%9E%84%E7%94%A8%E6%B3%95"><span class="toc-number">1.11.</span> <span class="toc-text">十、三种真实架构用法</span></a><ol class="toc-child"><li class="toc-item toc-level-3"><a class="toc-link" href="#1-%E5%A4%A7%E7%89%88%E6%9C%AC%E5%8D%87%E7%BA%A7%EF%BC%8815-%E2%86%92-17%EF%BC%89%E9%9B%B6%E5%81%9C%E6%9C%BA"><span class="toc-number">1.11.1.</span> <span class="toc-text">1. 大版本升级（15 → 17）零停机</span></a></li><li class="toc-item toc-level-3"><a class="toc-link" href="#2-%E6%8B%86%E5%BA%93%EF%BC%88%E5%8D%95%E5%BA%93-%E2%86%92-%E6%8C%89%E4%B8%9A%E5%8A%A1%E5%88%86%E5%BA%93%EF%BC%89"><span class="toc-number">1.11.2.</span> <span class="toc-text">2. 拆库（单库 → 按业务分库）</span></a></li><li class="toc-item toc-level-3"><a class="toc-link" href="#3-CDC-%E5%88%B0%E6%90%9C%E7%B4%A2-%E6%95%B0%E4%BB%93"><span class="toc-number">1.11.3.</span> <span class="toc-text">3. CDC 到搜索&#x2F;数仓</span></a></li></ol></li><li class="toc-item toc-level-2"><a class="toc-link" href="#%E5%8D%81%E4%B8%80%E3%80%81%E8%B8%A9%E5%9D%91%E6%B8%85%E5%8D%95"><span class="toc-number">1.12.</span> <span class="toc-text">十一、踩坑清单</span></a></li><li class="toc-item toc-level-2"><a class="toc-link" href="#%E5%8D%81%E4%BA%8C%E3%80%81%E9%9D%A2%E8%AF%95%E8%BF%BD%E9%97%AE"><span class="toc-number">1.13.</span> <span class="toc-text">十二、面试追问</span></a></li><li class="toc-item toc-level-2"><a class="toc-link" href="#%E5%B0%8F%E7%BB%93"><span class="toc-number">1.14.</span> <span class="toc-text">小结</span></a></li></ol></li></ol></div></div><div class="card-widget card-recent-post"><div class="item-headline"><i class="fas fa-history"></i><span>最新文章</span></div><div class="aside-list"><div class="aside-list-item no-cover"><div class="content"><a class="title" href="/2026/12/10/llm-prompt-optimization-dspy-mipro-deep-dive/" title="【AI 工程化】Prompt 自动优化深度解析：DSPy、MIPRO 与 TextGrad 的能力边界和 Java 落地">【AI 工程化】Prompt 自动优化深度解析：DSPy、MIPRO 与 TextGrad 的能力边界和 Java 落地</a><time datetime="2026-12-10T00:20:00.000Z" title="发表于 2026-12-10 08:20:00">2026-12-10</time></div></div><div class="aside-list-item no-cover"><div class="content"><a class="title" href="/2026/12/10/java-llm-request-coalescing-singleflight-deep-practice/" title="【Java AI】LLM 请求合并（Single-Flight）深度实战：同一 Prompt 并发 200 次，只打一次上游">【Java AI】LLM 请求合并（Single-Flight）深度实战：同一 Prompt 并发 200 次，只打一次上游</a><time datetime="2026-12-10T00:15:00.000Z" title="发表于 2026-12-10 08:15:00">2026-12-10</time></div></div><div class="aside-list-item no-cover"><div class="content"><a class="title" href="/2026/12/10/postgresql-logical-replication-slot-publication-deep-dive/" title="【PostgreSQL 深挖】逻辑复制深度解析：publication、slot 与 WAL 堆积的真实边界">【PostgreSQL 深挖】逻辑复制深度解析：publication、slot 与 WAL 堆积的真实边界</a><time datetime="2026-12-10T00:10:00.000Z" title="发表于 2026-12-10 08:10:00">2026-12-10</time></div></div><div class="aside-list-item no-cover"><div class="content"><a class="title" href="/2026/12/10/postgresql-toast-out-of-line-storage-deep-dive/" title="【PostgreSQL 深挖】TOAST 行外存储深度解析：一行 1MB 的 JSON 为什么没把 8KB 的页撑爆">【PostgreSQL 深挖】TOAST 行外存储深度解析：一行 1MB 的 JSON 为什么没把 8KB 的页撑爆</a><time datetime="2026-12-10T00:05:00.000Z" title="发表于 2026-12-10 08:05:00">2026-12-10</time></div></div><div class="aside-list-item no-cover"><div class="content"><a class="title" href="/2026/12/10/mysql-binlog-row-image-minimal-noblob-full-deep-dive/" title="【MySQL 底层】binlog_row_image 深度解析：MINIMAL、NOBLOB 与 FULL 如何悄悄改变复制与 CDC">【MySQL 底层】binlog_row_image 深度解析：MINIMAL、NOBLOB 与 FULL 如何悄悄改变复制与 CDC</a><time datetime="2026-12-10T00:00:00.000Z" title="发表于 2026-12-10 08:00:00">2026-12-10</time></div></div></div></div></div></div></main><footer id="footer"><div class="footer-other"><div class="footer-copyright"><span class="copyright">&copy;&nbsp;2025 - 2026 By 东哥</span></div><div class="footer_custom_text"><div style="line-height: 1.8;">
+  <span>❤️ 分享Java、SpringBoot、后端技术</span><br>
+  <span><a href="https://github.com/jiweidong/" target="_blank" rel="noopener">京ICP备2026000001号</a></span><br>
+  <span><a href="https://github.com/jiweidong" target="_blank" rel="noopener">GitHub</a> | 
+  <a href="/sitemap.xml" target="_blank">站点地图</a></span>
+</div>
+</div></div></footer></div><div id="rightside"><div id="rightside-config-hide"><button id="readmode" type="button" title="阅读模式"><i class="fas fa-book-open"></i></button><button id="darkmode" type="button" title="日间和夜间模式切换"><i class="fas fa-adjust"></i></button><button id="hide-aside-btn" type="button" title="单栏和双栏切换"><i class="fas fa-arrows-alt-h"></i></button></div><div id="rightside-config-show"><button id="rightside-config" type="button" title="设置"><i class="fas fa-cog fa-spin"></i></button><button class="close" id="mobile-toc-button" type="button" title="目录"><i class="fas fa-list-ul"></i></button><button id="go-up" type="button" title="回到顶部"><span class="scroll-percent"></span><i class="fas fa-arrow-up"></i></button></div></div><div><script src="/js/utils.js?v=5.6.1"></script><script src="/js/main.js?v=5.6.1"></script><div class="js-pjax"></div><script async data-pjax src="//busuanzi.ibruce.info/busuanzi/2.3/busuanzi.pure.mini.js"></script></div></body></html>
