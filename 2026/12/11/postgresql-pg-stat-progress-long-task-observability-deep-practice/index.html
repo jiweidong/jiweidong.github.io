@@ -1,0 +1,496 @@
+<!DOCTYPE html><html lang="zh-CN" data-theme="light"><head><meta charset="UTF-8"><meta http-equiv="X-UA-Compatible" content="IE=edge"><meta name="viewport" content="width=device-width, initial-scale=1.0,viewport-fit=cover"><title>【PostgreSQL 深挖】长任务进度观测：pg_stat_progress_* 视图族、锁等待归因与 Java 采集 | 东哥的技术博客</title><meta name="author" content="东哥"><meta name="copyright" content="东哥"><meta name="format-detection" content="telephone=no"><meta name="theme-color" content="#ffffff"><meta name="description" content="【PostgreSQL 深挖】长任务进度观测前言线上有个真实场景：一张 2.4 亿行的订单表加索引，CREATE INDEX CONCURRENTLY 跑了 47 分钟。DBA 问「还要多久」，运维只能看 pg_stat_activity 里那一行 state &#x3D; active、query &#x3D; create index concurrently ...，除此之外一无所知。于是有了下面这段对话：">
+<meta property="og:type" content="article">
+<meta property="og:title" content="【PostgreSQL 深挖】长任务进度观测：pg_stat_progress_* 视图族、锁等待归因与 Java 采集">
+<meta property="og:url" content="https://jiweidong.github.io/2026/12/11/postgresql-pg-stat-progress-long-task-observability-deep-practice/index.html">
+<meta property="og:site_name" content="东哥的技术博客">
+<meta property="og:description" content="【PostgreSQL 深挖】长任务进度观测前言线上有个真实场景：一张 2.4 亿行的订单表加索引，CREATE INDEX CONCURRENTLY 跑了 47 分钟。DBA 问「还要多久」，运维只能看 pg_stat_activity 里那一行 state &#x3D; active、query &#x3D; create index concurrently ...，除此之外一无所知。于是有了下面这段对话：">
+<meta property="og:locale" content="zh_CN">
+<meta property="og:image" content="https://jiweidong.github.io/img/butterfly-icon.png">
+<meta property="article:published_time" content="2026-12-11T00:00:00.000Z">
+<meta property="article:modified_time" content="2026-12-11T00:03:57.557Z">
+<meta property="article:author" content="东哥">
+<meta property="article:tag" content="Java">
+<meta property="article:tag" content="PostgreSQL">
+<meta property="article:tag" content="可观测性">
+<meta property="article:tag" content="数据库">
+<meta name="twitter:card" content="summary">
+<meta name="twitter:image" content="https://jiweidong.github.io/img/butterfly-icon.png"><script type="application/ld+json">{
+  "@context": "https://schema.org",
+  "@type": "BlogPosting",
+  "headline": "【PostgreSQL 深挖】长任务进度观测：pg_stat_progress_* 视图族、锁等待归因与 Java 采集",
+  "url": "https://jiweidong.github.io/2026/12/11/postgresql-pg-stat-progress-long-task-observability-deep-practice/",
+  "image": "https://jiweidong.github.io/img/butterfly-icon.png",
+  "datePublished": "2026-12-11T00:00:00.000Z",
+  "dateModified": "2026-12-11T00:03:57.557Z",
+  "author": [
+    {
+      "@type": "Person",
+      "name": "东哥",
+      "url": "https://jiweidong.github.io"
+    }
+  ]
+}</script><link rel="shortcut icon" href="/img/favicon.png"><link rel="canonical" href="https://jiweidong.github.io/2026/12/11/postgresql-pg-stat-progress-long-task-observability-deep-practice/index.html"><link rel="preconnect" href="//cdn.jsdelivr.net"/><link rel="preconnect" href="//busuanzi.ibruce.info"/><link rel="stylesheet" href="/css/index.css?v=5.6.1"><link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/@fortawesome/fontawesome-free@7.3.1/css/all.min.css"><script>
+    (() => {
+      
+    const saveToLocal = {
+      set: (key, value, ttl) => {
+        const data = { value }
+
+        if (ttl != null) {
+          data.expiry = Date.now() + ttl * 86400000
+        }
+
+        localStorage.setItem(key, JSON.stringify(data))
+      },
+      get: key => {
+        const itemStr = localStorage.getItem(key)
+        if (!itemStr) return
+
+        try {
+          const data = JSON.parse(itemStr)
+
+          if (data.expiry && Date.now() > data.expiry) {
+            localStorage.removeItem(key)
+            return
+          }
+
+          return data.value
+        } catch {
+          localStorage.removeItem(key)
+        }
+      }
+    }
+
+    const scriptCache = new Map()
+    const cssCache = new Map()
+    window.btf = {
+      saveToLocal,
+      getScript: (url, attr = {}) => {
+        if (scriptCache.has(url)) {
+          return scriptCache.get(url)
+        }
+
+        const promise = new Promise((resolve, reject) => {
+          const script = document.createElement('script')
+
+          script.src = url
+          script.async = true
+
+          for (const key in attr) {
+            script.setAttribute(key, attr[key])
+          }
+
+          script.onload = resolve
+          script.onerror = reject
+
+          document.head.appendChild(script)
+        })
+
+        scriptCache.set(url, promise)
+
+        return promise
+      },
+      getCSS: (url, id) => {
+        if (cssCache.has(url)) {
+          return cssCache.get(url)
+        }
+
+        const promise = new Promise((resolve, reject) => {
+          const link = document.createElement('link')
+
+          link.rel = 'stylesheet'
+          link.href = url
+
+          if (id) {
+            link.id = id
+          }
+
+          link.onload = resolve
+          link.onerror = reject
+
+          document.head.appendChild(link)
+        })
+
+        cssCache.set(url, promise)
+
+        return promise
+      },
+      addGlobalFn: (key, fn, name = false, parent = window) => {
+        if (!false && key.startsWith('pjax')) return
+        const globalFn = parent.globalFn || {}
+        globalFn[key] = globalFn[key] || {}
+        globalFn[key][name || Object.keys(globalFn[key]).length] = fn
+        parent.globalFn = globalFn
+      }
+    }
+  
+      
+      const metaThemeColor = document.querySelector('meta[name="theme-color"]')
+      const activateDarkMode = () => {
+        document.documentElement.dataset.theme = 'dark'
+        if (metaThemeColor !== null) {
+          metaThemeColor.setAttribute('content', '#0d0d0d')
+        }
+      }
+      const activateLightMode = () => {
+        document.documentElement.dataset.theme = 'light'
+        if (metaThemeColor !== null) {
+          metaThemeColor.setAttribute('content', '#ffffff')
+        }
+      }
+
+      btf.activateDarkMode = activateDarkMode
+      btf.activateLightMode = activateLightMode
+
+      const theme = saveToLocal.get('theme')
+    
+          theme === 'dark' ? activateDarkMode() : theme === 'light' ? activateLightMode() : null
+        
+      
+      const asideStatus = saveToLocal.get('aside-status')
+      if (asideStatus !== undefined) {
+        document.documentElement.classList.toggle('hide-aside', asideStatus === 'hide')
+      }
+    
+      
+    const detectApple = () => {
+      if (/iPad|iPhone|iPod|Macintosh/.test(navigator.userAgent)) {
+        document.documentElement.classList.add('apple')
+      }
+    }
+    detectApple()
+  
+    })()
+  </script><script>const GLOBAL_CONFIG = {
+  root: '/',
+  algolia: undefined,
+  localSearch: undefined,
+  translate: undefined,
+  highlight: {"plugin":"highlight.js","highlightCopy":true,"highlightLang":true,"highlightHeightLimit":false,"highlightFullpage":false,"highlightMacStyle":false},
+  copy: {
+    success: '复制成功',
+    error: '复制失败',
+    noSupport: '浏览器不支持'
+  },
+  relativeDate: {
+    homepage: false,
+    post: false
+  },
+  runtime: '',
+  dateSuffix: {
+    just: '刚刚',
+    min: '分钟前',
+    hour: '小时前',
+    day: '天前',
+    month: '个月前'
+  },
+  copyright: undefined,
+  lightbox: 'null',
+  Snackbar: undefined,
+  infinitegrid: {
+    js: 'https://cdn.jsdelivr.net/npm/@egjs/infinitegrid@4.13.0/dist/infinitegrid.min.js',
+    buttonText: '加载更多'
+  },
+  isPhotoFigcaption: false,
+  islazyloadPlugin: false,
+  isAnchor: false,
+  percent: {
+    toc: true,
+    rightside: false,
+  },
+  autoDarkmode: false
+}</script><script id="config-diff">var GLOBAL_CONFIG_SITE = {
+  title: '【PostgreSQL 深挖】长任务进度观测：pg_stat_progress_* 视图族、锁等待归因与 Java 采集',
+  isHighlightShrink: false,
+  isToc: true,
+  pageType: 'post'
+}</script><link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/font-awesome/6.0.0-beta3/css/all.min.css"><meta name="generator" content="Hexo 8.1.2"></head><body><div id="sidebar"><div id="menu-mask"></div><div id="sidebar-menus"><div class="avatar-img text-center"><img src="/img/butterfly-icon.png" onerror="this.onerror=null;this.src='/img/friend_404.gif'" alt="avatar"/></div><div class="site-data text-center"><a href="/archives/"><div class="headline">文章</div><div class="length-num">1057</div></a><a href="/tags/"><div class="headline">标签</div><div class="length-num">1141</div></a><a href="/categories/"><div class="headline">分类</div><div class="length-num">260</div></a></div><div class="menus_items"><div class="menus_item"><a class="site-page" href="/"><i class="fa-fw fas fa-home"></i><span> 首页</span></a></div><div class="menus_item"><a class="site-page" href="/archives/"><i class="fa-fw fas fa-archive"></i><span> 归档</span></a></div><div class="menus_item"><a class="site-page" href="/categories/"><i class="fa-fw fas fa-folder-open"></i><span> 分类</span></a></div><div class="menus_item"><a class="site-page" href="/tags/"><i class="fa-fw fas fa-tags"></i><span> 标签</span></a></div><div class="menus_item"><a class="site-page" href="/about/"><i class="fa-fw fas fa-heart"></i><span> 关于</span></a></div></div></div></div><div class="post" id="body-wrap"><header class="post-bg" id="page-header"><nav id="nav"><span id="blog-info"><a class="nav-site-title" href="/"><span class="site-name">东哥的技术博客</span></a><a class="nav-page-title" href="/"><span class="site-name">【PostgreSQL 深挖】长任务进度观测：pg_stat_progress_* 视图族、锁等待归因与 Java 采集</span><span class="site-name"><i class="fa-solid fa-circle-arrow-left"></i><span>  返回首页</span></span></a></span><div id="menus"><div class="menus_items"><div class="menus_item"><a class="site-page" href="/"><i class="fa-fw fas fa-home"></i><span> 首页</span></a></div><div class="menus_item"><a class="site-page" href="/archives/"><i class="fa-fw fas fa-archive"></i><span> 归档</span></a></div><div class="menus_item"><a class="site-page" href="/categories/"><i class="fa-fw fas fa-folder-open"></i><span> 分类</span></a></div><div class="menus_item"><a class="site-page" href="/tags/"><i class="fa-fw fas fa-tags"></i><span> 标签</span></a></div><div class="menus_item"><a class="site-page" href="/about/"><i class="fa-fw fas fa-heart"></i><span> 关于</span></a></div></div><div id="toggle-menu"><span class="site-page"><i class="fas fa-bars fa-fw"></i></span></div></div></nav><div id="post-info"><h1 class="post-title">【PostgreSQL 深挖】长任务进度观测：pg_stat_progress_* 视图族、锁等待归因与 Java 采集</h1><div id="post-meta"><div class="meta-firstline"><span class="post-meta-date"><i class="far fa-calendar-alt fa-fw post-meta-icon"></i><span class="post-meta-label">发表于</span><time class="post-meta-date-created" datetime="2026-12-11T00:00:00.000Z" title="发表于 2026-12-11 08:00:00">2026-12-11</time><span class="post-meta-separator">|</span><i class="fas fa-history fa-fw post-meta-icon"></i><span class="post-meta-label">更新于</span><time class="post-meta-date-updated" datetime="2026-12-11T00:03:57.557Z" title="更新于 2026-12-11 08:03:57">2026-12-11</time></span><span class="post-meta-categories"><span class="post-meta-separator">|</span><i class="fas fa-inbox fa-fw post-meta-icon"></i><a class="post-meta-categories" href="/categories/PostgreSQL-%E6%B7%B1%E6%8C%96/">PostgreSQL 深挖</a></span></div><div class="meta-secondline"><span class="post-meta-separator">|</span><span class="post-meta-pv-cv" id="" data-flag-title=""><i class="far fa-eye fa-fw post-meta-icon"></i><span class="post-meta-label">浏览量:</span><span id="busuanzi_value_page_pv"><i class="fa-solid fa-spinner fa-spin"></i></span></span></div></div></div></header><main class="layout" id="content-inner"><div id="post"><article class="container post-content" id="article-container"><h1 id="【PostgreSQL-深挖】长任务进度观测"><a href="#【PostgreSQL-深挖】长任务进度观测" class="headerlink" title="【PostgreSQL 深挖】长任务进度观测"></a>【PostgreSQL 深挖】长任务进度观测</h1><h2 id="前言"><a href="#前言" class="headerlink" title="前言"></a>前言</h2><p>线上有个真实场景：一张 2.4 亿行的订单表加索引，<code>CREATE INDEX CONCURRENTLY</code> 跑了 47 分钟。DBA 问「还要多久」，运维只能看 <code>pg_stat_activity</code> 里那一行 <code>state = active</code>、<code>query = create index concurrently ...</code>，除此之外一无所知。于是有了下面这段对话：</p>
+<blockquote>
+<p>「能不能查进度？」<br>「没有百分比。」<br>「那怎么判断它是不是卡住了？」<br>「看它在等什么 wait_event。」</p>
+</blockquote>
+<p>这不是 PostgreSQL 的缺陷，而是它的设计取向：<strong>PG 是进程模型，一个后端进程干一件事，长任务天然没有中间反馈通道</strong>。MySQL 早在 <code>performance_schema</code> 里给了阶段表，PG 则是一步步补齐的——从 9.6 的 VACUUM 进度，到 12 的 CREATE INDEX &#x2F; CLUSTER，到 13 的 ANALYZE &#x2F; BASEBACKUP，到 14 的 COPY。</p>
+<p>这篇文章把 <code>pg_stat_progress_*</code> 这一族视图讲透：<strong>每个视图的字段语义、phase 状态机怎么读、为什么很多任务算不出百分比、怎么把它接进 Java 的指标体系、以及五个线上踩过的坑</strong>。最后给你一张和 MySQL <code>performance_schema</code> 的对照表，面试被问到「怎么观测长任务」时不至于只会说「看 slow log」。</p>
+<hr>
+<h2 id="一、先搞清楚：进度视图到底在观测什么"><a href="#一、先搞清楚：进度视图到底在观测什么" class="headerlink" title="一、先搞清楚：进度视图到底在观测什么"></a>一、先搞清楚：进度视图到底在观测什么</h2><p><code>pg_stat_progress_*</code> 不是「任务日志」，它是<strong>当前正在运行的后端进程的内部计数器快照</strong>。三个关键性质决定了它的用法：</p>
+<ol>
+<li><strong>只有当前值，没有历史</strong>。任务结束，行就消失。想要趋势，必须自己按固定间隔采样。</li>
+<li><strong>一个后端进程最多出现在一个视图里</strong>（同一个 pid 不会同时在 vacuum 和 create_index）。</li>
+<li><strong><code>phase</code> 是状态机的一个状态，不是百分比</strong>。百分比要自己用 <code>xxx_done / xxx_total</code> 算，而且<strong>有些任务压根没有 total</strong>。</li>
+</ol>
+<p>先看全家族：</p>
+<table>
+<thead>
+<tr>
+<th>视图</th>
+<th>引入版本</th>
+<th>观测对象</th>
+<th>有 total 吗</th>
+</tr>
+</thead>
+<tbody><tr>
+<td><code>pg_stat_progress_vacuum</code></td>
+<td>9.6</td>
+<td>VACUUM &#x2F; autovacuum</td>
+<td>❌ 只有 <code>heap_blks_total</code>，扫描进度不等于完成度</td>
+</tr>
+<tr>
+<td><code>pg_stat_progress_create_index</code></td>
+<td>12</td>
+<td>CREATE INDEX [CONCURRENTLY] &#x2F; REINDEX</td>
+<td>✅ <code>blocks_total</code> &#x2F; <code>tuples_total</code></td>
+</tr>
+<tr>
+<td><code>pg_stat_progress_cluster</code></td>
+<td>12</td>
+<td>CLUSTER &#x2F; VACUUM FULL</td>
+<td>✅ <code>heap_blks_total</code></td>
+</tr>
+<tr>
+<td><code>pg_stat_progress_basebackup</code></td>
+<td>13</td>
+<td>pg_basebackup</td>
+<td>✅ <code>backup_total</code>（流式时可能为 0）</td>
+</tr>
+<tr>
+<td><code>pg_stat_progress_analyze</code></td>
+<td>13</td>
+<td>ANALYZE</td>
+<td>✅ <code>sample_blks_total</code></td>
+</tr>
+<tr>
+<td><code>pg_stat_progress_copy</code></td>
+<td>14</td>
+<td>COPY FROM &#x2F; COPY TO</td>
+<td>✅ <code>bytes_total</code>（管道场景为 0）</td>
+</tr>
+</tbody></table>
+<p>注意第一行的坑：<code>pg_stat_progress_vacuum</code> 的 <code>heap_blks_scanned / heap_blks_total</code> 看起来像百分比，但它只是「扫到哪了」，后面还有 vacuuming indices、truncating heap、final cleanup 三个阶段，加起来可能比扫描本身还久。<strong>用扫描比例当完成度，会得到一个先冲到 90% 然后卡住不动的假进度条。</strong></p>
+<hr>
+<h2 id="二、create-index：最需要进度、也最容易误读"><a href="#二、create-index：最需要进度、也最容易误读" class="headerlink" title="二、create_index：最需要进度、也最容易误读"></a>二、create_index：最需要进度、也最容易误读</h2><p><code>pg_stat_progress_create_index</code> 的字段：</p>
+<table>
+<thead>
+<tr>
+<th>字段</th>
+<th>含义</th>
+</tr>
+</thead>
+<tbody><tr>
+<td><code>pid</code> &#x2F; <code>datname</code></td>
+<td>后端进程与库</td>
+</tr>
+<tr>
+<td><code>relid</code></td>
+<td>被建索引的表</td>
+</tr>
+<tr>
+<td><code>index_relid</code></td>
+<td>索引本身（REINDEX 时有值）</td>
+</tr>
+<tr>
+<td><code>command</code></td>
+<td><code>CREATE INDEX</code> &#x2F; <code>CREATE INDEX CONCURRENTLY</code> &#x2F; <code>REINDEX</code> &#x2F; <code>REINDEX CONCURRENTLY</code></td>
+</tr>
+<tr>
+<td><code>phase</code></td>
+<td>当前阶段</td>
+</tr>
+<tr>
+<td><code>lockers_total</code> &#x2F; <code>lockers_done</code></td>
+<td>并发建索引时要等的事务数&#x2F;已完成数</td>
+</tr>
+<tr>
+<td><code>current_locker_pid</code></td>
+<td>当前正在等的那个事务的 pid</td>
+</tr>
+<tr>
+<td><code>blocks_total</code> &#x2F; <code>blocks_done</code></td>
+<td>堆表块进度</td>
+</tr>
+<tr>
+<td><code>tuples_total</code> &#x2F; <code>tuples_done</code></td>
+<td>元组进度（部分阶段才有）</td>
+</tr>
+<tr>
+<td><code>partitions_total</code> &#x2F; <code>partitions_done</code></td>
+<td>分区表的分区进度</td>
+</tr>
+</tbody></table>
+<p><code>phase</code> 的取值与含义：</p>
+<table>
+<thead>
+<tr>
+<th>phase</th>
+<th>在干什么</th>
+<th>会不会「卡很久」</th>
+</tr>
+</thead>
+<tbody><tr>
+<td><code>initializing</code></td>
+<td>建索引元数据、拿快照</td>
+<td>正常很短</td>
+</tr>
+<tr>
+<td><code>waiting for readers</code></td>
+<td>等所有<strong>持有旧快照</strong>的事务结束</td>
+<td>⚠️ 长事务会把它按在这里</td>
+</tr>
+<tr>
+<td><code>building index</code></td>
+<td>实际扫描堆、构建索引</td>
+<td>长，但是健康的长</td>
+</tr>
+<tr>
+<td><code>waiting for writers</code></td>
+<td>等可能写入的并发事务</td>
+<td>⚠️ 长事务同样致命</td>
+</tr>
+<tr>
+<td><code>loading tuples</code></td>
+<td>仅 REINDEX CONCURRENTLY，把增量元组补进新索引</td>
+<td>通常很短</td>
+</tr>
+</tbody></table>
+<p><strong>这就是那句「卡在 waiting for readers」的真实含义</strong>：不是索引建得慢，而是你有一个跑了 40 分钟的只读事务（常见于导出任务、<code>pg_dump</code>、一个忘了提交的 REPEATABLE READ 事务）一直握着老快照，CONCURRENTLY 必须等它结束才能继续。这时候正确的动作不是加大 <code>maintenance_work_mem</code>，而是：</p>
+<figure class="highlight sql"><table><tr><td class="gutter"><pre><span class="line">1</span><br><span class="line">2</span><br><span class="line">3</span><br><span class="line">4</span><br><span class="line">5</span><br><span class="line">6</span><br></pre></td><td class="code"><pre><span class="line"><span class="comment">-- 谁在挡路</span></span><br><span class="line"><span class="keyword">SELECT</span> pid, state, xact_start, now() <span class="operator">-</span> xact_start <span class="keyword">AS</span> age, query</span><br><span class="line"><span class="keyword">FROM</span> pg_stat_activity</span><br><span class="line"><span class="keyword">WHERE</span> backend_xmin <span class="keyword">IS</span> <span class="keyword">NOT NULL</span></span><br><span class="line"><span class="keyword">ORDER</span> <span class="keyword">BY</span> age <span class="keyword">DESC</span></span><br><span class="line">LIMIT <span class="number">10</span>;</span><br></pre></td></tr></table></figure>
+
+<p><code>backend_xmin</code> 非空且 <code>xact_start</code> 很老，就是它。要么等，要么 <code>pg_cancel_backend</code>（先 cancel，别直接 terminate，terminate 会回滚整个事务，可能更慢）。</p>
+<p>进度怎么算才靠谱：</p>
+<figure class="highlight sql"><table><tr><td class="gutter"><pre><span class="line">1</span><br><span class="line">2</span><br><span class="line">3</span><br><span class="line">4</span><br><span class="line">5</span><br><span class="line">6</span><br><span class="line">7</span><br><span class="line">8</span><br><span class="line">9</span><br><span class="line">10</span><br></pre></td><td class="code"><pre><span class="line"><span class="keyword">SELECT</span></span><br><span class="line">  pid,</span><br><span class="line">  command,</span><br><span class="line">  phase,</span><br><span class="line">  <span class="keyword">CASE</span> <span class="keyword">WHEN</span> blocks_total <span class="operator">&gt;</span> <span class="number">0</span></span><br><span class="line">       <span class="keyword">THEN</span> round(<span class="number">100.0</span> <span class="operator">*</span> blocks_done <span class="operator">/</span> blocks_total, <span class="number">1</span>) <span class="keyword">END</span> <span class="keyword">AS</span> pct_by_blocks,</span><br><span class="line">  <span class="keyword">CASE</span> <span class="keyword">WHEN</span> tuples_total <span class="operator">&gt;</span> <span class="number">0</span></span><br><span class="line">       <span class="keyword">THEN</span> round(<span class="number">100.0</span> <span class="operator">*</span> tuples_done <span class="operator">/</span> tuples_total, <span class="number">1</span>) <span class="keyword">END</span> <span class="keyword">AS</span> pct_by_tuples,</span><br><span class="line">  lockers_total, lockers_done</span><br><span class="line"><span class="keyword">FROM</span> pg_stat_progress_create_index;</span><br></pre></td></tr></table></figure>
+
+<p><strong>别把两个百分比混着展示</strong>。在 <code>building index</code> 阶段用 blocks 算，在 <code>loading tuples</code> 阶段用 tuples 算，否则进度条会倒退。</p>
+<hr>
+<h2 id="三、cluster-analyze-copy-basebackup：各自的读法"><a href="#三、cluster-analyze-copy-basebackup：各自的读法" class="headerlink" title="三、cluster &#x2F; analyze &#x2F; copy &#x2F; basebackup：各自的读法"></a>三、cluster &#x2F; analyze &#x2F; copy &#x2F; basebackup：各自的读法</h2><h3 id="3-1-cluster（CLUSTER、VACUUM-FULL）"><a href="#3-1-cluster（CLUSTER、VACUUM-FULL）" class="headerlink" title="3.1 cluster（CLUSTER、VACUUM FULL）"></a>3.1 cluster（CLUSTER、VACUUM FULL）</h3><figure class="highlight sql"><table><tr><td class="gutter"><pre><span class="line">1</span><br><span class="line">2</span><br><span class="line">3</span><br><span class="line">4</span><br><span class="line">5</span><br></pre></td><td class="code"><pre><span class="line"><span class="keyword">SELECT</span> pid, command, phase,</span><br><span class="line">       heap_tuples_scanned, heap_tuples_written,</span><br><span class="line">       heap_blks_total, heap_blks_scanned,</span><br><span class="line">       index_rebuild_count</span><br><span class="line"><span class="keyword">FROM</span> pg_stat_progress_cluster;</span><br></pre></td></tr></table></figure>
+
+<p>phase 序列：<code>initializing</code> → <code>seq scanning heap</code> → <code>index scanning heap</code> → <code>sorting tuples</code> → <code>writing new heap</code> → <code>swapping relation files</code> → <code>rebuilding index</code> → <code>performing final cleanup</code>。</p>
+<p>两个经验：</p>
+<ul>
+<li><strong><code>swapping relation files</code> 阶段没有计数器在动</strong>，但它没卡，只是在换文件。这时候如果告警规则是「计数器 10 分钟不变就报警」，会误报。规则要按 phase 区分。</li>
+<li><code>VACUUM FULL</code> 也走这个视图（<code>command = &#39;VACUUM FULL&#39;</code>），不是 <code>pg_stat_progress_vacuum</code>。这是很多人第一次查不到 VACUUM FULL 进度的原因。</li>
+</ul>
+<h3 id="3-2-analyze"><a href="#3-2-analyze" class="headerlink" title="3.2 analyze"></a>3.2 analyze</h3><figure class="highlight sql"><table><tr><td class="gutter"><pre><span class="line">1</span><br><span class="line">2</span><br><span class="line">3</span><br><span class="line">4</span><br><span class="line">5</span><br><span class="line">6</span><br></pre></td><td class="code"><pre><span class="line"><span class="keyword">SELECT</span> pid, relid::regclass, phase,</span><br><span class="line">       sample_blks_total, sample_blks_scanned,</span><br><span class="line">       ext_stats_total, ext_stats_computed,</span><br><span class="line">       child_tables_total, child_tables_done,</span><br><span class="line">       current_child_table_relid::regclass</span><br><span class="line"><span class="keyword">FROM</span> pg_stat_progress_analyze;</span><br></pre></td></tr></table></figure>
+
+<p>phase：<code>acquiring sample rows</code> → <code>acquiring inherited sample rows</code> → <code>computing statistics</code> → <code>finalizing acquire</code>（PG 源码里的拼写就是 <code>finalizing acquire</code>，不是 <code>acquiring</code>，写监控规则时别手抖改错）。</p>
+<p>分区表或继承表多的时候，<code>child_tables_done / child_tables_total</code> 是最直观的进度。</p>
+<h3 id="3-3-copy"><a href="#3-3-copy" class="headerlink" title="3.3 copy"></a>3.3 copy</h3><figure class="highlight sql"><table><tr><td class="gutter"><pre><span class="line">1</span><br><span class="line">2</span><br><span class="line">3</span><br><span class="line">4</span><br></pre></td><td class="code"><pre><span class="line"><span class="keyword">SELECT</span> pid, relid::regclass, command, type,</span><br><span class="line">       bytes_processed, bytes_total,</span><br><span class="line">       tuples_processed, tuples_excluded</span><br><span class="line"><span class="keyword">FROM</span> pg_stat_progress_copy;</span><br></pre></td></tr></table></figure>
+
+<p><code>type</code> 是 <code>FILE</code> &#x2F; <code>PIPE</code> &#x2F; <code>CALLBACK</code>。<strong>从管道（<code>COPY FROM STDIN</code>）进来的数据没有 <code>bytes_total</code></strong>，只有已处理字节数——因为源头是流，PG 不知道总量。做 UI 时这种情况只能显示「已处理 X MB」，不要硬凑百分比。</p>
+<h3 id="3-4-basebackup"><a href="#3-4-basebackup" class="headerlink" title="3.4 basebackup"></a>3.4 basebackup</h3><figure class="highlight sql"><table><tr><td class="gutter"><pre><span class="line">1</span><br><span class="line">2</span><br><span class="line">3</span><br></pre></td><td class="code"><pre><span class="line"><span class="keyword">SELECT</span> pid, phase, backup_total, backup_streamed,</span><br><span class="line">       tablespaces_total, tablespaces_streamed</span><br><span class="line"><span class="keyword">FROM</span> pg_stat_progress_basebackup;</span><br></pre></td></tr></table></figure>
+
+<p>phase：<code>initializing</code> → <code>starting backup</code> → <code>streaming database files</code> → <code>transferring wal files</code>&#x2F;<code>waiting for wal archiving</code> → <code>finalizing backup</code>。</p>
+<p><strong><code>backup_total</code> 为 0 是合法状态</strong>，表示服务端在流式发送、事先不知道总量（<code>--no-estimate-size</code> 或老版本客户端）。监控里不能把它当除零错误炸掉。</p>
+<hr>
+<h2 id="四、把它接进-Java：一个可用的采样器"><a href="#四、把它接进-Java：一个可用的采样器" class="headerlink" title="四、把它接进 Java：一个可用的采样器"></a>四、把它接进 Java：一个可用的采样器</h2><p>生产上我们不会让人盯着 <code>psql</code>。做法是：<strong>每 5 秒采样一次，落地为指标 + 保留最近 N 次的 phase 序列</strong>，用「phase 停留时长」而不是「进度百分比」做告警主信号。</p>
+<h3 id="4-1-统一采样-SQL"><a href="#4-1-统一采样-SQL" class="headerlink" title="4.1 统一采样 SQL"></a>4.1 统一采样 SQL</h3><p>把五个视图归一化成同一张结构，方便一个循环处理：</p>
+<figure class="highlight sql"><table><tr><td class="gutter"><pre><span class="line">1</span><br><span class="line">2</span><br><span class="line">3</span><br><span class="line">4</span><br><span class="line">5</span><br><span class="line">6</span><br><span class="line">7</span><br><span class="line">8</span><br><span class="line">9</span><br><span class="line">10</span><br><span class="line">11</span><br><span class="line">12</span><br><span class="line">13</span><br><span class="line">14</span><br><span class="line">15</span><br><span class="line">16</span><br><span class="line">17</span><br><span class="line">18</span><br><span class="line">19</span><br><span class="line">20</span><br><span class="line">21</span><br><span class="line">22</span><br><span class="line">23</span><br><span class="line">24</span><br><span class="line">25</span><br></pre></td><td class="code"><pre><span class="line"><span class="keyword">WITH</span> tasks <span class="keyword">AS</span> (</span><br><span class="line">  <span class="keyword">SELECT</span> <span class="string">&#x27;vacuum&#x27;</span> <span class="keyword">AS</span> kind, pid, datname, relid, phase,</span><br><span class="line">         heap_blks_scanned <span class="keyword">AS</span> done, heap_blks_total <span class="keyword">AS</span> total, <span class="keyword">NULL</span>::<span class="type">bigint</span> <span class="keyword">AS</span> aux</span><br><span class="line">  <span class="keyword">FROM</span> pg_stat_progress_vacuum</span><br><span class="line">  <span class="keyword">UNION</span> <span class="keyword">ALL</span></span><br><span class="line">  <span class="keyword">SELECT</span> <span class="string">&#x27;create_index&#x27;</span>, pid, datname, relid, phase,</span><br><span class="line">         blocks_done, blocks_total, tuples_done</span><br><span class="line">  <span class="keyword">FROM</span> pg_stat_progress_create_index</span><br><span class="line">  <span class="keyword">UNION</span> <span class="keyword">ALL</span></span><br><span class="line">  <span class="keyword">SELECT</span> <span class="string">&#x27;cluster&#x27;</span>, pid, datname, relid, phase,</span><br><span class="line">         heap_blks_scanned, heap_blks_total, heap_tuples_written</span><br><span class="line">  <span class="keyword">FROM</span> pg_stat_progress_cluster</span><br><span class="line">  <span class="keyword">UNION</span> <span class="keyword">ALL</span></span><br><span class="line">  <span class="keyword">SELECT</span> <span class="string">&#x27;analyze&#x27;</span>, pid, datname, relid, phase,</span><br><span class="line">         sample_blks_scanned, sample_blks_total, ext_stats_computed</span><br><span class="line">  <span class="keyword">FROM</span> pg_stat_progress_analyze</span><br><span class="line">  <span class="keyword">UNION</span> <span class="keyword">ALL</span></span><br><span class="line">  <span class="keyword">SELECT</span> <span class="string">&#x27;copy&#x27;</span>, pid, datname, relid, phase,</span><br><span class="line">         bytes_processed, <span class="built_in">NULLIF</span>(bytes_total, <span class="number">0</span>), tuples_processed</span><br><span class="line">  <span class="keyword">FROM</span> pg_stat_progress_copy</span><br><span class="line">)</span><br><span class="line"><span class="keyword">SELECT</span> t.<span class="operator">*</span>, a.query, a.usename, a.wait_event_type, a.wait_event,</span><br><span class="line">       now() <span class="operator">-</span> a.xact_start <span class="keyword">AS</span> xact_age</span><br><span class="line"><span class="keyword">FROM</span> tasks t</span><br><span class="line"><span class="keyword">LEFT</span> <span class="keyword">JOIN</span> pg_stat_activity a <span class="keyword">USING</span> (pid);</span><br></pre></td></tr></table></figure>
+
+<h3 id="4-2-Java-采样器"><a href="#4-2-Java-采样器" class="headerlink" title="4.2 Java 采样器"></a>4.2 Java 采样器</h3><figure class="highlight java"><table><tr><td class="gutter"><pre><span class="line">1</span><br><span class="line">2</span><br><span class="line">3</span><br><span class="line">4</span><br><span class="line">5</span><br><span class="line">6</span><br><span class="line">7</span><br><span class="line">8</span><br><span class="line">9</span><br><span class="line">10</span><br><span class="line">11</span><br><span class="line">12</span><br><span class="line">13</span><br><span class="line">14</span><br><span class="line">15</span><br><span class="line">16</span><br><span class="line">17</span><br><span class="line">18</span><br><span class="line">19</span><br><span class="line">20</span><br><span class="line">21</span><br><span class="line">22</span><br><span class="line">23</span><br><span class="line">24</span><br><span class="line">25</span><br><span class="line">26</span><br><span class="line">27</span><br><span class="line">28</span><br><span class="line">29</span><br><span class="line">30</span><br><span class="line">31</span><br><span class="line">32</span><br><span class="line">33</span><br><span class="line">34</span><br><span class="line">35</span><br><span class="line">36</span><br><span class="line">37</span><br><span class="line">38</span><br><span class="line">39</span><br><span class="line">40</span><br><span class="line">41</span><br><span class="line">42</span><br><span class="line">43</span><br><span class="line">44</span><br><span class="line">45</span><br><span class="line">46</span><br><span class="line">47</span><br><span class="line">48</span><br><span class="line">49</span><br><span class="line">50</span><br><span class="line">51</span><br><span class="line">52</span><br><span class="line">53</span><br><span class="line">54</span><br><span class="line">55</span><br><span class="line">56</span><br><span class="line">57</span><br><span class="line">58</span><br><span class="line">59</span><br><span class="line">60</span><br><span class="line">61</span><br><span class="line">62</span><br></pre></td><td class="code"><pre><span class="line"><span class="meta">@Component</span></span><br><span class="line"><span class="keyword">public</span> <span class="keyword">class</span> <span class="title class_">PgProgressSampler</span> &#123;</span><br><span class="line"></span><br><span class="line">    <span class="keyword">private</span> <span class="keyword">static</span> <span class="keyword">final</span> <span class="type">Logger</span> <span class="variable">log</span> <span class="operator">=</span> LoggerFactory.getLogger(PgProgressSampler.class);</span><br><span class="line">    <span class="keyword">private</span> <span class="keyword">final</span> JdbcTemplate jdbc;</span><br><span class="line">    <span class="keyword">private</span> <span class="keyword">final</span> MeterRegistry meters;</span><br><span class="line">    <span class="comment">// pid -&gt; 上一次的 (phase, 时间戳, 计数器)</span></span><br><span class="line">    <span class="keyword">private</span> <span class="keyword">final</span> Map&lt;Integer, PhaseState&gt; states = <span class="keyword">new</span> <span class="title class_">ConcurrentHashMap</span>&lt;&gt;();</span><br><span class="line"></span><br><span class="line">    <span class="keyword">public</span> <span class="title function_">PgProgressSampler</span><span class="params">(JdbcTemplate jdbc, MeterRegistry meters)</span> &#123;</span><br><span class="line">        <span class="built_in">this</span>.jdbc = jdbc;</span><br><span class="line">        <span class="built_in">this</span>.meters = meters;</span><br><span class="line">    &#125;</span><br><span class="line"></span><br><span class="line">    <span class="meta">@Scheduled(fixedDelay = 5_000)</span></span><br><span class="line">    <span class="keyword">public</span> <span class="keyword">void</span> <span class="title function_">sample</span><span class="params">()</span> &#123;</span><br><span class="line">        List&lt;Map&lt;String, Object&gt;&gt; rows;</span><br><span class="line">        <span class="keyword">try</span> &#123;</span><br><span class="line">            rows = jdbc.queryForList(SAMPLE_SQL);</span><br><span class="line">        &#125; <span class="keyword">catch</span> (DataAccessException e) &#123;</span><br><span class="line">            <span class="comment">// 视图权限不足或版本不支持，降级为一次告警后跳过，不要每 5 秒刷屏</span></span><br><span class="line">            log.warn(<span class="string">&quot;pg progress sample failed: &#123;&#125;&quot;</span>, e.getMessage());</span><br><span class="line">            <span class="keyword">return</span>;</span><br><span class="line">        &#125;</span><br><span class="line">        Set&lt;Integer&gt; alive = <span class="keyword">new</span> <span class="title class_">HashSet</span>&lt;&gt;();</span><br><span class="line">        <span class="keyword">for</span> (Map&lt;String, Object&gt; r : rows) &#123;</span><br><span class="line">            <span class="type">int</span> <span class="variable">pid</span> <span class="operator">=</span> ((Number) r.get(<span class="string">&quot;pid&quot;</span>)).intValue();</span><br><span class="line">            alive.add(pid);</span><br><span class="line">            <span class="type">String</span> <span class="variable">kind</span> <span class="operator">=</span> (String) r.get(<span class="string">&quot;kind&quot;</span>);</span><br><span class="line">            <span class="type">String</span> <span class="variable">phase</span> <span class="operator">=</span> (String) r.get(<span class="string">&quot;phase&quot;</span>);</span><br><span class="line"></span><br><span class="line">            <span class="type">PhaseState</span> <span class="variable">st</span> <span class="operator">=</span> states.computeIfAbsent(pid, k -&gt; <span class="keyword">new</span> <span class="title class_">PhaseState</span>(kind, phase));</span><br><span class="line">            <span class="keyword">if</span> (!st.phase.equals(phase)) &#123;</span><br><span class="line">                log.info(<span class="string">&quot;pg task pid=&#123;&#125; kind=&#123;&#125; phase &#123;&#125; -&gt; &#123;&#125;&quot;</span>, pid, kind, st.phase, phase);</span><br><span class="line">                st.phase = phase;</span><br><span class="line">                st.phaseSince = System.currentTimeMillis();</span><br><span class="line">            &#125;</span><br><span class="line">            <span class="type">long</span> <span class="variable">stuckMs</span> <span class="operator">=</span> System.currentTimeMillis() - st.phaseSince;</span><br><span class="line"></span><br><span class="line">            meters.gauge(<span class="string">&quot;pg.task.stuck.seconds&quot;</span>,</span><br><span class="line">                    Tags.of(<span class="string">&quot;kind&quot;</span>, kind, <span class="string">&quot;phase&quot;</span>, phase), st, s -&gt; stuckMs / <span class="number">1000.0</span>);</span><br><span class="line">            meters.gauge(<span class="string">&quot;pg.task.progress.ratio&quot;</span>,</span><br><span class="line">                    Tags.of(<span class="string">&quot;kind&quot;</span>, kind), st, s -&gt; ratio(r));</span><br><span class="line">        &#125;</span><br><span class="line">        <span class="comment">// 任务结束，清理状态并上报一次总时长</span></span><br><span class="line">        states.keySet().retainAll(alive);</span><br><span class="line">    &#125;</span><br><span class="line"></span><br><span class="line">    <span class="keyword">private</span> <span class="type">double</span> <span class="title function_">ratio</span><span class="params">(Map&lt;String, Object&gt; r)</span> &#123;</span><br><span class="line">        <span class="type">Number</span> <span class="variable">done</span> <span class="operator">=</span> (Number) r.get(<span class="string">&quot;done&quot;</span>);</span><br><span class="line">        <span class="type">Number</span> <span class="variable">total</span> <span class="operator">=</span> (Number) r.get(<span class="string">&quot;total&quot;</span>);</span><br><span class="line">        <span class="keyword">if</span> (done == <span class="literal">null</span> || total == <span class="literal">null</span> || total.longValue() &lt;= <span class="number">0</span>) <span class="keyword">return</span> -<span class="number">1</span>; <span class="comment">// -1 表示不可计算</span></span><br><span class="line">        <span class="keyword">return</span> Math.min(<span class="number">1.0</span>, done.doubleValue() / total.doubleValue());</span><br><span class="line">    &#125;</span><br><span class="line"></span><br><span class="line">    <span class="keyword">static</span> <span class="keyword">final</span> <span class="keyword">class</span> <span class="title class_">PhaseState</span> &#123;</span><br><span class="line">        <span class="keyword">final</span> String kind;</span><br><span class="line">        String phase;</span><br><span class="line">        <span class="type">long</span> <span class="variable">phaseSince</span> <span class="operator">=</span> System.currentTimeMillis();</span><br><span class="line">        PhaseState(String kind, String phase) &#123; <span class="built_in">this</span>.kind = kind; <span class="built_in">this</span>.phase = phase; &#125;</span><br><span class="line">    &#125;</span><br><span class="line">&#125;</span><br></pre></td></tr></table></figure>
+
+<p>几个工程细节，都是踩出来的：</p>
+<ul>
+<li><strong><code>ratio</code> 返回 -1 表示「不可算」</strong>，不要让 Micrometer 里出现 NaN 或除零；看板上把 -1 渲染成「进行中」而不是 0%。</li>
+<li><strong><code>states.keySet().retainAll(alive)</code> 是必须的</strong>，否则 pid 复用后你会把新任务误认为老任务，phase 停留时长直接错乱。</li>
+<li><strong>采样本身有成本</strong>：五个视图都是内存结构，开销很小，但如果库上有几十个 autovacuum 同时跑，<code>LEFT JOIN pg_stat_activity</code> 会扫全表。5 秒一次、限制在上百行以内是安全的；1 秒一次就没必要了。</li>
+</ul>
+<h3 id="4-3-告警规则：盯-phase，不盯百分比"><a href="#4-3-告警规则：盯-phase，不盯百分比" class="headerlink" title="4.3 告警规则：盯 phase，不盯百分比"></a>4.3 告警规则：盯 phase，不盯百分比</h3><table>
+<thead>
+<tr>
+<th>规则</th>
+<th>条件</th>
+<th>说明</th>
+</tr>
+</thead>
+<tbody><tr>
+<td>阶段停滞</td>
+<td>同一 <code>kind + phase</code> 持续 &gt; 15min 且计数器未变</td>
+<td>排除 <code>swapping relation files</code>、<code>waiting for wal archiving</code> 这类「本来就不动」的阶段</td>
+</tr>
+<tr>
+<td>锁等待型停滞</td>
+<td><code>phase = waiting for readers/writers</code> 持续 &gt; 5min</td>
+<td>直接附带 <code>current_locker_pid</code> 和它的事务年龄</td>
+</tr>
+<tr>
+<td>长事务共犯</td>
+<td>存在 <code>xact_age &gt; 30min</code> 且 <code>backend_xmin</code> 非空</td>
+<td>这是 CONCURRENTLY 卡死的根因，提前报</td>
+</tr>
+<tr>
+<td>复制&#x2F;备份场景</td>
+<td><code>backup_streamed</code> 10min 不涨</td>
+<td>通常是 WAL 堆积或网络问题</td>
+</tr>
+</tbody></table>
+<p><strong>不要设置「进度 30 分钟没到 50% 就报警」</strong>。表大小差两个数量级，这种规则只会被静音。</p>
+<hr>
+<h2 id="五、五个线上坑"><a href="#五、五个线上坑" class="headerlink" title="五、五个线上坑"></a>五、五个线上坑</h2><p><strong>坑 1：视图查不到，不代表任务没跑。</strong><br><code>pg_stat_progress_*</code> 只反映<strong>当前实例</strong>上<strong>当前后端</strong>的状态。备库上执行的长查询、另一个实例上的任务，都查不到。另外普通用户默认看不到别人的行，需要 <code>pg_read_all_stats</code> 角色（PG 10+）：</p>
+<figure class="highlight sql"><table><tr><td class="gutter"><pre><span class="line">1</span><br></pre></td><td class="code"><pre><span class="line"><span class="keyword">GRANT</span> pg_read_all_stats <span class="keyword">TO</span> monitor_user;</span><br></pre></td></tr></table></figure>
+
+<p><strong>坑 2：把 autovacuum 当手动 VACUUM 处理。</strong><br>autovacuum 的进度也在 <code>pg_stat_progress_vacuum</code> 里，但它的 pid 对应的 <code>backend_type = &#39;autovacuum worker&#39;</code>。监控里把两者混在一起统计，会得到「VACUUM 数量暴涨」的假警报。用 <code>pg_stat_activity.backend_type</code> 区分。</p>
+<p><strong>坑 3：<code>waiting for readers</code> 时去调 <code>maintenance_work_mem</code>。</strong><br>这个阶段根本不建索引，调内存无效。真正要做的是找出老快照事务。反过来，在 <code>building index</code> 阶段，<code>maintenance_work_mem</code> 不够会导致索引构建落盘（外部排序），这才是该调参数的时机。</p>
+<p><strong>坑 4：以为 <code>CREATE INDEX CONCURRENTLY</code> 失败会留下干净现场。</strong><br>它会留下一个 <code>INVALID</code> 索引。重跑之前必须：</p>
+<figure class="highlight sql"><table><tr><td class="gutter"><pre><span class="line">1</span><br><span class="line">2</span><br><span class="line">3</span><br><span class="line">4</span><br></pre></td><td class="code"><pre><span class="line"><span class="keyword">SELECT</span> indexrelid::regclass, indrelid::regclass, indisvalid</span><br><span class="line"><span class="keyword">FROM</span> pg_index <span class="keyword">WHERE</span> <span class="keyword">NOT</span> indisvalid;</span><br><span class="line"></span><br><span class="line"><span class="keyword">DROP</span> INDEX CONCURRENTLY IF <span class="keyword">EXISTS</span> idx_xxx;  <span class="comment">-- 确认后再删</span></span><br></pre></td></tr></table></figure>
+
+<p>否则第二次 <code>CREATE INDEX CONCURRENTLY</code> 会因为同名对象存在直接报错，而你可能以为「上次没建成所以可以直接重跑」。</p>
+<p><strong>坑 5：采样频率与「进度倒退」的错觉。</strong><br><code>blocks_done</code> 在某些阶段会重置（比如 REINDEX CONCURRENTLY 进入 <code>loading tuples</code>），如果前端直接画折线，用户会看到进度从 100% 掉到 5%。后端要在 phase 变化时打一个「阶段切换」事件，前端按阶段分段展示，而不是拼成一条全局进度条。</p>
+<hr>
+<h2 id="六、和-MySQL-的对照"><a href="#六、和-MySQL-的对照" class="headerlink" title="六、和 MySQL 的对照"></a>六、和 MySQL 的对照</h2><table>
+<thead>
+<tr>
+<th>维度</th>
+<th>PostgreSQL</th>
+<th>MySQL</th>
+</tr>
+</thead>
+<tbody><tr>
+<td>载体</td>
+<td><code>pg_stat_progress_*</code> 视图，一个任务一个视图</td>
+<td><code>performance_schema</code> 的 stage 表 + <code>INFORMATION_SCHEMA.PROCESSLIST</code></td>
+</tr>
+<tr>
+<td>粒度</td>
+<td>块&#x2F;元组&#x2F;字节级计数器</td>
+<td>stage 事件（<code>stage/sql/...</code>），部分有 <code>WORK_COMPLETED/WORK_ESTIMATED</code></td>
+</tr>
+<tr>
+<td>历史</td>
+<td>无，需自采</td>
+<td><code>events_stages_history_long</code> 有限保留</td>
+</tr>
+<tr>
+<td>并发任务</td>
+<td>每个后端一行</td>
+<td>每个线程多行 stage</td>
+</tr>
+<tr>
+<td>长事务阻塞</td>
+<td>显式 <code>waiting for readers/writers</code> + <code>lockers_*</code></td>
+<td>通过 <code>metadata_locks</code> &#x2F; <code>innodb_trx</code> 推断</td>
+</tr>
+<tr>
+<td>典型盲区</td>
+<td>VACUUM 无总进度、管道 COPY 无总量</td>
+<td>stage 粒度粗，DDL 进度视版本而定</td>
+</tr>
+</tbody></table>
+<p>一句话总结差异：<strong>MySQL 是「事件流」，PG 是「状态快照」</strong>。所以 MySQL 侧适合看「这一步花了多久」，PG 侧适合看「现在卡在哪一步、卡了多久」。</p>
+<hr>
+<h2 id="七、面试追问"><a href="#七、面试追问" class="headerlink" title="七、面试追问"></a>七、面试追问</h2><p><strong>Q1：为什么 <code>pg_stat_progress_vacuum</code> 没有百分比？</strong><br>因为 VACUUM 的工作量在开始前不可知：dead tuple 的分布、索引数量、是否能 truncate 空页、freeze 需求都影响总工作量。<code>heap_blks_total</code> 只是堆的块数，扫描完还要清索引、清堆、截断、清理，这些阶段的成本无法预估。给出百分比反而是误导。</p>
+<p><strong>Q2：<code>CREATE INDEX CONCURRENTLY</code> 为什么会「卡住」？</strong><br>它要经历两次「等所有并发事务」：开始建之前等持有旧快照的读事务（<code>waiting for readers</code>），建完之后等可能写入的事务（<code>waiting for writers</code>），靠 <code>SnapshotAny</code>&#x2F;<code>XactLockTableWait</code> 保证不遗漏。任何一个长事务都会把它按在那里。诊断看 <code>pg_stat_activity.backend_xmin</code> 和 <code>pg_locks</code>。</p>
+<p><strong>Q3：进度视图能查到历史任务吗？</strong><br>不能。它是当前后端进程的内存计数器，任务结束即消失。要历史只能自己按间隔采样落库，或者用 <code>pg_stat_statements</code>（但它记的是语句级统计，不含阶段进度）。</p>
+<p><strong>Q4：采样会不会影响性能？</strong><br>视图本身是读内存，成本可忽略。真正的成本在 <code>JOIN pg_stat_activity</code>（每行要拿锁）和高频轮询。5–15 秒一次、只取前 N 行是安全区间。</p>
+<p><strong>Q5：怎么判断一个长任务是「慢」还是「死」？</strong><br>三个信号叠加：① <code>phase</code> 是否在变；② 对应计数器是否在涨；③ <code>wait_event</code> 是什么。<code>wait_event_type = Lock</code> 说明在等锁，<code>IO</code> 说明在等磁盘，空且计数器在涨说明在算。三者都不动超过 15 分钟，才叫「疑似死」。</p>
+<hr>
+<h2 id="总结"><a href="#总结" class="headerlink" title="总结"></a>总结</h2><ul>
+<li><code>pg_stat_progress_*</code> 是<strong>状态快照</strong>，不是日志，也不是百分比；<code>phase</code> 才是第一手信息。</li>
+<li>五个视图各有盲区：VACUUM 无总进度、管道 COPY 无总量、streaming basebackup 的 <code>backup_total</code> 可能为 0、<code>swapping relation files</code> 阶段计数器本来就不动。</li>
+<li>生产观测的正确姿势：<strong>5 秒采样 + 按 phase 记停留时长 + 盯 <code>waiting for readers/writers</code></strong>，而不是盯一个假的百分比。</li>
+<li>Java 侧只要一个 <code>@Scheduled</code> + Micrometer gauge + <code>pid</code> 状态清理，就能把 PG 的长任务接进现有监控体系。</li>
+<li>面试被问「怎么观测长任务」，回答「PG 看 phase 状态机、MySQL 看 stage 事件流、两者都要自己补历史」，比背视图名有用得多。</li>
+</ul>
+</article><div class="post-copyright"><div class="post-copyright__author"><span class="post-copyright-meta"><i class="fas fa-circle-user fa-fw"></i>文章作者: </span><span class="post-copyright-info"><a href="https://jiweidong.github.io">东哥</a></span></div><div class="post-copyright__type"><span class="post-copyright-meta"><i class="fas fa-square-arrow-up-right fa-fw"></i>文章链接: </span><span class="post-copyright-info"><a href="https://jiweidong.github.io/2026/12/11/postgresql-pg-stat-progress-long-task-observability-deep-practice/">https://jiweidong.github.io/2026/12/11/postgresql-pg-stat-progress-long-task-observability-deep-practice/</a></span></div><div class="post-copyright__notice"><span class="post-copyright-meta"><i class="fas fa-circle-exclamation fa-fw"></i>版权声明: </span><span class="post-copyright-info">本博客所有文章除特别声明外，均采用 <a href="https://creativecommons.org/licenses/by-nc-sa/4.0/" target="_blank">CC BY-NC-SA 4.0</a> 许可协议。转载请注明来源 <a href="https://jiweidong.github.io" target="_blank">东哥的技术博客</a>！</span></div></div><div class="tag_share"><div class="post-meta__tag-list"><a class="post-meta__tags" href="/tags/Java/">Java</a><a class="post-meta__tags" href="/tags/%E5%8F%AF%E8%A7%82%E6%B5%8B%E6%80%A7/">可观测性</a><a class="post-meta__tags" href="/tags/%E6%95%B0%E6%8D%AE%E5%BA%93/">数据库</a><a class="post-meta__tags" href="/tags/PostgreSQL/">PostgreSQL</a></div><div class="post-share"><div class="social-share" data-image="/img/butterfly-icon.png" data-sites="facebook,x,wechat,weibo,qq"></div><link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/butterfly-extsrc@1.1.6/sharejs/dist/css/share.min.css" media="print" onload="this.media='all'"><script src="https://cdn.jsdelivr.net/npm/butterfly-extsrc@1.1.6/sharejs/dist/js/social-share.min.js" defer></script></div></div><nav class="pagination-post" id="pagination"><a class="pagination-related" href="/2026/12/11/mysql-binlog-event-binary-format-parser-deep-dive/" title="【MySQL 底层】binlog 事件二进制格式深度解析：19 字节头、TABLE_MAP、行事件位图与自研解析器"><div class="cover" style="background: var(--default-bg-color)"></div><div class="info"><div class="info-1"><div class="info-item-1">上一篇</div><div class="info-item-2">【MySQL 底层】binlog 事件二进制格式深度解析：19 字节头、TABLE_MAP、行事件位图与自研解析器</div></div><div class="info-2"><div class="info-item-1">【MySQL 底层】binlog 事件二进制格式深度解析前言用 Canal、Debezium 的人很多，能说清 binlog 里一个字节代表什么的人很少。平时这没关系，直到有一天：  CDC 任务把某个 DECIMAL(18,4) 解析成了 1234.56780001，对账差了 0.003%； 一个 UPDATE 只带主键和变更列，下游把其余字段覆盖成了 NULL（这就是 binlog_row_image=MINIMAL 的经典事故）； 明明显式开了 binlog_checksum=CRC32，自研解析器读出来的每个字段都偏移 4 个字节。  这三个问题的根因都在同一层：你以为了解 binlog 的语义，其实你只知道它的名字。这篇文章从字节开始，把 binlog 的事件格式拆一遍，最后给一个能跑的 Java 解析骨架。 一句话先给结论：binlog 是小端整数 + 大端时间位域 + 两种位图 + 一套 packed 变长整数拼起来的事件流，任何一个细节错位，后面全错。  一、文件级结构：只有四件事一个 binlog 文件长这样： 1234┌────────────┬───────...</div></div></div></a><a class="pagination-related" href="/2026/12/10/llm-prompt-optimization-dspy-mipro-deep-dive/" title="【AI 工程化】Prompt 自动优化深度解析：DSPy、MIPRO 与 TextGrad 的能力边界和 Java 落地"><div class="cover" style="background: var(--default-bg-color)"></div><div class="info text-right"><div class="info-1"><div class="info-item-1">下一篇</div><div class="info-item-2">【AI 工程化】Prompt 自动优化深度解析：DSPy、MIPRO 与 TextGrad 的能力边界和 Java 落地</div></div><div class="info-2"><div class="info-item-1">【AI 工程化】Prompt 自动优化深度解析前言手写 prompt 有一个天花板，而且这个天花板比大多数人以为的低。 一个典型的迭代过程是这样的：业务同学说「分类效果不好」，你改了一版 prompt，抽 10 条看看，觉得「好像好一点」，上线，过两天又有人说不准。你回头想复现上一版更好的效果，发现 prompt 已经被改了 6 轮，没人记得哪版最好。 三个根本问题：  不可复现：改了什么、为什么好，说不清。 局部最优：人在几十个 token 里做微调，很快就会陷入「怎么改都差不多」。 不可迁移：换模型（比如从 GPT 换到国产模型）之后，精心调的 prompt 全部作废。  2023 年以后出现了一类解法：把 prompt 当作可训练参数，用数据 + 指标去搜索它。代表是 DSPy（Stanford）、OPRO（Google DeepMind）、TextGrad、EvoPrompt。 这篇文章讲清楚它们的机制、边界，以及最关键的——Java 团队怎么用（优化在离线，运行时还是在 Java）。  一、核心思想：把 prompt 拆成「程序」而不是「字符串」手写 prompt 的形...</div></div></div></a></nav><div class="relatedPosts"><div class="headline"><i class="fas fa-thumbs-up fa-fw"></i><span>相关推荐</span></div><div class="relatedPosts-list"><a class="pagination-related" href="/2026/12/07/postgresql-pg-stat-statements-query-attribution-deep-practice/" title="【PostgreSQL 深挖】pg_stat_statements 与查询性能归因：queryid 归一化、快照差分与计划漂移"><div class="cover" style="background: var(--default-bg-color)"></div><div class="info text-center"><div class="info-1"><div class="info-item-1"><i class="far fa-calendar-alt fa-fw"></i> 2026-12-07</div><div class="info-item-2">【PostgreSQL 深挖】pg_stat_statements 与查询性能归因：queryid 归一化、快照差分与计划漂移</div></div><div class="info-2"><div class="info-item-1">【PostgreSQL 深挖】pg_stat_statements 与查询性能归因前言PostgreSQL 的性能排查有一个绕不开的扩展：pg_stat_statements。几乎每篇 PG 调优文章都会写一句 CREATE EXTENSION pg_stat_statements; 然后 ORDER BY total_exec_time DESC LIMIT 10。 但真正上线之后你会发现，这个视图有几个非常容易踩的坑：  排第一的永远是 COMMIT，排第二的是 BEGIN； 一个慢查询被拆成了 5 个 queryid，因为 IN 列表长度不同； 明明周末跑批很慢，但 total_exec_time 排名里找不到它，因为它一天只跑一次； 加完索引后 mean_exec_time 降了，但业务变慢，因为 calls 涨了 10 倍； 视图里有个 queryid 突然消失，因为 pg_stat_statements.max 满了被淘汰。  这篇文章讲清楚 pg_stat_statements 的数据模型、归一化规则、差分采集方法与计划漂移识别，并给出 Java 侧的采集实现。  ...</div></div></div></a><a class="pagination-related" href="/2026/12/03/postgresql-index-types-gin-gist-brin-deep-dive/" title="【PostgreSQL 深挖】索引类型选型全解析：B-tree、GIN、GiST、BRIN 与部分&#x2F;表达式索引的 Java 落地"><div class="cover" style="background: var(--default-bg-color)"></div><div class="info text-center"><div class="info-1"><div class="info-item-1"><i class="far fa-calendar-alt fa-fw"></i> 2026-12-03</div><div class="info-item-2">【PostgreSQL 深挖】索引类型选型全解析：B-tree、GIN、GiST、BRIN 与部分&#x2F;表达式索引的 Java 落地</div></div><div class="info-2"><div class="info-item-1">【PostgreSQL 深挖】索引类型选型全解析：B-tree、GIN、GiST、BRIN 与部分&#x2F;表达式索引的 Java 落地前言MySQL 的索引世界基本围绕 B+ 树展开，而 PostgreSQL 把索引做成了可插拔的访问方法（Access Method）：B-tree 只是其中一种，此外还有 Hash、GIN、GiST、BRIN、SP-GiST。选错索引类型，轻则慢查询，重则写入放大十倍。 这篇文章解决三个问题：  五种索引各自适合什么数据与什么查询； 部分索引、表达式索引、INCLUDE 覆盖索引怎么用； Java（JPA &#x2F; MyBatis &#x2F; Flyway）落地时有哪些坑。  站内已有 postgresql-mvcc-autovacuum-bloat-deep-dive（MVCC 与膨胀）和 postgresql-performance-ha（高可用），本文专攻索引层，不重复。 一、五种索引访问方法对比   类型 结构 支持操作符 选择性 写入代价 典型场景    B-tree 平衡多路树 = &lt; &gt; BETWEEN IN、...</div></div></div></a><a class="pagination-related" href="/2026/11/26/postgresql-mvcc-autovacuum-bloat-deep-dive/" title="【PostgreSQL 深挖】MVCC、VACUUM 与表膨胀治理：从 xmin&#x2F;xmax 到事务 ID 回卷"><div class="cover" style="background: var(--default-bg-color)"></div><div class="info text-center"><div class="info-1"><div class="info-item-1"><i class="far fa-calendar-alt fa-fw"></i> 2026-11-26</div><div class="info-item-2">【PostgreSQL 深挖】MVCC、VACUUM 与表膨胀治理：从 xmin&#x2F;xmax 到事务 ID 回卷</div></div><div class="info-2"><div class="info-item-1">【PostgreSQL 深挖】MVCC、VACUUM 与表膨胀治理前言MySQL 背景的工程师第一次接手 PostgreSQL，最容易产生一种错觉：SQL 差不多、事务差不多、索引也差不多，应该很快就能上手。 然后线上就会出现这些现象：  一张只有 200 万行的表，物理大小 40GB，SELECT count(*) 越来越慢； 磁盘监控天天告警，DELETE 了 80% 的数据，空间一点没释放； 某天凌晨数据库突然只能读不能写，日志里出现 database is not accepting commands to avoid wraparound data loss； pg_stat_activity 里一堆 idle in transaction，autovacuum 明明在跑，死元组却越积越多。  这些问题的根都在同一个地方：PostgreSQL 的 MVCC 是「原地写新版本」，旧版本必须靠 VACUUM 回收。而 MySQL InnoDB 的 MVCC 是「undo 回滚段 + 原地更新」，旧版本由 purge 线程在后台清理。两套机制的运维心智完全不同。 本文从元组结...</div></div></div></a><a class="pagination-related" href="/2026/11/05/ebpf-java-application-observability-deep-practice/" title="【性能调优】eBPF 观测 Java 应用深度实战：无侵入定位 off-CPU、锁等待与 IO 抖动"><div class="cover" style="background: var(--default-bg-color)"></div><div class="info text-center"><div class="info-1"><div class="info-item-1"><i class="far fa-calendar-alt fa-fw"></i> 2026-11-05</div><div class="info-item-2">【性能调优】eBPF 观测 Java 应用深度实战：无侵入定位 off-CPU、锁等待与 IO 抖动</div></div><div class="info-2"><div class="info-item-1">【性能调优】eBPF 观测 Java 应用深度实战前言Java 的性能观测工具链已经很成熟：JFR 看 JVM 内部事件，async-profiler 出 CPU&#x2F;分配&#x2F;锁火焰图，Arthas 做在线诊断。但它们有一个共同的盲区——它们都活在 JVM 内部。 有些问题从 JVM 里根本看不见：  线程明明在 RUNNABLE，CPU 却上不去（等锁、等 IO、等缺页） GC 时间正常、业务代码正常，但 P99 有 200ms 尖刺（内核调度、TCP 重传、磁盘抖动） 「CPU 使用率 40% 但系统 load 30」（不可中断睡眠，D 状态） 容器被 CPU throttling 限制，JVM 完全无感知  这些都在内核态。而 eBPF 正是「从内核视角看 Java 进程」的那双眼睛。  一、eBPF 为什么适合做 Java 观测1.1 它能观测什么   观测面 JFR async-profiler eBPF    Java 方法耗时 ✅ ✅ ❌（需 USDT，见下）   对象分配 ✅ ✅ ❌   off-CPU 阻塞归因 部分（jdk.ThreadPark）...</div></div></div></a><a class="pagination-related" href="/2026/08/06/mysql-table-design-best-practice/" title="【MySQL 实战】MySQL 表设计最佳实践：字段类型选型、范式与反范式、索引设计规范"><div class="cover" style="background: var(--default-bg-color)"></div><div class="info text-center"><div class="info-1"><div class="info-item-1"><i class="far fa-calendar-alt fa-fw"></i> 2026-08-06</div><div class="info-item-2">【MySQL 实战】MySQL 表设计最佳实践：字段类型选型、范式与反范式、索引设计规范</div></div><div class="info-2"><div class="info-item-1">【MySQL 实战】MySQL 表设计最佳实践：字段类型选型、范式与反范式、索引设计规范面试官：你做过数据库表设计吗？说一下你的设计规范？「表设计」是后端开发的基本功，也是面试中最容易暴露水平的环节——很多人上来就聊索引优化，但一问字段类型为什么选 varchar(255)、为什么用 bigint 不用 int，就答不上来了。 表设计做得好，后续的查询优化、扩展、迁移都顺；设计得烂，上线就是灾难。本文从字段类型选型 → 范式与反范式 → 索引设计 → 命名规范 → 实战案例五层，系统梳理 MySQL 表设计的最佳实践。  一、字段类型选型：这是表设计的第一关1. 整数类型怎么选？   类型 字节数 取值范围（有符号） 适用场景    TINYINT 1 -128 ~ 127 状态码、开关（0&#x2F;1）、枚举小值   SMALLINT 2 -32768 ~ 32767 较小数值、端口号   MEDIUMINT 3 -838万 ~ 838万 中量数值   INT 4 -21亿 ~ 21亿 常规数值   BIGINT 8 ±922亿亿 主键 ID、雪花 ID、订单号   最佳实践...</div></div></div></a><a class="pagination-related" href="/2026/12/10/postgresql-toast-out-of-line-storage-deep-dive/" title="【PostgreSQL 深挖】TOAST 行外存储深度解析：一行 1MB 的 JSON 为什么没把 8KB 的页撑爆"><div class="cover" style="background: var(--default-bg-color)"></div><div class="info text-center"><div class="info-1"><div class="info-item-1"><i class="far fa-calendar-alt fa-fw"></i> 2026-12-10</div><div class="info-item-2">【PostgreSQL 深挖】TOAST 行外存储深度解析：一行 1MB 的 JSON 为什么没把 8KB 的页撑爆</div></div><div class="info-2"><div class="info-item-1">【PostgreSQL 深挖】TOAST 行外存储深度解析前言PostgreSQL 的页是 8KB。这是它从 1990 年代继承下来的物理约束，也是很多性能现象的根因。 但现实里，一张表存着 jsonb 大字段、text 长文、bytea 附件，单行轻松到几 MB——它并没有报错，也没有把页撑爆。救场的就是 TOAST（The Oversized-Attribute Storage Technique）。 TOAST 是 PG 里最「隐形」的子系统：平时你感觉不到它，一旦出问题就是三类典型症状——SELECT * 慢得离谱、表不大但磁盘炸了、更新一个字段却产生十倍写放大、VACUUM 永远追不上。 这篇文章把 TOAST 从页结构讲到 Java 侧的 JPA 落地。  一、问题的起点：元组不能跨页PG 的存储单位是页（block），默认 8KB： 123+--------------------------------------------------+| PageHeader (24B) | ItemId 数组 | 空闲空间 | 元组... |+---------------...</div></div></div></a></div></div></div><div class="aside-content" id="aside-content"><div class="card-widget card-info text-center"><div class="avatar-img"><img src="/img/butterfly-icon.png" onerror="this.onerror=null;this.src='/img/friend_404.gif'" alt="avatar"/></div><div class="author-info-name">东哥</div><div class="author-info-description">Java、SpringBoot、后端技术分享</div><div class="site-data"><a href="/archives/"><div class="headline">文章</div><div class="length-num">1057</div></a><a href="/tags/"><div class="headline">标签</div><div class="length-num">1141</div></a><a href="/categories/"><div class="headline">分类</div><div class="length-num">260</div></a></div><a id="card-info-btn" target="_blank" rel="noopener" href="https://github.com/jiweidong"><i class="fab fa-github"></i><span>关注我</span></a><div class="card-info-social-icons"><a class="social-icon" href="https://github.com/jiweidong" target="_blank" title="GitHub"><i class="fab fa-github" style="color: #24292e;"></i></a></div></div><div class="card-widget card-announcement"><div class="item-headline"><i class="fas fa-bullhorn fa-shake"></i><span>公告</span></div><div class="announcement_content">欢迎来到我的博客！分享技术和生活。</div></div><div class="sticky_layout"><div class="card-widget" id="card-toc"><div class="item-headline"><i class="fas fa-stream"></i><span>目录</span><span class="toc-percentage"></span></div><div class="toc-content"><ol class="toc"><li class="toc-item toc-level-1"><a class="toc-link" href="#%E3%80%90PostgreSQL-%E6%B7%B1%E6%8C%96%E3%80%91%E9%95%BF%E4%BB%BB%E5%8A%A1%E8%BF%9B%E5%BA%A6%E8%A7%82%E6%B5%8B"><span class="toc-number">1.</span> <span class="toc-text">【PostgreSQL 深挖】长任务进度观测</span></a><ol class="toc-child"><li class="toc-item toc-level-2"><a class="toc-link" href="#%E5%89%8D%E8%A8%80"><span class="toc-number">1.1.</span> <span class="toc-text">前言</span></a></li><li class="toc-item toc-level-2"><a class="toc-link" href="#%E4%B8%80%E3%80%81%E5%85%88%E6%90%9E%E6%B8%85%E6%A5%9A%EF%BC%9A%E8%BF%9B%E5%BA%A6%E8%A7%86%E5%9B%BE%E5%88%B0%E5%BA%95%E5%9C%A8%E8%A7%82%E6%B5%8B%E4%BB%80%E4%B9%88"><span class="toc-number">1.2.</span> <span class="toc-text">一、先搞清楚：进度视图到底在观测什么</span></a></li><li class="toc-item toc-level-2"><a class="toc-link" href="#%E4%BA%8C%E3%80%81create-index%EF%BC%9A%E6%9C%80%E9%9C%80%E8%A6%81%E8%BF%9B%E5%BA%A6%E3%80%81%E4%B9%9F%E6%9C%80%E5%AE%B9%E6%98%93%E8%AF%AF%E8%AF%BB"><span class="toc-number">1.3.</span> <span class="toc-text">二、create_index：最需要进度、也最容易误读</span></a></li><li class="toc-item toc-level-2"><a class="toc-link" href="#%E4%B8%89%E3%80%81cluster-analyze-copy-basebackup%EF%BC%9A%E5%90%84%E8%87%AA%E7%9A%84%E8%AF%BB%E6%B3%95"><span class="toc-number">1.4.</span> <span class="toc-text">三、cluster &#x2F; analyze &#x2F; copy &#x2F; basebackup：各自的读法</span></a><ol class="toc-child"><li class="toc-item toc-level-3"><a class="toc-link" href="#3-1-cluster%EF%BC%88CLUSTER%E3%80%81VACUUM-FULL%EF%BC%89"><span class="toc-number">1.4.1.</span> <span class="toc-text">3.1 cluster（CLUSTER、VACUUM FULL）</span></a></li><li class="toc-item toc-level-3"><a class="toc-link" href="#3-2-analyze"><span class="toc-number">1.4.2.</span> <span class="toc-text">3.2 analyze</span></a></li><li class="toc-item toc-level-3"><a class="toc-link" href="#3-3-copy"><span class="toc-number">1.4.3.</span> <span class="toc-text">3.3 copy</span></a></li><li class="toc-item toc-level-3"><a class="toc-link" href="#3-4-basebackup"><span class="toc-number">1.4.4.</span> <span class="toc-text">3.4 basebackup</span></a></li></ol></li><li class="toc-item toc-level-2"><a class="toc-link" href="#%E5%9B%9B%E3%80%81%E6%8A%8A%E5%AE%83%E6%8E%A5%E8%BF%9B-Java%EF%BC%9A%E4%B8%80%E4%B8%AA%E5%8F%AF%E7%94%A8%E7%9A%84%E9%87%87%E6%A0%B7%E5%99%A8"><span class="toc-number">1.5.</span> <span class="toc-text">四、把它接进 Java：一个可用的采样器</span></a><ol class="toc-child"><li class="toc-item toc-level-3"><a class="toc-link" href="#4-1-%E7%BB%9F%E4%B8%80%E9%87%87%E6%A0%B7-SQL"><span class="toc-number">1.5.1.</span> <span class="toc-text">4.1 统一采样 SQL</span></a></li><li class="toc-item toc-level-3"><a class="toc-link" href="#4-2-Java-%E9%87%87%E6%A0%B7%E5%99%A8"><span class="toc-number">1.5.2.</span> <span class="toc-text">4.2 Java 采样器</span></a></li><li class="toc-item toc-level-3"><a class="toc-link" href="#4-3-%E5%91%8A%E8%AD%A6%E8%A7%84%E5%88%99%EF%BC%9A%E7%9B%AF-phase%EF%BC%8C%E4%B8%8D%E7%9B%AF%E7%99%BE%E5%88%86%E6%AF%94"><span class="toc-number">1.5.3.</span> <span class="toc-text">4.3 告警规则：盯 phase，不盯百分比</span></a></li></ol></li><li class="toc-item toc-level-2"><a class="toc-link" href="#%E4%BA%94%E3%80%81%E4%BA%94%E4%B8%AA%E7%BA%BF%E4%B8%8A%E5%9D%91"><span class="toc-number">1.6.</span> <span class="toc-text">五、五个线上坑</span></a></li><li class="toc-item toc-level-2"><a class="toc-link" href="#%E5%85%AD%E3%80%81%E5%92%8C-MySQL-%E7%9A%84%E5%AF%B9%E7%85%A7"><span class="toc-number">1.7.</span> <span class="toc-text">六、和 MySQL 的对照</span></a></li><li class="toc-item toc-level-2"><a class="toc-link" href="#%E4%B8%83%E3%80%81%E9%9D%A2%E8%AF%95%E8%BF%BD%E9%97%AE"><span class="toc-number">1.8.</span> <span class="toc-text">七、面试追问</span></a></li><li class="toc-item toc-level-2"><a class="toc-link" href="#%E6%80%BB%E7%BB%93"><span class="toc-number">1.9.</span> <span class="toc-text">总结</span></a></li></ol></li></ol></div></div><div class="card-widget card-recent-post"><div class="item-headline"><i class="fas fa-history"></i><span>最新文章</span></div><div class="aside-list"><div class="aside-list-item no-cover"><div class="content"><a class="title" href="/2026/12/11/llm-jailbreak-red-teaming-evaluation-deep-dive/" title="【AI 安全】越狱攻击与红队评测深度解析：攻击分类、PAIR/TAP/GCG 与 Java 编排">【AI 安全】越狱攻击与红队评测深度解析：攻击分类、PAIR/TAP/GCG 与 Java 编排</a><time datetime="2026-12-11T00:20:00.000Z" title="发表于 2026-12-11 08:20:00">2026-12-11</time></div></div><div class="aside-list-item no-cover"><div class="content"><a class="title" href="/2026/12/11/java-llm-rich-text-markdown-rendering-security-deep-practice/" title="【Java AI】大模型输出的富文本渲染链路深度实战：增量 Markdown、HTML 白名单与图片代理">【Java AI】大模型输出的富文本渲染链路深度实战：增量 Markdown、HTML 白名单与图片代理</a><time datetime="2026-12-11T00:15:00.000Z" title="发表于 2026-12-11 08:15:00">2026-12-11</time></div></div><div class="aside-list-item no-cover"><div class="content"><a class="title" href="/2026/12/11/java-arm64-graviton-migration-tuning-deep-dive/" title="【Java 性能】ARM64 迁移深度实战：Graviton/倚天上的 JVM、JNI 与多架构镜像">【Java 性能】ARM64 迁移深度实战：Graviton/倚天上的 JVM、JNI 与多架构镜像</a><time datetime="2026-12-11T00:10:00.000Z" title="发表于 2026-12-11 08:10:00">2026-12-11</time></div></div><div class="aside-list-item no-cover"><div class="content"><a class="title" href="/2026/12/11/mysql-binlog-event-binary-format-parser-deep-dive/" title="【MySQL 底层】binlog 事件二进制格式深度解析：19 字节头、TABLE_MAP、行事件位图与自研解析器">【MySQL 底层】binlog 事件二进制格式深度解析：19 字节头、TABLE_MAP、行事件位图与自研解析器</a><time datetime="2026-12-11T00:05:00.000Z" title="发表于 2026-12-11 08:05:00">2026-12-11</time></div></div><div class="aside-list-item no-cover"><div class="content"><a class="title" href="/2026/12/11/postgresql-pg-stat-progress-long-task-observability-deep-practice/" title="【PostgreSQL 深挖】长任务进度观测：pg_stat_progress_* 视图族、锁等待归因与 Java 采集">【PostgreSQL 深挖】长任务进度观测：pg_stat_progress_* 视图族、锁等待归因与 Java 采集</a><time datetime="2026-12-11T00:00:00.000Z" title="发表于 2026-12-11 08:00:00">2026-12-11</time></div></div></div></div></div></div></main><footer id="footer"><div class="footer-other"><div class="footer-copyright"><span class="copyright">&copy;&nbsp;2025 - 2026 By 东哥</span></div><div class="footer_custom_text"><div style="line-height: 1.8;">
+  <span>❤️ 分享Java、SpringBoot、后端技术</span><br>
+  <span><a href="https://github.com/jiweidong/" target="_blank" rel="noopener">京ICP备2026000001号</a></span><br>
+  <span><a href="https://github.com/jiweidong" target="_blank" rel="noopener">GitHub</a> | 
+  <a href="/sitemap.xml" target="_blank">站点地图</a></span>
+</div>
+</div></div></footer></div><div id="rightside"><div id="rightside-config-hide"><button id="readmode" type="button" title="阅读模式"><i class="fas fa-book-open"></i></button><button id="darkmode" type="button" title="日间和夜间模式切换"><i class="fas fa-adjust"></i></button><button id="hide-aside-btn" type="button" title="单栏和双栏切换"><i class="fas fa-arrows-alt-h"></i></button></div><div id="rightside-config-show"><button id="rightside-config" type="button" title="设置"><i class="fas fa-cog fa-spin"></i></button><button class="close" id="mobile-toc-button" type="button" title="目录"><i class="fas fa-list-ul"></i></button><button id="go-up" type="button" title="回到顶部"><span class="scroll-percent"></span><i class="fas fa-arrow-up"></i></button></div></div><div><script src="/js/utils.js?v=5.6.1"></script><script src="/js/main.js?v=5.6.1"></script><div class="js-pjax"></div><script async data-pjax src="//busuanzi.ibruce.info/busuanzi/2.3/busuanzi.pure.mini.js"></script></div></body></html>
