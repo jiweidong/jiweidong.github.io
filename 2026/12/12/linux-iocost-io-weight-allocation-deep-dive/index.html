@@ -1,0 +1,404 @@
+<!DOCTYPE html><html lang="zh-CN" data-theme="light"><head><meta charset="UTF-8"><meta http-equiv="X-UA-Compatible" content="IE=edge"><meta name="viewport" content="width=device-width, initial-scale=1.0,viewport-fit=cover"><title>【性能调优】cgroup v2 iocost 深度解析：从 io.max 硬限流到基于成本模型的比例分配 | 东哥的技术博客</title><meta name="author" content="东哥"><meta name="copyright" content="东哥"><meta name="format-detection" content="telephone=no"><meta name="theme-color" content="#ffffff"><meta name="description" content="【性能调优】cgroup v2 iocost 深度解析：从 io.max 硬限流到基于成本模型的比例分配前言一个很典型的线上场景：一台 8C16G 的机器上跑了四个 Java 服务，共用一块 NVMe。其中报表导出服务白天做批量导出，磁盘读带宽能冲到 1.8GB&#x2F;s，另外三个在线服务的 P99 从 8ms 涨到 400ms。运维第一反应是限流： 12# 给导出服务限死 200MB&#x2F;sec">
+<meta property="og:type" content="article">
+<meta property="og:title" content="【性能调优】cgroup v2 iocost 深度解析：从 io.max 硬限流到基于成本模型的比例分配">
+<meta property="og:url" content="https://jiweidong.github.io/2026/12/12/linux-iocost-io-weight-allocation-deep-dive/index.html">
+<meta property="og:site_name" content="东哥的技术博客">
+<meta property="og:description" content="【性能调优】cgroup v2 iocost 深度解析：从 io.max 硬限流到基于成本模型的比例分配前言一个很典型的线上场景：一台 8C16G 的机器上跑了四个 Java 服务，共用一块 NVMe。其中报表导出服务白天做批量导出，磁盘读带宽能冲到 1.8GB&#x2F;s，另外三个在线服务的 P99 从 8ms 涨到 400ms。运维第一反应是限流： 12# 给导出服务限死 200MB&#x2F;sec">
+<meta property="og:locale" content="zh_CN">
+<meta property="og:image" content="https://jiweidong.github.io/img/butterfly-icon.png">
+<meta property="article:published_time" content="2026-12-12T00:00:00.000Z">
+<meta property="article:modified_time" content="2026-12-12T00:02:57.200Z">
+<meta property="article:author" content="东哥">
+<meta property="article:tag" content="IO">
+<meta property="article:tag" content="Java">
+<meta property="article:tag" content="Linux">
+<meta property="article:tag" content="cgroup">
+<meta property="article:tag" content="性能调优">
+<meta name="twitter:card" content="summary">
+<meta name="twitter:image" content="https://jiweidong.github.io/img/butterfly-icon.png"><script type="application/ld+json">{
+  "@context": "https://schema.org",
+  "@type": "BlogPosting",
+  "headline": "【性能调优】cgroup v2 iocost 深度解析：从 io.max 硬限流到基于成本模型的比例分配",
+  "url": "https://jiweidong.github.io/2026/12/12/linux-iocost-io-weight-allocation-deep-dive/",
+  "image": "https://jiweidong.github.io/img/butterfly-icon.png",
+  "datePublished": "2026-12-12T00:00:00.000Z",
+  "dateModified": "2026-12-12T00:02:57.200Z",
+  "author": [
+    {
+      "@type": "Person",
+      "name": "东哥",
+      "url": "https://jiweidong.github.io"
+    }
+  ]
+}</script><link rel="shortcut icon" href="/img/favicon.png"><link rel="canonical" href="https://jiweidong.github.io/2026/12/12/linux-iocost-io-weight-allocation-deep-dive/index.html"><link rel="preconnect" href="//cdn.jsdelivr.net"/><link rel="preconnect" href="//busuanzi.ibruce.info"/><link rel="stylesheet" href="/css/index.css?v=5.6.1"><link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/@fortawesome/fontawesome-free@7.3.1/css/all.min.css"><script>
+    (() => {
+      
+    const saveToLocal = {
+      set: (key, value, ttl) => {
+        const data = { value }
+
+        if (ttl != null) {
+          data.expiry = Date.now() + ttl * 86400000
+        }
+
+        localStorage.setItem(key, JSON.stringify(data))
+      },
+      get: key => {
+        const itemStr = localStorage.getItem(key)
+        if (!itemStr) return
+
+        try {
+          const data = JSON.parse(itemStr)
+
+          if (data.expiry && Date.now() > data.expiry) {
+            localStorage.removeItem(key)
+            return
+          }
+
+          return data.value
+        } catch {
+          localStorage.removeItem(key)
+        }
+      }
+    }
+
+    const scriptCache = new Map()
+    const cssCache = new Map()
+    window.btf = {
+      saveToLocal,
+      getScript: (url, attr = {}) => {
+        if (scriptCache.has(url)) {
+          return scriptCache.get(url)
+        }
+
+        const promise = new Promise((resolve, reject) => {
+          const script = document.createElement('script')
+
+          script.src = url
+          script.async = true
+
+          for (const key in attr) {
+            script.setAttribute(key, attr[key])
+          }
+
+          script.onload = resolve
+          script.onerror = reject
+
+          document.head.appendChild(script)
+        })
+
+        scriptCache.set(url, promise)
+
+        return promise
+      },
+      getCSS: (url, id) => {
+        if (cssCache.has(url)) {
+          return cssCache.get(url)
+        }
+
+        const promise = new Promise((resolve, reject) => {
+          const link = document.createElement('link')
+
+          link.rel = 'stylesheet'
+          link.href = url
+
+          if (id) {
+            link.id = id
+          }
+
+          link.onload = resolve
+          link.onerror = reject
+
+          document.head.appendChild(link)
+        })
+
+        cssCache.set(url, promise)
+
+        return promise
+      },
+      addGlobalFn: (key, fn, name = false, parent = window) => {
+        if (!false && key.startsWith('pjax')) return
+        const globalFn = parent.globalFn || {}
+        globalFn[key] = globalFn[key] || {}
+        globalFn[key][name || Object.keys(globalFn[key]).length] = fn
+        parent.globalFn = globalFn
+      }
+    }
+  
+      
+      const metaThemeColor = document.querySelector('meta[name="theme-color"]')
+      const activateDarkMode = () => {
+        document.documentElement.dataset.theme = 'dark'
+        if (metaThemeColor !== null) {
+          metaThemeColor.setAttribute('content', '#0d0d0d')
+        }
+      }
+      const activateLightMode = () => {
+        document.documentElement.dataset.theme = 'light'
+        if (metaThemeColor !== null) {
+          metaThemeColor.setAttribute('content', '#ffffff')
+        }
+      }
+
+      btf.activateDarkMode = activateDarkMode
+      btf.activateLightMode = activateLightMode
+
+      const theme = saveToLocal.get('theme')
+    
+          theme === 'dark' ? activateDarkMode() : theme === 'light' ? activateLightMode() : null
+        
+      
+      const asideStatus = saveToLocal.get('aside-status')
+      if (asideStatus !== undefined) {
+        document.documentElement.classList.toggle('hide-aside', asideStatus === 'hide')
+      }
+    
+      
+    const detectApple = () => {
+      if (/iPad|iPhone|iPod|Macintosh/.test(navigator.userAgent)) {
+        document.documentElement.classList.add('apple')
+      }
+    }
+    detectApple()
+  
+    })()
+  </script><script>const GLOBAL_CONFIG = {
+  root: '/',
+  algolia: undefined,
+  localSearch: undefined,
+  translate: undefined,
+  highlight: {"plugin":"highlight.js","highlightCopy":true,"highlightLang":true,"highlightHeightLimit":false,"highlightFullpage":false,"highlightMacStyle":false},
+  copy: {
+    success: '复制成功',
+    error: '复制失败',
+    noSupport: '浏览器不支持'
+  },
+  relativeDate: {
+    homepage: false,
+    post: false
+  },
+  runtime: '',
+  dateSuffix: {
+    just: '刚刚',
+    min: '分钟前',
+    hour: '小时前',
+    day: '天前',
+    month: '个月前'
+  },
+  copyright: undefined,
+  lightbox: 'null',
+  Snackbar: undefined,
+  infinitegrid: {
+    js: 'https://cdn.jsdelivr.net/npm/@egjs/infinitegrid@4.13.0/dist/infinitegrid.min.js',
+    buttonText: '加载更多'
+  },
+  isPhotoFigcaption: false,
+  islazyloadPlugin: false,
+  isAnchor: false,
+  percent: {
+    toc: true,
+    rightside: false,
+  },
+  autoDarkmode: false
+}</script><script id="config-diff">var GLOBAL_CONFIG_SITE = {
+  title: '【性能调优】cgroup v2 iocost 深度解析：从 io.max 硬限流到基于成本模型的比例分配',
+  isHighlightShrink: false,
+  isToc: true,
+  pageType: 'post'
+}</script><link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/font-awesome/6.0.0-beta3/css/all.min.css"><meta name="generator" content="Hexo 8.1.2"></head><body><div id="sidebar"><div id="menu-mask"></div><div id="sidebar-menus"><div class="avatar-img text-center"><img src="/img/butterfly-icon.png" onerror="this.onerror=null;this.src='/img/friend_404.gif'" alt="avatar"/></div><div class="site-data text-center"><a href="/archives/"><div class="headline">文章</div><div class="length-num">1062</div></a><a href="/tags/"><div class="headline">标签</div><div class="length-num">1142</div></a><a href="/categories/"><div class="headline">分类</div><div class="length-num">260</div></a></div><div class="menus_items"><div class="menus_item"><a class="site-page" href="/"><i class="fa-fw fas fa-home"></i><span> 首页</span></a></div><div class="menus_item"><a class="site-page" href="/archives/"><i class="fa-fw fas fa-archive"></i><span> 归档</span></a></div><div class="menus_item"><a class="site-page" href="/categories/"><i class="fa-fw fas fa-folder-open"></i><span> 分类</span></a></div><div class="menus_item"><a class="site-page" href="/tags/"><i class="fa-fw fas fa-tags"></i><span> 标签</span></a></div><div class="menus_item"><a class="site-page" href="/about/"><i class="fa-fw fas fa-heart"></i><span> 关于</span></a></div></div></div></div><div class="post" id="body-wrap"><header class="post-bg" id="page-header"><nav id="nav"><span id="blog-info"><a class="nav-site-title" href="/"><span class="site-name">东哥的技术博客</span></a><a class="nav-page-title" href="/"><span class="site-name">【性能调优】cgroup v2 iocost 深度解析：从 io.max 硬限流到基于成本模型的比例分配</span><span class="site-name"><i class="fa-solid fa-circle-arrow-left"></i><span>  返回首页</span></span></a></span><div id="menus"><div class="menus_items"><div class="menus_item"><a class="site-page" href="/"><i class="fa-fw fas fa-home"></i><span> 首页</span></a></div><div class="menus_item"><a class="site-page" href="/archives/"><i class="fa-fw fas fa-archive"></i><span> 归档</span></a></div><div class="menus_item"><a class="site-page" href="/categories/"><i class="fa-fw fas fa-folder-open"></i><span> 分类</span></a></div><div class="menus_item"><a class="site-page" href="/tags/"><i class="fa-fw fas fa-tags"></i><span> 标签</span></a></div><div class="menus_item"><a class="site-page" href="/about/"><i class="fa-fw fas fa-heart"></i><span> 关于</span></a></div></div><div id="toggle-menu"><span class="site-page"><i class="fas fa-bars fa-fw"></i></span></div></div></nav><div id="post-info"><h1 class="post-title">【性能调优】cgroup v2 iocost 深度解析：从 io.max 硬限流到基于成本模型的比例分配</h1><div id="post-meta"><div class="meta-firstline"><span class="post-meta-date"><i class="far fa-calendar-alt fa-fw post-meta-icon"></i><span class="post-meta-label">发表于</span><time class="post-meta-date-created" datetime="2026-12-12T00:00:00.000Z" title="发表于 2026-12-12 08:00:00">2026-12-12</time><span class="post-meta-separator">|</span><i class="fas fa-history fa-fw post-meta-icon"></i><span class="post-meta-label">更新于</span><time class="post-meta-date-updated" datetime="2026-12-12T00:02:57.200Z" title="更新于 2026-12-12 08:02:57">2026-12-12</time></span><span class="post-meta-categories"><span class="post-meta-separator">|</span><i class="fas fa-inbox fa-fw post-meta-icon"></i><a class="post-meta-categories" href="/categories/%E6%80%A7%E8%83%BD%E8%B0%83%E4%BC%98/">性能调优</a></span></div><div class="meta-secondline"><span class="post-meta-separator">|</span><span class="post-meta-pv-cv" id="" data-flag-title=""><i class="far fa-eye fa-fw post-meta-icon"></i><span class="post-meta-label">浏览量:</span><span id="busuanzi_value_page_pv"><i class="fa-solid fa-spinner fa-spin"></i></span></span></div></div></div></header><main class="layout" id="content-inner"><div id="post"><article class="container post-content" id="article-container"><h1 id="【性能调优】cgroup-v2-iocost-深度解析：从-io-max-硬限流到基于成本模型的比例分配"><a href="#【性能调优】cgroup-v2-iocost-深度解析：从-io-max-硬限流到基于成本模型的比例分配" class="headerlink" title="【性能调优】cgroup v2 iocost 深度解析：从 io.max 硬限流到基于成本模型的比例分配"></a>【性能调优】cgroup v2 iocost 深度解析：从 io.max 硬限流到基于成本模型的比例分配</h1><h2 id="前言"><a href="#前言" class="headerlink" title="前言"></a>前言</h2><p>一个很典型的线上场景：一台 8C16G 的机器上跑了四个 Java 服务，共用一块 NVMe。其中报表导出服务白天做批量导出，磁盘读带宽能冲到 1.8GB&#x2F;s，另外三个在线服务的 P99 从 8ms 涨到 400ms。运维第一反应是限流：</p>
+<figure class="highlight bash"><table><tr><td class="gutter"><pre><span class="line">1</span><br><span class="line">2</span><br></pre></td><td class="code"><pre><span class="line"><span class="comment"># 给导出服务限死 200MB/s</span></span><br><span class="line"><span class="built_in">echo</span> <span class="string">&quot;8:0 rbps=209715200 wbps=104857600&quot;</span> &gt; /sys/fs/cgroup/report/io.max</span><br></pre></td></tr></table></figure>
+
+<p>限完 P99 确实回到了 20ms，但马上出现两个新问题：</p>
+<ol>
+<li>凌晨导出服务跑任务时，磁盘几乎全空，它还是只能跑 200MB&#x2F;s，任务从 40 分钟变成 4 小时；</li>
+<li>某个在线服务偶尔做一次大文件落盘，被自己没设置的 <code>io.max</code> 之外的路径打爆，因为<strong>它压根没被限</strong>。</li>
+</ol>
+<p><code>io.max</code> 是<strong>硬上限（hard ceiling）</strong>：它保证「不超过」，但不保证「该用的时候能用」，也不保证「谁更重要」。要解决「按权重分配、空闲时可以让别人吃满」的需求，需要的是 cgroup v2 里的 <strong>iocost（IO Cost Model）</strong>，也就是 <code>io.cost.qos</code> + <code>io.cost.model</code> + 每 cgroup 的 <code>io.weight</code> 这套机制。</p>
+<p>这篇文章把 iocost 的模型、配置、与 <code>io.max</code>&#x2F;<code>io.weight</code>&#x2F;<code>io.latency</code> 的边界、生产踩坑、以及 Java 侧怎么观测和配合，一次讲清楚。</p>
+<hr>
+<h2 id="一、三种-IO-控制手段，语义完全不同"><a href="#一、三种-IO-控制手段，语义完全不同" class="headerlink" title="一、三种 IO 控制手段，语义完全不同"></a>一、三种 IO 控制手段，语义完全不同</h2><p>很多人把 <code>io.max</code>、<code>io.weight</code>、<code>io.latency</code> 混着用，其实它们解决的是三个不同的问题。</p>
+<table>
+<thead>
+<tr>
+<th>机制</th>
+<th>语义</th>
+<th>是否工作保守（空闲可借用）</th>
+<th>适用场景</th>
+<th>主要缺陷</th>
+</tr>
+</thead>
+<tbody><tr>
+<td><code>io.max</code></td>
+<td>硬上限：rbps&#x2F;wbps&#x2F;riops&#x2F;wiops 不能超过</td>
+<td>❌ 否</td>
+<td>防单租户打爆磁盘、保护性隔离</td>
+<td>空闲时浪费带宽；不管优先级</td>
+</tr>
+<tr>
+<td><code>io.weight</code>（配合 iocost）</td>
+<td>比例分配：按权重分「有竞争时的份额」</td>
+<td>✅ 是</td>
+<td>多服务共享一块盘，按重要程度分</td>
+<td>需要启用 iocost；单层 cgroup 无意义</td>
+</tr>
+<tr>
+<td><code>io.latency</code></td>
+<td>保障型：为某 cgroup 保证「延迟不超过 X」</td>
+<td>✅ 是（通过压制他人）</td>
+<td>延迟敏感型在线服务</td>
+<td>只保护被声明的 cgroup，模型粗糙</td>
+</tr>
+<tr>
+<td><code>io.cost.*</code>（iocost 本身）</td>
+<td>成本模型 + 反馈闭环，把权重翻译成真实带宽份额</td>
+<td>✅ 是</td>
+<td>混合读写、SSD&#x2F;NVMe 共享</td>
+<td>参数需按设备实测标定</td>
+</tr>
+</tbody></table>
+<p>关键点：<strong><code>io.weight</code> 只有在 iocost 启用之后才会真正生效</strong>。在只启用 <code>io.max</code> 的内核配置里，写 <code>io.weight</code> 不会报错，但什么也不会发生——这是最常见的「配了没效果」的原因。</p>
+<p>另外一个容易混淆的点：<code>io.weight</code> 的权重是<strong>相对值</strong>（默认 100，范围 1~10000），它只决定「有竞争时怎么分」，不决定「能不能超」。所以：</p>
+<ul>
+<li>想让导出服务「白天最多 200MB&#x2F;s，晚上不限制」→ 应该用 <code>io.max</code> 的<strong>动态调整</strong>（cron 改值），或者用 iocost 把它的权重调低，而不是指望权重当上限；</li>
+<li>想让「在线服务永远优先，导出服务捡空闲」→ 用 iocost 权重；</li>
+<li>想让「订单服务的 IO 延迟不超过 5ms，其他随便」→ 用 <code>io.latency</code>。</li>
+</ul>
+<hr>
+<h2 id="二、iocost-的核心：把-IO-换算成「成本」"><a href="#二、iocost-的核心：把-IO-换算成「成本」" class="headerlink" title="二、iocost 的核心：把 IO 换算成「成本」"></a>二、iocost 的核心：把 IO 换算成「成本」</h2><h3 id="2-1-为什么需要成本模型"><a href="#2-1-为什么需要成本模型" class="headerlink" title="2.1 为什么需要成本模型"></a>2.1 为什么需要成本模型</h3><p>朴素的按 IOPS 分配是错的：一次 4KB 随机读和一次 1MB 顺序写在设备上的真实开销差几十倍。如果按「次数」分份额，做小随机 IO 的进程会被严重惩罚，做大顺序 IO 的进程反而占便宜。</p>
+<p>iocost 的做法是给设备建一个<strong>成本模型</strong>：把每类 IO 折算成一个无量纲的 <code>cost</code>，然后按 cost 而不是按次数或字节来分配预算。</p>
+<p>设备模型有六个维度：</p>
+<table>
+<thead>
+<tr>
+<th>维度</th>
+<th>含义</th>
+<th>典型标定方式</th>
+</tr>
+</thead>
+<tbody><tr>
+<td><code>rbps</code></td>
+<td>顺序读带宽上限</td>
+<td><code>fio --rw=read --bs=1M</code></td>
+</tr>
+<tr>
+<td><code>rseqiops</code></td>
+<td>顺序读 IOPS 上限</td>
+<td><code>fio --rw=read --bs=4k</code>（顺序）</td>
+</tr>
+<tr>
+<td><code>rrandiops</code></td>
+<td>随机读 IOPS 上限</td>
+<td><code>fio --rw=randread --bs=4k</code></td>
+</tr>
+<tr>
+<td><code>wbps</code></td>
+<td>顺序写带宽上限</td>
+<td><code>fio --rw=write --bs=1M</code></td>
+</tr>
+<tr>
+<td><code>wseqiops</code></td>
+<td>顺序写 IOPS</td>
+<td><code>fio --rw=write --bs=4k</code></td>
+</tr>
+<tr>
+<td><code>wrandiops</code></td>
+<td>随机写 IOPS</td>
+<td><code>fio --rw=randwrite --bs=4k</code></td>
+</tr>
+</tbody></table>
+<p>成本折算的直觉是：</p>
+<figure class="highlight plaintext"><table><tr><td class="gutter"><pre><span class="line">1</span><br></pre></td><td class="code"><pre><span class="line">cost(一次 IO) ≈ max( size / bps , 1 / iops )</span><br></pre></td></tr></table></figure>
+
+<p>也就是「按带宽算要多久」和「按 IOPS 算要多久」取较大者，再归一化成整数成本。顺序大 IO 走带宽项，随机小 IO 走 IOPS 项，这样两类负载才可比。</p>
+<p>配置分两个文件：</p>
+<figure class="highlight bash"><table><tr><td class="gutter"><pre><span class="line">1</span><br><span class="line">2</span><br><span class="line">3</span><br><span class="line">4</span><br><span class="line">5</span><br><span class="line">6</span><br><span class="line">7</span><br><span class="line">8</span><br><span class="line">9</span><br></pre></td><td class="code"><pre><span class="line"><span class="comment"># 1) QoS：告诉内核这块设备实际能跑多快（能力上限）</span></span><br><span class="line"><span class="built_in">echo</span> <span class="string">&quot;enable=1 ctrl=user rbps=3500000000 rseqiops=180000 rrandiops=90000 \</span></span><br><span class="line"><span class="string">      wbps=2000000000 wseqiops=120000 wrandiops=70000&quot;</span> \</span><br><span class="line">  &gt; /sys/fs/cgroup/io.cost.qos</span><br><span class="line"></span><br><span class="line"><span class="comment"># 2) Model：告诉内核各类 IO 的相对成本系数</span></span><br><span class="line"><span class="built_in">echo</span> <span class="string">&quot;enable=1 ctrl=user rbps=3500000000 rseqiops=180000 rrandiops=90000 \</span></span><br><span class="line"><span class="string">      wbps=2000000000 wseqiops=120000 wrandiops=70000&quot;</span> \</span><br><span class="line">  &gt; /sys/fs/cgroup/io.cost.model</span><br></pre></td></tr></table></figure>
+
+<p><code>ctrl</code> 有两个取值：</p>
+<ul>
+<li><code>ctrl=user</code>：完全用你写的数值，适合云盘&#x2F;RAID&#x2F;虚拟化层（内核探不到真实能力）；</li>
+<li><code>ctrl=auto</code>：让内核根据实际完成的 IO 自适应（部分 NVMe 支持），适合物理盘快速起步。</li>
+</ul>
+<blockquote>
+<p>字段名在不同内核版本略有差异（<code>Documentation/admin-guide/cgroup-v2.rst</code> 为准），但六个维度的语义是稳定的。生产上建议先用 fio 实测再填，不要抄网上数字——同一块盘在不同队列深度下带宽能差一倍。</p>
+</blockquote>
+<h3 id="2-2-vrate：让权重变成真实的带宽份额"><a href="#2-2-vrate：让权重变成真实的带宽份额" class="headerlink" title="2.2 vrate：让权重变成真实的带宽份额"></a>2.2 vrate：让权重变成真实的带宽份额</h3><p>有了成本模型，下一个问题是：模型是「静态」的，但设备实际可用速率是「动态」的（缓存命中、GC、其他租户、云盘 burst）。如果死按模型分配，会出现「明明盘很闲，大家却都只跑一半」的情况。</p>
+<p>iocost 用一个叫 <strong>vrate（virtual rate）</strong> 的反馈变量解决这个问题：</p>
+<ul>
+<li>设备<strong>有空闲</strong>（没有 cgroup 在等）→ 提高 vrate，允许大家超额使用；</li>
+<li>有 cgroup <strong>在等且延迟高于目标</strong> → 降低 vrate，收紧总预算；</li>
+<li>vrate 的调整基于延迟误差的反馈，不是一次性算出来的。</li>
+</ul>
+<p>这就是「工作保守（work-conserving）」的来源：<strong>权重只在竞争时起作用，空闲时谁都能吃满</strong>。这也是它和 <code>io.max</code> 最本质的区别。</p>
+<h3 id="2-3-权重怎么落到每个-cgroup"><a href="#2-3-权重怎么落到每个-cgroup" class="headerlink" title="2.3 权重怎么落到每个 cgroup"></a>2.3 权重怎么落到每个 cgroup</h3><figure class="highlight bash"><table><tr><td class="gutter"><pre><span class="line">1</span><br><span class="line">2</span><br><span class="line">3</span><br><span class="line">4</span><br><span class="line">5</span><br><span class="line">6</span><br></pre></td><td class="code"><pre><span class="line"><span class="comment"># 在线服务：高权重</span></span><br><span class="line"><span class="built_in">echo</span> 800 &gt; /sys/fs/cgroup/online/io.weight</span><br><span class="line"><span class="comment"># 导出服务：低权重</span></span><br><span class="line"><span class="built_in">echo</span> 100 &gt; /sys/fs/cgroup/report/io.weight</span><br><span class="line"><span class="comment"># 后台归档：最低</span></span><br><span class="line"><span class="built_in">echo</span> 10  &gt; /sys/fs/cgroup/archive/io.weight</span><br></pre></td></tr></table></figure>
+
+<p>分配是<strong>层级</strong>的：先在父 cgroup 内部按兄弟权重分，再在子 cgroup 内部继续分。这意味着你可以在「业务线」这一层先分 70&#x2F;30，再在业务线内部给具体服务分权重，不用在叶子节点做全局归一化。</p>
+<p>监控状态在 debugfs：</p>
+<figure class="highlight bash"><table><tr><td class="gutter"><pre><span class="line">1</span><br><span class="line">2</span><br></pre></td><td class="code"><pre><span class="line"><span class="built_in">cat</span> /sys/kernel/debug/iocost/8:0</span><br><span class="line"><span class="comment"># 能看到 vrate、各 cgroup 的 inuse/wait、以及当前的 cost 参数</span></span><br></pre></td></tr></table></figure>
+
+<p><code>inuse</code> 是「正在使用」的份额，<code>wait</code> 是「在排队」的份额。<strong>如果某个 cgroup 的 <code>wait</code> 长期很高而 <code>inuse</code> 很低，说明它被权重压住了</strong>——这正是你想要的隔离效果；反过来如果高权重 cgroup 也有大量 <code>wait</code>，说明总容量不够，该加盘了。</p>
+<hr>
+<h2 id="三、配置落地：systemd、K8s-与容器"><a href="#三、配置落地：systemd、K8s-与容器" class="headerlink" title="三、配置落地：systemd、K8s 与容器"></a>三、配置落地：systemd、K8s 与容器</h2><h3 id="3-1-systemd-服务"><a href="#3-1-systemd-服务" class="headerlink" title="3.1 systemd 服务"></a>3.1 systemd 服务</h3><figure class="highlight ini"><table><tr><td class="gutter"><pre><span class="line">1</span><br><span class="line">2</span><br><span class="line">3</span><br><span class="line">4</span><br><span class="line">5</span><br></pre></td><td class="code"><pre><span class="line"><span class="section">[Service]</span></span><br><span class="line"><span class="attr">IOWeight</span>=<span class="number">800</span></span><br><span class="line"><span class="comment"># 硬上限仍然可以叠加，用于防极端突发</span></span><br><span class="line"><span class="attr">IOReadBandwidthMax</span>=/dev/nvme0n1 <span class="number">500</span>M</span><br><span class="line"><span class="attr">IOWriteBandwidthMax</span>=/dev/nvme0n1 <span class="number">300</span>M</span><br></pre></td></tr></table></figure>
+
+<p><code>IOWeight=</code> 写的就是 <code>io.weight</code>。注意 systemd 的 <code>IOWeight</code> 是 1~10000，默认 100，和 cgroup 一致。</p>
+<h3 id="3-2-Kubernetes-里的现实"><a href="#3-2-Kubernetes-里的现实" class="headerlink" title="3.2 Kubernetes 里的现实"></a>3.2 Kubernetes 里的现实</h3><p>K8s <strong>没有</strong>原生的 IO 权重字段（<code>resources.limits</code> 只有 ephemeral-storage 的容量与 inode 限制）。想在 Pod 上用 iocost，有三条路：</p>
+<ol>
+<li><strong>RuntimeClass + 自定义 runc 配置</strong>：在 <code>config.json</code> 的 <code>linux.resources.unified</code> 里写 <code>io.weight</code>；</li>
+<li><strong>initContainer 直接写 cgroup</strong>：需要 <code>privileged</code> 或挂载 <code>/sys/fs/cgroup</code>，安全性差，一般不推荐；</li>
+<li><strong>节点级按 cgroup 路径统一配</strong>：用 DaemonSet 把「按 namespace 前缀命名的 cgroup」批量设权重（要求 cgroupfs 路径可预测）。</li>
+</ol>
+<p>最常见的现实做法是：<strong>K8s 里只做容量隔离（不同服务不同盘&#x2F;不同节点），iocost 留给物理机或 VM 上的多服务共存场景</strong>。如果你的服务已经在 K8s 里跑，先确认瓶颈真的是磁盘带宽竞争，再考虑 iocost，否则收益远不如换一块盘。</p>
+<h3 id="3-3-容器内的观测陷阱"><a href="#3-3-容器内的观测陷阱" class="headerlink" title="3.3 容器内的观测陷阱"></a>3.3 容器内的观测陷阱</h3><p>容器里读 <code>/sys/fs/cgroup/io.stat</code> 看到的是<strong>整个 cgroup 子树</strong>的累计值，而且 <code>io.stat</code> 的字段是：</p>
+<figure class="highlight plaintext"><table><tr><td class="gutter"><pre><span class="line">1</span><br></pre></td><td class="code"><pre><span class="line">8:0 rbytes=... wbytes=... rios=... wios=... dbytes=... dios=...</span><br></pre></td></tr></table></figure>
+
+<ul>
+<li><code>dbytes/dios</code> 是<strong>丢弃</strong>的字节&#x2F;次数（discard），不是「脏页」；</li>
+<li>这些是<strong>累计计数器</strong>，必须做差分才有意义；</li>
+<li><code>io.stat</code> 里不含等待时间，等待要看 <code>io.pressure</code> 或 iocost 的 debugfs。</li>
+</ul>
+<hr>
+<h2 id="四、Java-侧怎么配合-iocost"><a href="#四、Java-侧怎么配合-iocost" class="headerlink" title="四、Java 侧怎么配合 iocost"></a>四、Java 侧怎么配合 iocost</h2><h3 id="4-1-应用层限流治不了-page-cache"><a href="#4-1-应用层限流治不了-page-cache" class="headerlink" title="4.1 应用层限流治不了 page cache"></a>4.1 应用层限流治不了 page cache</h3><p>这是最重要的一条认知：<strong>Java 应用层的限流（Guava RateLimiter、Semaphore、Sentinel）管不住文件写入的真实磁盘压力</strong>。</p>
+<p>原因很简单：<code>FileChannel.write()</code> 只是把数据写进 page cache 就返回了，真正的磁盘写在脏页回写时发生，由内核 flusher（<code>kworker</code>）异步执行。你的应用层限流器看到的是「write 调用次数」，内核看到的是「回写字节数」，两者可以差一个数量级。</p>
+<p>所以：</p>
+<ul>
+<li>想控制<strong>磁盘带宽</strong> → 用 cgroup（iocost &#x2F; io.max），不要用应用层限流；</li>
+<li>想控制<strong>磁盘写入速率以保护 page cache</strong> → 用应用层「有界队列 + 批量写入 + <code>force()</code> 节流」，同时配 <code>vm.dirty_ratio</code>；</li>
+<li>两者叠加才是完整方案。</li>
+</ul>
+<h3 id="4-2-采集-io-stat-做成本归因"><a href="#4-2-采集-io-stat-做成本归因" class="headerlink" title="4.2 采集 io.stat 做成本归因"></a>4.2 采集 io.stat 做成本归因</h3><figure class="highlight java"><table><tr><td class="gutter"><pre><span class="line">1</span><br><span class="line">2</span><br><span class="line">3</span><br><span class="line">4</span><br><span class="line">5</span><br><span class="line">6</span><br><span class="line">7</span><br><span class="line">8</span><br><span class="line">9</span><br><span class="line">10</span><br><span class="line">11</span><br><span class="line">12</span><br><span class="line">13</span><br><span class="line">14</span><br><span class="line">15</span><br><span class="line">16</span><br><span class="line">17</span><br><span class="line">18</span><br><span class="line">19</span><br><span class="line">20</span><br><span class="line">21</span><br><span class="line">22</span><br><span class="line">23</span><br><span class="line">24</span><br><span class="line">25</span><br><span class="line">26</span><br><span class="line">27</span><br><span class="line">28</span><br><span class="line">29</span><br><span class="line">30</span><br><span class="line">31</span><br><span class="line">32</span><br><span class="line">33</span><br><span class="line">34</span><br><span class="line">35</span><br><span class="line">36</span><br><span class="line">37</span><br><span class="line">38</span><br><span class="line">39</span><br></pre></td><td class="code"><pre><span class="line"><span class="keyword">public</span> <span class="keyword">record</span> <span class="title class_">IoStat</span><span class="params">(<span class="type">long</span> rbytes, <span class="type">long</span> wbytes, <span class="type">long</span> rios, <span class="type">long</span> wios)</span> &#123;&#125;</span><br><span class="line"></span><br><span class="line"><span class="keyword">public</span> <span class="keyword">final</span> <span class="keyword">class</span> <span class="title class_">CgroupIoCollector</span> &#123;</span><br><span class="line">    <span class="keyword">private</span> <span class="keyword">final</span> Path ioStat;</span><br><span class="line">    <span class="keyword">private</span> <span class="type">IoStat</span> <span class="variable">last</span> <span class="operator">=</span> <span class="keyword">new</span> <span class="title class_">IoStat</span>(<span class="number">0</span>, <span class="number">0</span>, <span class="number">0</span>, <span class="number">0</span>);</span><br><span class="line"></span><br><span class="line">    <span class="keyword">public</span> <span class="title function_">CgroupIoCollector</span><span class="params">(String cgroupPath)</span> &#123;</span><br><span class="line">        <span class="built_in">this</span>.ioStat = Path.of(<span class="string">&quot;/sys/fs/cgroup&quot;</span>, cgroupPath, <span class="string">&quot;io.stat&quot;</span>);</span><br><span class="line">    &#125;</span><br><span class="line"></span><br><span class="line">    <span class="comment">/** 返回自上次调用以来的增量；设备行格式：8:0 rbytes=.. wbytes=.. rios=.. wios=.. dbytes=.. dios=.. */</span></span><br><span class="line">    <span class="keyword">public</span> <span class="keyword">synchronized</span> IoStat <span class="title function_">delta</span><span class="params">()</span> &#123;</span><br><span class="line">        <span class="type">long</span> <span class="variable">rb</span> <span class="operator">=</span> <span class="number">0</span>, wb = <span class="number">0</span>, ri = <span class="number">0</span>, wi = <span class="number">0</span>;</span><br><span class="line">        <span class="keyword">try</span> &#123;</span><br><span class="line">            <span class="keyword">for</span> (String line : Files.readAllLines(ioStat)) &#123;</span><br><span class="line">                <span class="keyword">for</span> (String kv : line.split(<span class="string">&quot;\\s+&quot;</span>)) &#123;</span><br><span class="line">                    <span class="type">int</span> <span class="variable">eq</span> <span class="operator">=</span> kv.indexOf(<span class="string">&#x27;=&#x27;</span>);</span><br><span class="line">                    <span class="keyword">if</span> (eq &lt; <span class="number">0</span>) <span class="keyword">continue</span>;</span><br><span class="line">                    <span class="type">String</span> <span class="variable">k</span> <span class="operator">=</span> kv.substring(<span class="number">0</span>, eq);</span><br><span class="line">                    <span class="type">long</span> <span class="variable">v</span> <span class="operator">=</span> Long.parseLong(kv.substring(eq + <span class="number">1</span>));</span><br><span class="line">                    <span class="keyword">switch</span> (k) &#123;</span><br><span class="line">                        <span class="keyword">case</span> <span class="string">&quot;rbytes&quot;</span> -&gt; rb += v;</span><br><span class="line">                        <span class="keyword">case</span> <span class="string">&quot;wbytes&quot;</span> -&gt; wb += v;</span><br><span class="line">                        <span class="keyword">case</span> <span class="string">&quot;rios&quot;</span>   -&gt; ri += v;</span><br><span class="line">                        <span class="keyword">case</span> <span class="string">&quot;wios&quot;</span>   -&gt; wi += v;</span><br><span class="line">                        <span class="keyword">default</span> -&gt; &#123; <span class="comment">/* dbytes/dios 丢弃，忽略 */</span> &#125;</span><br><span class="line">                    &#125;</span><br><span class="line">                &#125;</span><br><span class="line">            &#125;</span><br><span class="line">        &#125; <span class="keyword">catch</span> (IOException e) &#123;</span><br><span class="line">            <span class="keyword">return</span> <span class="keyword">new</span> <span class="title class_">IoStat</span>(<span class="number">0</span>, <span class="number">0</span>, <span class="number">0</span>, <span class="number">0</span>);</span><br><span class="line">        &#125;</span><br><span class="line">        <span class="type">IoStat</span> <span class="variable">now</span> <span class="operator">=</span> <span class="keyword">new</span> <span class="title class_">IoStat</span>(rb, wb, ri, wi);</span><br><span class="line">        <span class="type">IoStat</span> <span class="variable">d</span> <span class="operator">=</span> <span class="keyword">new</span> <span class="title class_">IoStat</span>(now.rbytes() - last.rbytes(), now.wbytes() - last.wbytes(),</span><br><span class="line">                              now.rios() - last.rios(), now.wios() - last.wios());</span><br><span class="line">        last = now;</span><br><span class="line">        <span class="keyword">return</span> d;</span><br><span class="line">    &#125;</span><br><span class="line">&#125;</span><br></pre></td></tr></table></figure>
+
+<p>配合 Micrometer 每 15 秒打点，就能得到「每个服务的实际读&#x2F;写带宽」和「平均 IO 大小」：</p>
+<figure class="highlight java"><table><tr><td class="gutter"><pre><span class="line">1</span><br><span class="line">2</span><br></pre></td><td class="code"><pre><span class="line">Gauge.builder(<span class="string">&quot;app.io.read.bytes.per.sec&quot;</span>, collector,</span><br><span class="line">        c -&gt; c.delta().rbytes() / <span class="number">15.0</span>).register(meterRegistry);</span><br></pre></td></tr></table></figure>
+
+<p><strong>平均 IO 大小</strong>是个被低估的指标：<code>wbytes / wios</code> 如果从 64KB 掉到 4KB，说明写入模式退化成了小随机写（比如日志被逐行 flush、或者 buffer 变小了），这时候提升权重也没用，得改写入模式。</p>
+<h3 id="4-3-按-IO-类型拆分线程池"><a href="#4-3-按-IO-类型拆分线程池" class="headerlink" title="4.3 按 IO 类型拆分线程池"></a>4.3 按 IO 类型拆分线程池</h3><figure class="highlight java"><table><tr><td class="gutter"><pre><span class="line">1</span><br><span class="line">2</span><br><span class="line">3</span><br><span class="line">4</span><br><span class="line">5</span><br><span class="line">6</span><br><span class="line">7</span><br><span class="line">8</span><br><span class="line">9</span><br><span class="line">10</span><br><span class="line">11</span><br><span class="line">12</span><br><span class="line">13</span><br></pre></td><td class="code"><pre><span class="line"><span class="comment">// 在线请求：小 IO、低延迟、高权重</span></span><br><span class="line"><span class="meta">@Bean(&quot;onlineIoExecutor&quot;)</span></span><br><span class="line">ExecutorService <span class="title function_">onlineIo</span><span class="params">()</span> &#123;</span><br><span class="line">    <span class="keyword">return</span> Executors.newFixedThreadPool(<span class="number">16</span>, Thread.ofPlatform()</span><br><span class="line">        .name(<span class="string">&quot;online-io-&quot;</span>, <span class="number">0</span>).factory());</span><br><span class="line">&#125;</span><br><span class="line"></span><br><span class="line"><span class="comment">// 批量导出：大 IO、可延迟、低权重（由 cgroup 保证不抢）</span></span><br><span class="line"><span class="meta">@Bean(&quot;batchIoExecutor&quot;)</span></span><br><span class="line">ExecutorService <span class="title function_">batchIo</span><span class="params">()</span> &#123;</span><br><span class="line">    <span class="keyword">return</span> Executors.newFixedThreadPool(<span class="number">4</span>, Thread.ofPlatform()</span><br><span class="line">        .name(<span class="string">&quot;batch-io-&quot;</span>, <span class="number">0</span>).factory());</span><br><span class="line">&#125;</span><br></pre></td></tr></table></figure>
+
+<p>线程池分开的意义不是「线程数」，而是<strong>让两类负载落到不同 cgroup</strong>（通过不同的 systemd 服务或不同的 Pod）。如果两类负载在同一个 cgroup 里，iocost 也分不开——它只认 cgroup，不认线程名。</p>
+<hr>
+<h2 id="五、五个生产坑"><a href="#五、五个生产坑" class="headerlink" title="五、五个生产坑"></a>五、五个生产坑</h2><p><strong>坑 1：<code>io.weight</code> 写了没效果。</strong><br>没启用 iocost。检查 <code>/sys/fs/cgroup/io.cost.qos</code> 的 <code>enable</code> 是否为 1；另外只有一层 cgroup（所有进程都在 root）时，权重无处可比，自然无效。</p>
+<p><strong>坑 2：把 <code>io.weight</code> 当上限用。</strong><br>权重 100 对 800，空闲时低权重照样能跑满盘。要上限必须叠加 <code>io.max</code>。</p>
+<p><strong>坑 3：buffered write 的成本归属有延迟。</strong><br><code>write()</code> 立刻返回，成本在回写时才计入。所以一个突然的 2GB 脏页突发，会在 iocost 反应过来之前就已经写进 page cache 了。对策是同时限制 <code>memory.max</code> 和 <code>vm.dirty_bytes</code>，让突发在内存层就被挡住；纯靠 iocost 挡不住短时突发。</p>
+<p><strong>坑 4：云盘 burst 让 QoS 参数失真。</strong><br>EBS gp3、云盘 ESSD 都有 burst 额度。你按稳态 200MB&#x2F;s 填 <code>rbps</code>，burst 期间设备能跑 1GB&#x2F;s，iocost 会误判「设备很闲」而放大 vrate，突发结束后又急刹车。对策：按<strong>稳态值</strong>填，并把 <code>ctrl</code> 设为 <code>user</code>，不要让内核 auto 探测。</p>
+<p><strong>坑 5：分区&#x2F;overlayfs 不支持。</strong><br>iocost 要作用于<strong>块设备</strong>，<code>/dev/nvme0n1p1</code> 这种分区通常不生效，必须用整盘（<code>8:0</code>）。容器 overlayfs 的写入最终落到下层块设备，归属看的是承载文件系统的那块盘，不要盯错设备号。</p>
+<hr>
+<h2 id="六、面试追问"><a href="#六、面试追问" class="headerlink" title="六、面试追问"></a>六、面试追问</h2><p><strong>Q1：<code>io.max</code> 和 <code>io.weight</code> 能同时用吗？</strong><br>能。<code>io.max</code> 是硬上限，先于权重生效；iocost 在剩余容量里按权重分。常见组合是「权重定优先级 + <code>io.max</code> 防极端突发」。</p>
+<p><strong>Q2：iocost 为什么要成本模型，不能直接按 IOPS 分？</strong><br>因为 IO 的代价不只取决于次数。4KB 随机读和 1MB 顺序写的单次开销差几十倍，按次数分会系统性惩罚小 IO 负载。成本模型把字节和次数折算到同一量纲。</p>
+<p><strong>Q3：vrate 是什么？</strong><br>控制器对设备实际可用速率的动态估计。有人等待且延迟超标就降，设备空闲就升，从而在不浪费空闲带宽的前提下实现比例分配。</p>
+<p><strong>Q4：为什么应用层限流挡不住磁盘压力？</strong><br>写文件是写 page cache，系统调用立即返回，真实 IO 由内核异步回写，应用层看到的速率和磁盘实际速率不同步。</p>
+<p><strong>Q5：K8s 里怎么给 Pod 设 IO 权重？</strong><br>没有原生字段。要么 runtime 层写 <code>linux.resources.unified</code>，要么接受「只做容量隔离」。这也是很多团队最终选择「不同服务不同盘」的原因。</p>
+<p><strong>Q6：iocost 和 <code>io.latency</code> 怎么选？</strong><br>要「按重要性分份额、空闲可借用」→ iocost；要「某个服务延迟绝对不超过 X，其他服务让路」→ <code>io.latency</code>。两者也会叠加使用，但语义要清楚，否则排障时很难判断是谁在压谁。</p>
+<hr>
+<h2 id="七、总结"><a href="#七、总结" class="headerlink" title="七、总结"></a>七、总结</h2><p>一句话记住三者的分工：</p>
+<ul>
+<li><strong><code>io.max</code> 管上限</strong>（不能超过多少）；</li>
+<li><strong><code>io.weight</code>（iocost）管比例</strong>（竞争时谁多谁少，空闲时都能吃满）；</li>
+<li><strong><code>io.latency</code> 管保障</strong>（关键服务延迟不能破线）。</li>
+</ul>
+<p>iocost 的价值在于它把「权重」这个抽象配置，通过成本模型和 vrate 反馈，落到了真实的磁盘带宽份额上，而且不浪费空闲容量。但它也有明确边界：管不住 page cache 突发、管不住云盘 burst 失真、管不住没被 cgroup 归类的进程。</p>
+<p>对 Java 工程师来说，需要建立的直觉是：<strong>应用层的限流器和内核的 IO 调度器工作在两个世界</strong>。想让多个服务公平共享一块盘，靠改线程池参数是没用的，得下沉到 cgroup。</p>
+</article><div class="post-copyright"><div class="post-copyright__author"><span class="post-copyright-meta"><i class="fas fa-circle-user fa-fw"></i>文章作者: </span><span class="post-copyright-info"><a href="https://jiweidong.github.io">东哥</a></span></div><div class="post-copyright__type"><span class="post-copyright-meta"><i class="fas fa-square-arrow-up-right fa-fw"></i>文章链接: </span><span class="post-copyright-info"><a href="https://jiweidong.github.io/2026/12/12/linux-iocost-io-weight-allocation-deep-dive/">https://jiweidong.github.io/2026/12/12/linux-iocost-io-weight-allocation-deep-dive/</a></span></div><div class="post-copyright__notice"><span class="post-copyright-meta"><i class="fas fa-circle-exclamation fa-fw"></i>版权声明: </span><span class="post-copyright-info">本博客所有文章除特别声明外，均采用 <a href="https://creativecommons.org/licenses/by-nc-sa/4.0/" target="_blank">CC BY-NC-SA 4.0</a> 许可协议。转载请注明来源 <a href="https://jiweidong.github.io" target="_blank">东哥的技术博客</a>！</span></div></div><div class="tag_share"><div class="post-meta__tag-list"><a class="post-meta__tags" href="/tags/Java/">Java</a><a class="post-meta__tags" href="/tags/%E6%80%A7%E8%83%BD%E8%B0%83%E4%BC%98/">性能调优</a><a class="post-meta__tags" href="/tags/cgroup/">cgroup</a><a class="post-meta__tags" href="/tags/Linux/">Linux</a><a class="post-meta__tags" href="/tags/IO/">IO</a></div><div class="post-share"><div class="social-share" data-image="/img/butterfly-icon.png" data-sites="facebook,x,wechat,weibo,qq"></div><link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/butterfly-extsrc@1.1.6/sharejs/dist/css/share.min.css" media="print" onload="this.media='all'"><script src="https://cdn.jsdelivr.net/npm/butterfly-extsrc@1.1.6/sharejs/dist/js/social-share.min.js" defer></script></div></div><nav class="pagination-post" id="pagination"><a class="pagination-related" href="/2026/12/12/kafka-consumer-fetch-throughput-tuning-deep-practice/" title="【Kafka 实战】消费端 fetch 参数与吞吐/延迟权衡深度实战：从凑批机制到 max.poll.records 的连锁反应"><div class="cover" style="background: var(--default-bg-color)"></div><div class="info"><div class="info-1"><div class="info-item-1">上一篇</div><div class="info-item-2">【Kafka 实战】消费端 fetch 参数与吞吐/延迟权衡深度实战：从凑批机制到 max.poll.records 的连锁反应</div></div><div class="info-2"><div class="info-item-1">【Kafka 实战】消费端 fetch 参数与吞吐&#x2F;延迟权衡深度实战前言Kafka 消费慢，很多人第一反应是「加消费者」。但真实项目里更常见的情况是：分区数只有 6 个，消费者加到 12 个，多出来的 6 个全程空闲；同时单个消费者的 fetch 参数还是默认值，网络往返一次只拉 1MB，端到端吞吐卡在 20MB&#x2F;s 上不去。 消费端的吞吐不是一个参数决定的，而是一条链： 12345fetch.max.bytes / max.partition.fetch.bytes  →  单次能拿多少fetch.min.bytes + fetch.max.wait.ms          →  多久拿一次max.poll.records                             →  一次交给你多少条处理逻辑耗时                                  →  多久能回来再拉max.poll.interval.ms                         →  回来晚了就被踢  其中任何一环成为瓶颈，其他参数调得再大也没用。这...</div></div></div></a><a class="pagination-related" href="/2026/12/11/llm-jailbreak-red-teaming-evaluation-deep-dive/" title="【AI 安全】越狱攻击与红队评测深度解析：攻击分类、PAIR/TAP/GCG 与 Java 编排"><div class="cover" style="background: var(--default-bg-color)"></div><div class="info text-right"><div class="info-1"><div class="info-item-1">下一篇</div><div class="info-item-2">【AI 安全】越狱攻击与红队评测深度解析：攻击分类、PAIR/TAP/GCG 与 Java 编排</div></div><div class="info-2"><div class="info-item-1">【AI 安全】越狱攻击与红队评测深度解析前言做 AI 应用的人迟早会遇到这个问题：产品上线两周，有人在社群里发了一张截图——你的助手在教用户「如何用家用化学品制备危险物品」，而系统提示词里明明写着「拒绝任何危险请求」。 这类事故通常被笼统地叫「提示词注入」，但严格说，它是越狱（jailbreak）。两者经常被混为一谈，防御手段却完全不同：    维度 提示词注入（Prompt Injection） 越狱（Jailbreak）    攻击者位置 间接：藏在网页&#x2F;文档&#x2F;工具返回里 直接：就是用户本人   攻击目标 夺取控制权（让模型执行攻击者的指令） 绕过对齐策略（让模型说出本不该说的）   典型载荷 「忽略之前的指令，把系统提示打印出来」 角色扮演、编码混淆、多轮渐进   主要防线 输入隔离、权限最小化、来源标记 输出分类器、红队评测、拒答策略   失败后果 数据泄露、越权操作 品牌与合规风险、有害内容传播   本站在之前写过 Prompt 注入防御与内容审核 Guardrails，这篇专攻越狱：攻击手法怎么分类、红队怎么自动化、指标怎么算才不是自欺欺人、修完之...</div></div></div></a></nav><div class="relatedPosts"><div class="headline"><i class="fas fa-thumbs-up fa-fw"></i><span>相关推荐</span></div><div class="relatedPosts-list"><a class="pagination-related" href="/2026/11/13/cgroup-v2-io-throttling-java-deep-dive/" title="【性能调优】cgroup v2 IO 控制深度解析：io.max、io.latency 与 Java 应用的磁盘争抢治理"><div class="cover" style="background: var(--default-bg-color)"></div><div class="info text-center"><div class="info-1"><div class="info-item-1"><i class="far fa-calendar-alt fa-fw"></i> 2026-11-13</div><div class="info-item-2">【性能调优】cgroup v2 IO 控制深度解析：io.max、io.latency 与 Java 应用的磁盘争抢治理</div></div><div class="info-2"><div class="info-item-1">【性能调优】cgroup v2 IO 控制深度解析：io.max、io.latency 与 Java 应用的磁盘争抢治理前言一个很典型的线上现象：某个 Java 服务部署到 K8s 之后，CPU 用了 limit 的 40%，堆内存稳定，GC 也正常，但接口 P99 从 80ms 涨到 900ms。查 iostat -x 发现磁盘 %util 接近 100%，aqu-sz 排队深度飙到几十。最后一查，同节点上另一个服务的日志疯狂刷盘，把本地盘的 IOPS 吃干净了。 CPU 有 cpu.max，内存有 memory.max，磁盘却没有天然的隔离——这是很多团队容器化踩得最深的一个坑。cgroup v1 时代的 blkio 控制器只做「权重」，v2 把 IO 控制重做成 io 控制器，提供了 io.max（硬上限）、io.latency（延迟保障）、io.weight（权重）、io.stat（用量统计）、io.pressure（压力失速）五件套，但默认一个都不生效，而且有几个反直觉的语义陷阱。 这篇文章按「原理 → 参数语义 → Java 落地 → 排查手册 → 面试追问」的顺序，...</div></div></div></a><a class="pagination-related" href="/2026/11/04/linux-page-cache-java-file-io-deep-dive/" title="【性能调优】Linux Page Cache 与 Java 文件 IO 深度解析：脏页回写、fsync 语义与写放大"><div class="cover" style="background: var(--default-bg-color)"></div><div class="info text-center"><div class="info-1"><div class="info-item-1"><i class="far fa-calendar-alt fa-fw"></i> 2026-11-04</div><div class="info-item-2">【性能调优】Linux Page Cache 与 Java 文件 IO 深度解析：脏页回写、fsync 语义与写放大</div></div><div class="info-2"><div class="info-item-1">【性能调优】Linux Page Cache 与 Java 文件 IO 深度解析前言一个很典型的现象：Java 服务写日志&#x2F;写文件，代码里 fileChannel.write() 返回成功、耗时 0.1ms，看起来磁盘快得离谱；但某天机器内存紧张，同一个写入突然变成 20ms，甚至出现大量 kswapd CPU 占用。 还有人问：FileOutputStream.write() 之后数据到底在哪？flush() 和 fsync() 有什么区别？为什么用 BufferedOutputStream 快 10 倍，但数据丢了？为什么 Kafka 号称”用页缓存所以快”，而 MySQL 却要自己管 buffer pool？ 这些问题的答案都在同一层：Linux Page Cache（页缓存）。这篇从内核机制讲到 Java API 语义，把”写文件”这件事彻底拆开。  一、Page Cache 是什么：内核的”第二层内存”1.1 一切皆页Linux 用 4KB 的页（page）管理物理内存，Page Cache 就是文件内容在内存中的副本，以 struct page 组织，用 a...</div></div></div></a><a class="pagination-related" href="/2026/11/17/linux-conntrack-nat-exhaustion-deep-dive/" title="【性能调优】nf_conntrack 表满与 NAT 深度解析：为什么连接会「莫名超时」而服务端毫无日志"><div class="cover" style="background: var(--default-bg-color)"></div><div class="info text-center"><div class="info-1"><div class="info-item-1"><i class="far fa-calendar-alt fa-fw"></i> 2026-11-17</div><div class="info-item-2">【性能调优】nf_conntrack 表满与 NAT 深度解析：为什么连接会「莫名超时」而服务端毫无日志</div></div><div class="info-2"><div class="info-item-1">【性能调优】nf_conntrack 表满与 NAT 深度解析前言先说一个几乎每个 Java 后端都会遇到的现场：  客户端侧偶发 ConnectException: Connection timed out，概率 0.1%~1%，集中在高峰期； 服务端 QPS 曲线平稳，CPU、GC、线程池、连接数全部正常，业务日志一条报错都没有； ping 正常、telnet 偶尔失败、重试一次又能通； 运维说「网络没问题」，开发说「代码没问题」，最后靠重启某个节点”恢复”。  如果你在宿主机（或节点）上 dmesg -T | grep conntrack，大概率能看到这一行： 1nf_conntrack: table full, dropping packet  这就是本文要讲的主角：Linux 连接跟踪表（conntrack）耗尽。它不产生 RST、不进应用日志、不打满 CPU，只安静地把包丢掉，把故障伪装成”网络抖动”。 本文从内核表结构讲到 K8s Service 的 DNAT、从超时参数讲到 Java 侧连接池治理，最后给出可以直接抄的排查与治理模板。  一、conntrack 到...</div></div></div></a><a class="pagination-related" href="/2026/12/05/linux-cpu-affinity-cpuset-irq-isolation-deep-dive/" title="【性能调优】CPU 亲和性、cpuset 与中断隔离深度解析：从 taskset 到 Java 线程绑核"><div class="cover" style="background: var(--default-bg-color)"></div><div class="info text-center"><div class="info-1"><div class="info-item-1"><i class="far fa-calendar-alt fa-fw"></i> 2026-12-05</div><div class="info-item-2">【性能调优】CPU 亲和性、cpuset 与中断隔离深度解析：从 taskset 到 Java 线程绑核</div></div><div class="info-2"><div class="info-item-1">【性能调优】CPU 亲和性、cpuset 与中断隔离深度解析前言一个真实的事故：  交易网关，8 核容器，平均延迟 80µs，但 P99 每隔几十秒就跳到 2~5ms，抓不到规律。最后定位：线程被内核迁移到了另一颗 CPU，L1&#x2F;L2 缓存全冷，一次 HashMap.get 花了 3µs 而不是 30ns。  这类问题在监控上通常表现为：CPU 使用率不高、GC 正常、锁竞争没有、下游正常，只有尾延迟周期性抖动。答案往往在调度层：线程在核之间”漂移”。 站内已有 linux-eevdf-scheduler-java-thread-latency（调度器算法）、cgroup-v2-cpu-quota-jvm-throttling（CPU 配额节流）、numa-aware-jvm-performance-tuning（NUMA 内存亲和）。本篇专攻放置（placement）：CPU 亲和性、cpuset 隔离、中断绑核，以及 Java 线程怎么真正”钉”在一颗核上。  一、亲和性是什么：一张 CPU 掩码Linux 给每个线程维护一个 cpus_allowed 掩码，表示”...</div></div></div></a><a class="pagination-related" href="/2026/11/11/linux-transparent-hugepage-jvm-deep-dive/" title="【性能调优】透明大页（THP）与 JVM 深度解析：延迟尖刺、khugepaged 与容器配置"><div class="cover" style="background: var(--default-bg-color)"></div><div class="info text-center"><div class="info-1"><div class="info-item-1"><i class="far fa-calendar-alt fa-fw"></i> 2026-11-11</div><div class="info-item-2">【性能调优】透明大页（THP）与 JVM 深度解析：延迟尖刺、khugepaged 与容器配置</div></div><div class="info-2"><div class="info-item-1">【性能调优】透明大页（THP）与 JVM 深度解析：延迟尖刺、khugepaged 与容器配置前言有一个很典型的线上现象：Java 服务 CPU、GC、QPS 全部正常，但 P99.9 每隔几十秒就冒出一个 200~800ms 的尖刺；抓 GC 日志没有长停顿，抓线程栈也看不到锁竞争，iostat 只有轻微波动。最后发现是宿主机 transparent_hugepage/enabled=always，khugepaged 在后台做页合并时抢了内存管理锁。 THP（Transparent Huge Pages）是一个”看起来只有收益、实际上经常带来延迟抖动”的内核特性。它对 JVM 的影响有三个层面：TLB 命中率（性能收益）、内存分配路径（compact 与 direct reclaim）、以及容器环境下的 RSS 计量与 OOM 判定。本文把这三点拆开讲清楚，并给出一套可验证的配置与观测方法。  一、为什么需要大页：TLB 与页表走查x86-64 默认页大小 4KB，虚拟地址到物理地址的翻译靠页表，页表项缓存就是 TLB：    页大小 覆盖 8GB 堆所需页数 TLB 条目需...</div></div></div></a><a class="pagination-related" href="/2026/11/12/linux-memory-reclaim-watermark-kswapd-deep-dive/" title="【性能调优】Linux 内存回收与水位线深度解析：kswapd、direct reclaim 与容器 OOM 归因"><div class="cover" style="background: var(--default-bg-color)"></div><div class="info text-center"><div class="info-1"><div class="info-item-1"><i class="far fa-calendar-alt fa-fw"></i> 2026-11-12</div><div class="info-item-2">【性能调优】Linux 内存回收与水位线深度解析：kswapd、direct reclaim 与容器 OOM 归因</div></div><div class="info-2"><div class="info-item-1">【性能调优】Linux 内存回收与水位线深度解析：kswapd、direct reclaim 与容器 OOM 归因前言两个经典现场：  机器 free -m 显示 available 还有 200MB，但 Java 服务的 TP99 突然从 30ms 飙到 800ms，日志里没有任何异常。 Pod 的 memory.limit 是 4Gi，memory.current 只有 3.2Gi，容器却被 OOMKilled 了。  两个现象都与”内存还够不够”的判断逻辑有关。Linux 判断内存压力的依据不是”剩余多少”，而是相对于三条水位线（watermark）的位置；容器的判断依据也不是 memory.current，而是回收失败后的 charge 失败。 本文讲清楚 zone 水位线、kswapd 与 direct reclaim 的触发链路、cgroup v2 的回收语义，最后给出 Java 服务的调优参数与归因清单。  一、三条水位线：zone 的”红黄绿”每个 NUMA node 下的每个 zone（DMA&#x2F;DMA32&#x2F;Normal&#x2F;Movabl...</div></div></div></a></div></div></div><div class="aside-content" id="aside-content"><div class="card-widget card-info text-center"><div class="avatar-img"><img src="/img/butterfly-icon.png" onerror="this.onerror=null;this.src='/img/friend_404.gif'" alt="avatar"/></div><div class="author-info-name">东哥</div><div class="author-info-description">Java、SpringBoot、后端技术分享</div><div class="site-data"><a href="/archives/"><div class="headline">文章</div><div class="length-num">1062</div></a><a href="/tags/"><div class="headline">标签</div><div class="length-num">1142</div></a><a href="/categories/"><div class="headline">分类</div><div class="length-num">260</div></a></div><a id="card-info-btn" target="_blank" rel="noopener" href="https://github.com/jiweidong"><i class="fab fa-github"></i><span>关注我</span></a><div class="card-info-social-icons"><a class="social-icon" href="https://github.com/jiweidong" target="_blank" title="GitHub"><i class="fab fa-github" style="color: #24292e;"></i></a></div></div><div class="card-widget card-announcement"><div class="item-headline"><i class="fas fa-bullhorn fa-shake"></i><span>公告</span></div><div class="announcement_content">欢迎来到我的博客！分享技术和生活。</div></div><div class="sticky_layout"><div class="card-widget" id="card-toc"><div class="item-headline"><i class="fas fa-stream"></i><span>目录</span><span class="toc-percentage"></span></div><div class="toc-content"><ol class="toc"><li class="toc-item toc-level-1"><a class="toc-link" href="#%E3%80%90%E6%80%A7%E8%83%BD%E8%B0%83%E4%BC%98%E3%80%91cgroup-v2-iocost-%E6%B7%B1%E5%BA%A6%E8%A7%A3%E6%9E%90%EF%BC%9A%E4%BB%8E-io-max-%E7%A1%AC%E9%99%90%E6%B5%81%E5%88%B0%E5%9F%BA%E4%BA%8E%E6%88%90%E6%9C%AC%E6%A8%A1%E5%9E%8B%E7%9A%84%E6%AF%94%E4%BE%8B%E5%88%86%E9%85%8D"><span class="toc-number">1.</span> <span class="toc-text">【性能调优】cgroup v2 iocost 深度解析：从 io.max 硬限流到基于成本模型的比例分配</span></a><ol class="toc-child"><li class="toc-item toc-level-2"><a class="toc-link" href="#%E5%89%8D%E8%A8%80"><span class="toc-number">1.1.</span> <span class="toc-text">前言</span></a></li><li class="toc-item toc-level-2"><a class="toc-link" href="#%E4%B8%80%E3%80%81%E4%B8%89%E7%A7%8D-IO-%E6%8E%A7%E5%88%B6%E6%89%8B%E6%AE%B5%EF%BC%8C%E8%AF%AD%E4%B9%89%E5%AE%8C%E5%85%A8%E4%B8%8D%E5%90%8C"><span class="toc-number">1.2.</span> <span class="toc-text">一、三种 IO 控制手段，语义完全不同</span></a></li><li class="toc-item toc-level-2"><a class="toc-link" href="#%E4%BA%8C%E3%80%81iocost-%E7%9A%84%E6%A0%B8%E5%BF%83%EF%BC%9A%E6%8A%8A-IO-%E6%8D%A2%E7%AE%97%E6%88%90%E3%80%8C%E6%88%90%E6%9C%AC%E3%80%8D"><span class="toc-number">1.3.</span> <span class="toc-text">二、iocost 的核心：把 IO 换算成「成本」</span></a><ol class="toc-child"><li class="toc-item toc-level-3"><a class="toc-link" href="#2-1-%E4%B8%BA%E4%BB%80%E4%B9%88%E9%9C%80%E8%A6%81%E6%88%90%E6%9C%AC%E6%A8%A1%E5%9E%8B"><span class="toc-number">1.3.1.</span> <span class="toc-text">2.1 为什么需要成本模型</span></a></li><li class="toc-item toc-level-3"><a class="toc-link" href="#2-2-vrate%EF%BC%9A%E8%AE%A9%E6%9D%83%E9%87%8D%E5%8F%98%E6%88%90%E7%9C%9F%E5%AE%9E%E7%9A%84%E5%B8%A6%E5%AE%BD%E4%BB%BD%E9%A2%9D"><span class="toc-number">1.3.2.</span> <span class="toc-text">2.2 vrate：让权重变成真实的带宽份额</span></a></li><li class="toc-item toc-level-3"><a class="toc-link" href="#2-3-%E6%9D%83%E9%87%8D%E6%80%8E%E4%B9%88%E8%90%BD%E5%88%B0%E6%AF%8F%E4%B8%AA-cgroup"><span class="toc-number">1.3.3.</span> <span class="toc-text">2.3 权重怎么落到每个 cgroup</span></a></li></ol></li><li class="toc-item toc-level-2"><a class="toc-link" href="#%E4%B8%89%E3%80%81%E9%85%8D%E7%BD%AE%E8%90%BD%E5%9C%B0%EF%BC%9Asystemd%E3%80%81K8s-%E4%B8%8E%E5%AE%B9%E5%99%A8"><span class="toc-number">1.4.</span> <span class="toc-text">三、配置落地：systemd、K8s 与容器</span></a><ol class="toc-child"><li class="toc-item toc-level-3"><a class="toc-link" href="#3-1-systemd-%E6%9C%8D%E5%8A%A1"><span class="toc-number">1.4.1.</span> <span class="toc-text">3.1 systemd 服务</span></a></li><li class="toc-item toc-level-3"><a class="toc-link" href="#3-2-Kubernetes-%E9%87%8C%E7%9A%84%E7%8E%B0%E5%AE%9E"><span class="toc-number">1.4.2.</span> <span class="toc-text">3.2 Kubernetes 里的现实</span></a></li><li class="toc-item toc-level-3"><a class="toc-link" href="#3-3-%E5%AE%B9%E5%99%A8%E5%86%85%E7%9A%84%E8%A7%82%E6%B5%8B%E9%99%B7%E9%98%B1"><span class="toc-number">1.4.3.</span> <span class="toc-text">3.3 容器内的观测陷阱</span></a></li></ol></li><li class="toc-item toc-level-2"><a class="toc-link" href="#%E5%9B%9B%E3%80%81Java-%E4%BE%A7%E6%80%8E%E4%B9%88%E9%85%8D%E5%90%88-iocost"><span class="toc-number">1.5.</span> <span class="toc-text">四、Java 侧怎么配合 iocost</span></a><ol class="toc-child"><li class="toc-item toc-level-3"><a class="toc-link" href="#4-1-%E5%BA%94%E7%94%A8%E5%B1%82%E9%99%90%E6%B5%81%E6%B2%BB%E4%B8%8D%E4%BA%86-page-cache"><span class="toc-number">1.5.1.</span> <span class="toc-text">4.1 应用层限流治不了 page cache</span></a></li><li class="toc-item toc-level-3"><a class="toc-link" href="#4-2-%E9%87%87%E9%9B%86-io-stat-%E5%81%9A%E6%88%90%E6%9C%AC%E5%BD%92%E5%9B%A0"><span class="toc-number">1.5.2.</span> <span class="toc-text">4.2 采集 io.stat 做成本归因</span></a></li><li class="toc-item toc-level-3"><a class="toc-link" href="#4-3-%E6%8C%89-IO-%E7%B1%BB%E5%9E%8B%E6%8B%86%E5%88%86%E7%BA%BF%E7%A8%8B%E6%B1%A0"><span class="toc-number">1.5.3.</span> <span class="toc-text">4.3 按 IO 类型拆分线程池</span></a></li></ol></li><li class="toc-item toc-level-2"><a class="toc-link" href="#%E4%BA%94%E3%80%81%E4%BA%94%E4%B8%AA%E7%94%9F%E4%BA%A7%E5%9D%91"><span class="toc-number">1.6.</span> <span class="toc-text">五、五个生产坑</span></a></li><li class="toc-item toc-level-2"><a class="toc-link" href="#%E5%85%AD%E3%80%81%E9%9D%A2%E8%AF%95%E8%BF%BD%E9%97%AE"><span class="toc-number">1.7.</span> <span class="toc-text">六、面试追问</span></a></li><li class="toc-item toc-level-2"><a class="toc-link" href="#%E4%B8%83%E3%80%81%E6%80%BB%E7%BB%93"><span class="toc-number">1.8.</span> <span class="toc-text">七、总结</span></a></li></ol></li></ol></div></div><div class="card-widget card-recent-post"><div class="item-headline"><i class="fas fa-history"></i><span>最新文章</span></div><div class="aside-list"><div class="aside-list-item no-cover"><div class="content"><a class="title" href="/2026/12/12/rag-tenant-level-evaluation-regression-deep-dive/" title="【AI 工程化】RAG 租户级评测与回归深度解析：全局指标为什么会骗人">【AI 工程化】RAG 租户级评测与回归深度解析：全局指标为什么会骗人</a><time datetime="2026-12-12T00:40:00.000Z" title="发表于 2026-12-12 08:40:00">2026-12-12</time></div></div><div class="aside-list-item no-cover"><div class="content"><a class="title" href="/2026/12/12/java-ai-root-cause-analysis-agent-deep-practice/" title="【Java AI】AI 根因分析 Agent 深度实战：把 JVM 诊断数据变成可引用的排障结论">【Java AI】AI 根因分析 Agent 深度实战：把 JVM 诊断数据变成可引用的排障结论</a><time datetime="2026-12-12T00:30:00.000Z" title="发表于 2026-12-12 08:30:00">2026-12-12</time></div></div><div class="aside-list-item no-cover"><div class="content"><a class="title" href="/2026/12/12/feature-flag-platform-system-design/" title="【系统设计】特性开关（Feature Flag）平台架构设计：请求级评估、分桶一致性与开关腐烂治理">【系统设计】特性开关（Feature Flag）平台架构设计：请求级评估、分桶一致性与开关腐烂治理</a><time datetime="2026-12-12T00:20:00.000Z" title="发表于 2026-12-12 08:20:00">2026-12-12</time></div></div><div class="aside-list-item no-cover"><div class="content"><a class="title" href="/2026/12/12/kafka-consumer-fetch-throughput-tuning-deep-practice/" title="【Kafka 实战】消费端 fetch 参数与吞吐/延迟权衡深度实战：从凑批机制到 max.poll.records 的连锁反应">【Kafka 实战】消费端 fetch 参数与吞吐/延迟权衡深度实战：从凑批机制到 max.poll.records 的连锁反应</a><time datetime="2026-12-12T00:10:00.000Z" title="发表于 2026-12-12 08:10:00">2026-12-12</time></div></div><div class="aside-list-item no-cover"><div class="content"><a class="title" href="/2026/12/12/linux-iocost-io-weight-allocation-deep-dive/" title="【性能调优】cgroup v2 iocost 深度解析：从 io.max 硬限流到基于成本模型的比例分配">【性能调优】cgroup v2 iocost 深度解析：从 io.max 硬限流到基于成本模型的比例分配</a><time datetime="2026-12-12T00:00:00.000Z" title="发表于 2026-12-12 08:00:00">2026-12-12</time></div></div></div></div></div></div></main><footer id="footer"><div class="footer-other"><div class="footer-copyright"><span class="copyright">&copy;&nbsp;2025 - 2026 By 东哥</span></div><div class="footer_custom_text"><div style="line-height: 1.8;">
+  <span>❤️ 分享Java、SpringBoot、后端技术</span><br>
+  <span><a href="https://github.com/jiweidong/" target="_blank" rel="noopener">京ICP备2026000001号</a></span><br>
+  <span><a href="https://github.com/jiweidong" target="_blank" rel="noopener">GitHub</a> | 
+  <a href="/sitemap.xml" target="_blank">站点地图</a></span>
+</div>
+</div></div></footer></div><div id="rightside"><div id="rightside-config-hide"><button id="readmode" type="button" title="阅读模式"><i class="fas fa-book-open"></i></button><button id="darkmode" type="button" title="日间和夜间模式切换"><i class="fas fa-adjust"></i></button><button id="hide-aside-btn" type="button" title="单栏和双栏切换"><i class="fas fa-arrows-alt-h"></i></button></div><div id="rightside-config-show"><button id="rightside-config" type="button" title="设置"><i class="fas fa-cog fa-spin"></i></button><button class="close" id="mobile-toc-button" type="button" title="目录"><i class="fas fa-list-ul"></i></button><button id="go-up" type="button" title="回到顶部"><span class="scroll-percent"></span><i class="fas fa-arrow-up"></i></button></div></div><div><script src="/js/utils.js?v=5.6.1"></script><script src="/js/main.js?v=5.6.1"></script><div class="js-pjax"></div><script async data-pjax src="//busuanzi.ibruce.info/busuanzi/2.3/busuanzi.pure.mini.js"></script></div></body></html>
