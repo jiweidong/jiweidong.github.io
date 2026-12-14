@@ -1,0 +1,306 @@
+<!DOCTYPE html><html lang="zh-CN" data-theme="light"><head><meta charset="UTF-8"><meta http-equiv="X-UA-Compatible" content="IE=edge"><meta name="viewport" content="width=device-width, initial-scale=1.0,viewport-fit=cover"><title>【性能调优】inotify 与 Java WatchService 深度实战：watch 上限、事件合并与 IN_Q_OVERFLOW | 东哥的技术博客</title><meta name="author" content="东哥"><meta name="copyright" content="东哥"><meta name="format-detection" content="telephone=no"><meta name="theme-color" content="#ffffff"><meta name="description" content="【性能调优】inotify 与 Java WatchService 深度实战：watch 上限、事件合并与 IN_Q_OVERFLOW前言「用 WatchService 监听配置目录，文件变了就热加载」——听起来是个十行代码的需求。上线后却出现三种症状：容器里改了配置不生效；日志里偶尔冒出一条 OVERFLOW；节点跑了一周之后报 Too many open files。 这三个症状分别对应 in">
+<meta property="og:type" content="article">
+<meta property="og:title" content="【性能调优】inotify 与 Java WatchService 深度实战：watch 上限、事件合并与 IN_Q_OVERFLOW">
+<meta property="og:url" content="https://jiweidong.github.io/2026/12/14/linux-inotify-watchservice-file-event-deep-dive/index.html">
+<meta property="og:site_name" content="东哥的技术博客">
+<meta property="og:description" content="【性能调优】inotify 与 Java WatchService 深度实战：watch 上限、事件合并与 IN_Q_OVERFLOW前言「用 WatchService 监听配置目录，文件变了就热加载」——听起来是个十行代码的需求。上线后却出现三种症状：容器里改了配置不生效；日志里偶尔冒出一条 OVERFLOW；节点跑了一周之后报 Too many open files。 这三个症状分别对应 in">
+<meta property="og:locale" content="zh_CN">
+<meta property="og:image" content="https://jiweidong.github.io/img/butterfly-icon.png">
+<meta property="article:published_time" content="2026-12-14T00:40:00.000Z">
+<meta property="article:modified_time" content="2026-12-14T00:02:18.101Z">
+<meta property="article:author" content="东哥">
+<meta property="article:tag" content="Java">
+<meta property="article:tag" content="Linux">
+<meta property="article:tag" content="NIO">
+<meta property="article:tag" content="inotify">
+<meta property="article:tag" content="性能调优">
+<meta name="twitter:card" content="summary">
+<meta name="twitter:image" content="https://jiweidong.github.io/img/butterfly-icon.png"><script type="application/ld+json">{
+  "@context": "https://schema.org",
+  "@type": "BlogPosting",
+  "headline": "【性能调优】inotify 与 Java WatchService 深度实战：watch 上限、事件合并与 IN_Q_OVERFLOW",
+  "url": "https://jiweidong.github.io/2026/12/14/linux-inotify-watchservice-file-event-deep-dive/",
+  "image": "https://jiweidong.github.io/img/butterfly-icon.png",
+  "datePublished": "2026-12-14T00:40:00.000Z",
+  "dateModified": "2026-12-14T00:02:18.101Z",
+  "author": [
+    {
+      "@type": "Person",
+      "name": "东哥",
+      "url": "https://jiweidong.github.io"
+    }
+  ]
+}</script><link rel="shortcut icon" href="/img/favicon.png"><link rel="canonical" href="https://jiweidong.github.io/2026/12/14/linux-inotify-watchservice-file-event-deep-dive/index.html"><link rel="preconnect" href="//cdn.jsdelivr.net"/><link rel="preconnect" href="//busuanzi.ibruce.info"/><link rel="stylesheet" href="/css/index.css?v=5.6.1"><link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/@fortawesome/fontawesome-free@7.3.1/css/all.min.css"><script>
+    (() => {
+      
+    const saveToLocal = {
+      set: (key, value, ttl) => {
+        const data = { value }
+
+        if (ttl != null) {
+          data.expiry = Date.now() + ttl * 86400000
+        }
+
+        localStorage.setItem(key, JSON.stringify(data))
+      },
+      get: key => {
+        const itemStr = localStorage.getItem(key)
+        if (!itemStr) return
+
+        try {
+          const data = JSON.parse(itemStr)
+
+          if (data.expiry && Date.now() > data.expiry) {
+            localStorage.removeItem(key)
+            return
+          }
+
+          return data.value
+        } catch {
+          localStorage.removeItem(key)
+        }
+      }
+    }
+
+    const scriptCache = new Map()
+    const cssCache = new Map()
+    window.btf = {
+      saveToLocal,
+      getScript: (url, attr = {}) => {
+        if (scriptCache.has(url)) {
+          return scriptCache.get(url)
+        }
+
+        const promise = new Promise((resolve, reject) => {
+          const script = document.createElement('script')
+
+          script.src = url
+          script.async = true
+
+          for (const key in attr) {
+            script.setAttribute(key, attr[key])
+          }
+
+          script.onload = resolve
+          script.onerror = reject
+
+          document.head.appendChild(script)
+        })
+
+        scriptCache.set(url, promise)
+
+        return promise
+      },
+      getCSS: (url, id) => {
+        if (cssCache.has(url)) {
+          return cssCache.get(url)
+        }
+
+        const promise = new Promise((resolve, reject) => {
+          const link = document.createElement('link')
+
+          link.rel = 'stylesheet'
+          link.href = url
+
+          if (id) {
+            link.id = id
+          }
+
+          link.onload = resolve
+          link.onerror = reject
+
+          document.head.appendChild(link)
+        })
+
+        cssCache.set(url, promise)
+
+        return promise
+      },
+      addGlobalFn: (key, fn, name = false, parent = window) => {
+        if (!false && key.startsWith('pjax')) return
+        const globalFn = parent.globalFn || {}
+        globalFn[key] = globalFn[key] || {}
+        globalFn[key][name || Object.keys(globalFn[key]).length] = fn
+        parent.globalFn = globalFn
+      }
+    }
+  
+      
+      const metaThemeColor = document.querySelector('meta[name="theme-color"]')
+      const activateDarkMode = () => {
+        document.documentElement.dataset.theme = 'dark'
+        if (metaThemeColor !== null) {
+          metaThemeColor.setAttribute('content', '#0d0d0d')
+        }
+      }
+      const activateLightMode = () => {
+        document.documentElement.dataset.theme = 'light'
+        if (metaThemeColor !== null) {
+          metaThemeColor.setAttribute('content', '#ffffff')
+        }
+      }
+
+      btf.activateDarkMode = activateDarkMode
+      btf.activateLightMode = activateLightMode
+
+      const theme = saveToLocal.get('theme')
+    
+          theme === 'dark' ? activateDarkMode() : theme === 'light' ? activateLightMode() : null
+        
+      
+      const asideStatus = saveToLocal.get('aside-status')
+      if (asideStatus !== undefined) {
+        document.documentElement.classList.toggle('hide-aside', asideStatus === 'hide')
+      }
+    
+      
+    const detectApple = () => {
+      if (/iPad|iPhone|iPod|Macintosh/.test(navigator.userAgent)) {
+        document.documentElement.classList.add('apple')
+      }
+    }
+    detectApple()
+  
+    })()
+  </script><script>const GLOBAL_CONFIG = {
+  root: '/',
+  algolia: undefined,
+  localSearch: undefined,
+  translate: undefined,
+  highlight: {"plugin":"highlight.js","highlightCopy":true,"highlightLang":true,"highlightHeightLimit":false,"highlightFullpage":false,"highlightMacStyle":false},
+  copy: {
+    success: '复制成功',
+    error: '复制失败',
+    noSupport: '浏览器不支持'
+  },
+  relativeDate: {
+    homepage: false,
+    post: false
+  },
+  runtime: '',
+  dateSuffix: {
+    just: '刚刚',
+    min: '分钟前',
+    hour: '小时前',
+    day: '天前',
+    month: '个月前'
+  },
+  copyright: undefined,
+  lightbox: 'null',
+  Snackbar: undefined,
+  infinitegrid: {
+    js: 'https://cdn.jsdelivr.net/npm/@egjs/infinitegrid@4.13.0/dist/infinitegrid.min.js',
+    buttonText: '加载更多'
+  },
+  isPhotoFigcaption: false,
+  islazyloadPlugin: false,
+  isAnchor: false,
+  percent: {
+    toc: true,
+    rightside: false,
+  },
+  autoDarkmode: false
+}</script><script id="config-diff">var GLOBAL_CONFIG_SITE = {
+  title: '【性能调优】inotify 与 Java WatchService 深度实战：watch 上限、事件合并与 IN_Q_OVERFLOW',
+  isHighlightShrink: false,
+  isToc: true,
+  pageType: 'post'
+}</script><link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/font-awesome/6.0.0-beta3/css/all.min.css"><meta name="generator" content="Hexo 8.1.2"></head><body><div id="sidebar"><div id="menu-mask"></div><div id="sidebar-menus"><div class="avatar-img text-center"><img src="/img/butterfly-icon.png" onerror="this.onerror=null;this.src='/img/friend_404.gif'" alt="avatar"/></div><div class="site-data text-center"><a href="/archives/"><div class="headline">文章</div><div class="length-num">1072</div></a><a href="/tags/"><div class="headline">标签</div><div class="length-num">1147</div></a><a href="/categories/"><div class="headline">分类</div><div class="length-num">260</div></a></div><div class="menus_items"><div class="menus_item"><a class="site-page" href="/"><i class="fa-fw fas fa-home"></i><span> 首页</span></a></div><div class="menus_item"><a class="site-page" href="/archives/"><i class="fa-fw fas fa-archive"></i><span> 归档</span></a></div><div class="menus_item"><a class="site-page" href="/categories/"><i class="fa-fw fas fa-folder-open"></i><span> 分类</span></a></div><div class="menus_item"><a class="site-page" href="/tags/"><i class="fa-fw fas fa-tags"></i><span> 标签</span></a></div><div class="menus_item"><a class="site-page" href="/about/"><i class="fa-fw fas fa-heart"></i><span> 关于</span></a></div></div></div></div><div class="post" id="body-wrap"><header class="post-bg" id="page-header"><nav id="nav"><span id="blog-info"><a class="nav-site-title" href="/"><span class="site-name">东哥的技术博客</span></a><a class="nav-page-title" href="/"><span class="site-name">【性能调优】inotify 与 Java WatchService 深度实战：watch 上限、事件合并与 IN_Q_OVERFLOW</span><span class="site-name"><i class="fa-solid fa-circle-arrow-left"></i><span>  返回首页</span></span></a></span><div id="menus"><div class="menus_items"><div class="menus_item"><a class="site-page" href="/"><i class="fa-fw fas fa-home"></i><span> 首页</span></a></div><div class="menus_item"><a class="site-page" href="/archives/"><i class="fa-fw fas fa-archive"></i><span> 归档</span></a></div><div class="menus_item"><a class="site-page" href="/categories/"><i class="fa-fw fas fa-folder-open"></i><span> 分类</span></a></div><div class="menus_item"><a class="site-page" href="/tags/"><i class="fa-fw fas fa-tags"></i><span> 标签</span></a></div><div class="menus_item"><a class="site-page" href="/about/"><i class="fa-fw fas fa-heart"></i><span> 关于</span></a></div></div><div id="toggle-menu"><span class="site-page"><i class="fas fa-bars fa-fw"></i></span></div></div></nav><div id="post-info"><h1 class="post-title">【性能调优】inotify 与 Java WatchService 深度实战：watch 上限、事件合并与 IN_Q_OVERFLOW</h1><div id="post-meta"><div class="meta-firstline"><span class="post-meta-date"><i class="far fa-calendar-alt fa-fw post-meta-icon"></i><span class="post-meta-label">发表于</span><time class="post-meta-date-created" datetime="2026-12-14T00:40:00.000Z" title="发表于 2026-12-14 08:40:00">2026-12-14</time><span class="post-meta-separator">|</span><i class="fas fa-history fa-fw post-meta-icon"></i><span class="post-meta-label">更新于</span><time class="post-meta-date-updated" datetime="2026-12-14T00:02:18.101Z" title="更新于 2026-12-14 08:02:18">2026-12-14</time></span><span class="post-meta-categories"><span class="post-meta-separator">|</span><i class="fas fa-inbox fa-fw post-meta-icon"></i><a class="post-meta-categories" href="/categories/%E6%80%A7%E8%83%BD%E8%B0%83%E4%BC%98/">性能调优</a></span></div><div class="meta-secondline"><span class="post-meta-separator">|</span><span class="post-meta-pv-cv" id="" data-flag-title=""><i class="far fa-eye fa-fw post-meta-icon"></i><span class="post-meta-label">浏览量:</span><span id="busuanzi_value_page_pv"><i class="fa-solid fa-spinner fa-spin"></i></span></span></div></div></div></header><main class="layout" id="content-inner"><div id="post"><article class="container post-content" id="article-container"><h1 id="【性能调优】inotify-与-Java-WatchService-深度实战：watch-上限、事件合并与-IN-Q-OVERFLOW"><a href="#【性能调优】inotify-与-Java-WatchService-深度实战：watch-上限、事件合并与-IN-Q-OVERFLOW" class="headerlink" title="【性能调优】inotify 与 Java WatchService 深度实战：watch 上限、事件合并与 IN_Q_OVERFLOW"></a>【性能调优】inotify 与 Java WatchService 深度实战：watch 上限、事件合并与 IN_Q_OVERFLOW</h1><h2 id="前言"><a href="#前言" class="headerlink" title="前言"></a>前言</h2><p>「用 WatchService 监听配置目录，文件变了就热加载」——听起来是个十行代码的需求。上线后却出现三种症状：容器里改了配置不生效；日志里偶尔冒出一条 <code>OVERFLOW</code>；节点跑了一周之后报 <code>Too many open files</code>。</p>
+<p>这三个症状分别对应 inotify 的三个内核限制：<strong>watch 数量、事件队列长度、实例数量</strong>。JDK 的 <code>WatchService</code> 只是 inotify 的一层薄封装，它把所有细节都藏起来了，出了问题就只能猜。这篇从内核结构讲到 Java 落地，把这层黑盒打开。</p>
+<h2 id="一、内核里到底有什么"><a href="#一、内核里到底有什么" class="headerlink" title="一、内核里到底有什么"></a>一、内核里到底有什么</h2><p>inotify 的核心对象只有两个：</p>
+<ul>
+<li><code>inotify_instance</code>：一个实例，对应进程里的一个 fd（<code>inotify_init1</code> 返回）。JDK 里一个 <code>FileSystem.newWatchService()</code> 就是一个实例。</li>
+<li><code>inotify_inode_mark</code>：挂在<strong>被监听的 inode</strong> 上的一条 mark，每个 mark 有独立的 <code>wd</code>（watch descriptor），事件通过 <code>(wd, mask, cookie, name)</code> 上报。</li>
+</ul>
+<p>两个关键推论：</p>
+<ol>
+<li><strong>监听的是 inode，不是路径</strong>。所以 <code>mv</code> 覆盖、<code>write temp + rename</code>、K8s ConfigMap 的 <code>..data</code> 符号链接切换，都会让原来的 inode 失效，你会收到 <code>IN_IGNORED</code> 然后再也收不到事件。</li>
+<li><strong>内核不递归</strong>。要监听目录树，必须对每个子目录各建一条 mark——这是所有「监听整个项目目录」方案的成本来源。</li>
+</ol>
+<figure class="highlight bash"><table><tr><td class="gutter"><pre><span class="line">1</span><br><span class="line">2</span><br><span class="line">3</span><br><span class="line">4</span><br><span class="line">5</span><br></pre></td><td class="code"><pre><span class="line"><span class="comment"># 看某个进程占了多少 watch</span></span><br><span class="line"><span class="built_in">ls</span> /proc/&lt;pid&gt;/fd | grep inotify | <span class="built_in">wc</span> -l</span><br><span class="line"><span class="built_in">cat</span> /proc/&lt;pid&gt;/fdinfo/&lt;inotify_fd&gt; | <span class="built_in">head</span> -20</span><br><span class="line"><span class="comment"># inotify wd:3 ino:1a2b3c sdev:fd mask:fff ignored_mask:0</span></span><br><span class="line"><span class="comment"># fhandle: ... /path/to/dir</span></span><br></pre></td></tr></table></figure>
+
+<p><code>fdinfo</code> 是排查「到底监听了哪些目录」的唯一可靠手段，<code>lsof</code> 只能告诉你有个 inotify fd。</p>
+<h2 id="二、三个限制，三场事故"><a href="#二、三个限制，三场事故" class="headerlink" title="二、三个限制，三场事故"></a>二、三个限制，三场事故</h2><figure class="highlight bash"><table><tr><td class="gutter"><pre><span class="line">1</span><br><span class="line">2</span><br><span class="line">3</span><br><span class="line">4</span><br></pre></td><td class="code"><pre><span class="line">sysctl fs.inotify</span><br><span class="line"><span class="comment"># fs.inotify.max_user_instances = 128</span></span><br><span class="line"><span class="comment"># fs.inotify.max_user_watches = 8192   (部分发行版 65536/524288)</span></span><br><span class="line"><span class="comment"># fs.inotify.max_queued_events = 16384</span></span><br></pre></td></tr></table></figure>
+
+<h3 id="2-1-max-user-watches：递归监听的第一个坑"><a href="#2-1-max-user-watches：递归监听的第一个坑" class="headerlink" title="2.1 max_user_watches：递归监听的第一个坑"></a>2.1 max_user_watches：递归监听的第一个坑</h3><p><code>max_user_watches</code> 是<strong>按 uid 统计</strong>的，不是按进程。同一台机器上跑 10 个 Java 服务，各自监听 5000 个目录，第 10 个就会失败。</p>
+<p>监听 <code>node_modules</code> 或大仓库是经典事故：一个中等前端项目轻松几万个目录。表现是 <code>ENOSPC</code>（<code>No space left on device</code>）——注意这个错误码的名字极具误导性，它跟磁盘一点关系都没有。</p>
+<figure class="highlight java"><table><tr><td class="gutter"><pre><span class="line">1</span><br><span class="line">2</span><br><span class="line">3</span><br><span class="line">4</span><br><span class="line">5</span><br></pre></td><td class="code"><pre><span class="line"><span class="keyword">try</span> &#123;</span><br><span class="line">    path.register(watchService, ENTRY_CREATE, ENTRY_MODIFY, ENTRY_DELETE);</span><br><span class="line">&#125; <span class="keyword">catch</span> (IOException e) &#123;</span><br><span class="line">    <span class="comment">// java.io.IOException: No space left on device  &lt;-- 其实是 watch 用完了</span></span><br><span class="line">&#125;</span><br></pre></td></tr></table></figure>
+
+<h3 id="2-2-max-user-instances：每个-WatchService-一个实例"><a href="#2-2-max-user-instances：每个-WatchService-一个实例" class="headerlink" title="2.2 max_user_instances：每个 WatchService 一个实例"></a>2.2 max_user_instances：每个 WatchService 一个实例</h3><p><code>newWatchService()</code> 不关闭就会泄漏实例。Spring 里如果在 <code>@RefreshScope</code> 的 Bean 里创建 WatchService，每次刷新都会新建一个，128 个实例很快就用完。</p>
+<h3 id="2-3-max-queued-events：事件队列溢出"><a href="#2-3-max-queued-events：事件队列溢出" class="headerlink" title="2.3 max_queued_events：事件队列溢出"></a>2.3 max_queued_events：事件队列溢出</h3><p>内核为每个实例维护一个队列，未读事件堆积超过 <code>max_queued_events</code> 时，内核丢弃后续事件并塞入一条 <code>IN_Q_OVERFLOW</code>。JDK 把它映射成 <code>StandardWatchEventKinds.OVERFLOW</code>。</p>
+<p><strong>关键认知：OVERFLOW 不是「丢了一条」，而是「从某个点开始全丢了」</strong>。收到 OVERFLOW 之后必须做全量重扫（reconcile），不能假设只漏了一个文件。</p>
+<h2 id="三、事件合并：你以为会收到-100-条，其实只有-1-条"><a href="#三、事件合并：你以为会收到-100-条，其实只有-1-条" class="headerlink" title="三、事件合并：你以为会收到 100 条，其实只有 1 条"></a>三、事件合并：你以为会收到 100 条，其实只有 1 条</h2><p>内核会对<strong>相邻的、完全相同的</strong>事件做合并：如果队列里最后一条是 <code>(wd, IN_MODIFY, name)</code>，新来的又是同一个 <code>(wd, IN_MODIFY, name)</code>，内核直接丢弃新的。</p>
+<p>这带来两个实际影响：</p>
+<ul>
+<li>用 <code>IN_MODIFY</code> 判断「写完了」是不可靠的。一次 <code>cp</code> 大文件会先创建、再写多次、最后关闭；你收到的可能只有一条 <code>IN_MODIFY</code>。<strong>正确做法是监听 <code>IN_CLOSE_WRITE</code></strong>（JDK 没有暴露这个 mask，<code>WatchService</code> 只给 <code>ENTRY_CREATE/MODIFY/DELETE</code>）。</li>
+<li>你无法通过事件数量推断修改次数。要「改完再加载」，只能做<strong>防抖（debounce）</strong>：收到事件后延迟 200~500ms，期间再来事件就重置计时器。</li>
+</ul>
+<figure class="highlight java"><table><tr><td class="gutter"><pre><span class="line">1</span><br><span class="line">2</span><br><span class="line">3</span><br><span class="line">4</span><br><span class="line">5</span><br><span class="line">6</span><br><span class="line">7</span><br><span class="line">8</span><br><span class="line">9</span><br></pre></td><td class="code"><pre><span class="line"><span class="keyword">private</span> <span class="keyword">final</span> <span class="type">ScheduledExecutorService</span> <span class="variable">debounce</span> <span class="operator">=</span></span><br><span class="line">        Executors.newSingleThreadScheduledExecutor();</span><br><span class="line"><span class="keyword">private</span> <span class="keyword">volatile</span> ScheduledFuture&lt;?&gt; pending;</span><br><span class="line"></span><br><span class="line"><span class="keyword">private</span> <span class="keyword">void</span> <span class="title function_">onEvent</span><span class="params">()</span> &#123;</span><br><span class="line">    ScheduledFuture&lt;?&gt; prev = pending;</span><br><span class="line">    <span class="keyword">if</span> (prev != <span class="literal">null</span>) prev.cancel(<span class="literal">false</span>);</span><br><span class="line">    pending = debounce.schedule(<span class="built_in">this</span>::reload, <span class="number">300</span>, TimeUnit.MILLISECONDS);</span><br><span class="line">&#125;</span><br></pre></td></tr></table></figure>
+
+<h2 id="四、Java-侧的正确写法"><a href="#四、Java-侧的正确写法" class="headerlink" title="四、Java 侧的正确写法"></a>四、Java 侧的正确写法</h2><h3 id="4-1-递归注册-预算控制"><a href="#4-1-递归注册-预算控制" class="headerlink" title="4.1 递归注册 + 预算控制"></a>4.1 递归注册 + 预算控制</h3><figure class="highlight java"><table><tr><td class="gutter"><pre><span class="line">1</span><br><span class="line">2</span><br><span class="line">3</span><br><span class="line">4</span><br><span class="line">5</span><br><span class="line">6</span><br><span class="line">7</span><br><span class="line">8</span><br><span class="line">9</span><br><span class="line">10</span><br><span class="line">11</span><br><span class="line">12</span><br><span class="line">13</span><br><span class="line">14</span><br><span class="line">15</span><br><span class="line">16</span><br><span class="line">17</span><br><span class="line">18</span><br><span class="line">19</span><br><span class="line">20</span><br><span class="line">21</span><br><span class="line">22</span><br><span class="line">23</span><br><span class="line">24</span><br><span class="line">25</span><br><span class="line">26</span><br><span class="line">27</span><br><span class="line">28</span><br><span class="line">29</span><br><span class="line">30</span><br><span class="line">31</span><br><span class="line">32</span><br><span class="line">33</span><br><span class="line">34</span><br><span class="line">35</span><br><span class="line">36</span><br><span class="line">37</span><br><span class="line">38</span><br><span class="line">39</span><br><span class="line">40</span><br><span class="line">41</span><br><span class="line">42</span><br><span class="line">43</span><br><span class="line">44</span><br><span class="line">45</span><br><span class="line">46</span><br><span class="line">47</span><br><span class="line">48</span><br></pre></td><td class="code"><pre><span class="line"><span class="keyword">public</span> <span class="keyword">final</span> <span class="keyword">class</span> <span class="title class_">DirWatcher</span> <span class="keyword">implements</span> <span class="title class_">AutoCloseable</span> &#123;</span><br><span class="line">    <span class="keyword">private</span> <span class="keyword">final</span> WatchService ws;</span><br><span class="line">    <span class="keyword">private</span> <span class="keyword">final</span> Map&lt;WatchKey, Path&gt; keys = <span class="keyword">new</span> <span class="title class_">ConcurrentHashMap</span>&lt;&gt;();</span><br><span class="line">    <span class="keyword">private</span> <span class="keyword">final</span> <span class="type">int</span> maxWatches;</span><br><span class="line"></span><br><span class="line">    <span class="keyword">public</span> <span class="title function_">DirWatcher</span><span class="params">(<span class="type">int</span> maxWatches)</span> <span class="keyword">throws</span> IOException &#123;</span><br><span class="line">        <span class="built_in">this</span>.ws = FileSystems.getDefault().newWatchService();</span><br><span class="line">        <span class="built_in">this</span>.maxWatches = maxWatches;</span><br><span class="line">    &#125;</span><br><span class="line"></span><br><span class="line">    <span class="keyword">public</span> <span class="keyword">void</span> <span class="title function_">registerRecursive</span><span class="params">(Path root)</span> <span class="keyword">throws</span> IOException &#123;</span><br><span class="line">        <span class="keyword">try</span> (Stream&lt;Path&gt; s = Files.walk(root)) &#123;</span><br><span class="line">            s.filter(Files::isDirectory).forEach(p -&gt; &#123;</span><br><span class="line">                <span class="keyword">if</span> (keys.size() &gt;= maxWatches) &#123;</span><br><span class="line">                    <span class="keyword">throw</span> <span class="keyword">new</span> <span class="title class_">IllegalStateException</span>(</span><br><span class="line">                        <span class="string">&quot;watch budget exceeded: &quot;</span> + maxWatches + <span class="string">&quot; at &quot;</span> + p);</span><br><span class="line">                &#125;</span><br><span class="line">                <span class="keyword">try</span> &#123;</span><br><span class="line">                    <span class="type">WatchKey</span> <span class="variable">k</span> <span class="operator">=</span> p.register(ws,</span><br><span class="line">                        ENTRY_CREATE, ENTRY_DELETE, ENTRY_MODIFY);</span><br><span class="line">                    keys.put(k, p);</span><br><span class="line">                &#125; <span class="keyword">catch</span> (IOException e) &#123;</span><br><span class="line">                    <span class="keyword">throw</span> <span class="keyword">new</span> <span class="title class_">UncheckedIOException</span>(e);</span><br><span class="line">                &#125;</span><br><span class="line">            &#125;);</span><br><span class="line">        &#125;</span><br><span class="line">    &#125;</span><br><span class="line"></span><br><span class="line">    <span class="keyword">public</span> <span class="keyword">void</span> <span class="title function_">loop</span><span class="params">(Consumer&lt;Path&gt; onChange)</span> <span class="keyword">throws</span> InterruptedException &#123;</span><br><span class="line">        <span class="keyword">for</span> (;;) &#123;</span><br><span class="line">            <span class="type">WatchKey</span> <span class="variable">key</span> <span class="operator">=</span> ws.take();</span><br><span class="line">            <span class="type">Path</span> <span class="variable">dir</span> <span class="operator">=</span> keys.get(key);</span><br><span class="line">            <span class="type">boolean</span> <span class="variable">rescan</span> <span class="operator">=</span> <span class="literal">false</span>;</span><br><span class="line">            <span class="keyword">for</span> (WatchEvent&lt;?&gt; ev : key.pollEvents()) &#123;</span><br><span class="line">                <span class="keyword">if</span> (ev.kind() == OVERFLOW) &#123; rescan = <span class="literal">true</span>; <span class="keyword">continue</span>; &#125;</span><br><span class="line">                <span class="type">Path</span> <span class="variable">child</span> <span class="operator">=</span> dir.resolve((Path) ev.context());</span><br><span class="line">                <span class="keyword">if</span> (ev.kind() == ENTRY_CREATE &amp;&amp; Files.isDirectory(child)) &#123;</span><br><span class="line">                    registerRecursive(child);   <span class="comment">// 新目录要补注册</span></span><br><span class="line">                &#125;</span><br><span class="line">                onChange.accept(child);</span><br><span class="line">            &#125;</span><br><span class="line">            <span class="keyword">if</span> (rescan) onChange.accept(dir);   <span class="comment">// 触发全量对账</span></span><br><span class="line">            <span class="keyword">if</span> (!key.reset()) keys.remove(key); <span class="comment">// 目录被删，mark 失效</span></span><br><span class="line">        &#125;</span><br><span class="line">    &#125;</span><br><span class="line"></span><br><span class="line">    <span class="meta">@Override</span> <span class="keyword">public</span> <span class="keyword">void</span> <span class="title function_">close</span><span class="params">()</span> <span class="keyword">throws</span> IOException &#123; ws.close(); &#125;</span><br><span class="line">&#125;</span><br></pre></td></tr></table></figure>
+
+<p>三个细节必须写对：</p>
+<ul>
+<li><code>key.reset()</code> 返回 <code>false</code> 说明该目录已不存在（mark 被内核移除），要从 map 里删掉，否则内存泄漏。</li>
+<li><code>ENTRY_CREATE</code> 是新目录时要<strong>补注册</strong>，否则新建的子目录里的变化收不到。</li>
+<li><code>close()</code> 必须调用，否则实例泄漏，最终 <code>max_user_instances</code> 打满。</li>
+</ul>
+<h3 id="4-2-rename-语义：别监听文件，监听目录"><a href="#4-2-rename-语义：别监听文件，监听目录" class="headerlink" title="4.2 rename 语义：别监听文件，监听目录"></a>4.2 rename 语义：别监听文件，监听目录</h3><p>如果只 <code>register(file)</code>，文件被 <code>mv</code> 替换后你的 mark 挂在旧 inode 上，永远收不到新文件的事件。<strong>永远监听父目录，然后按文件名过滤</strong>：</p>
+<figure class="highlight java"><table><tr><td class="gutter"><pre><span class="line">1</span><br><span class="line">2</span><br><span class="line">3</span><br><span class="line">4</span><br></pre></td><td class="code"><pre><span class="line"><span class="type">Path</span> <span class="variable">dir</span> <span class="operator">=</span> Paths.get(<span class="string">&quot;/etc/myapp&quot;</span>);</span><br><span class="line">dir.register(ws, ENTRY_CREATE, ENTRY_MODIFY, ENTRY_DELETE);</span><br><span class="line"><span class="comment">// 过滤 target 文件名</span></span><br><span class="line"><span class="keyword">if</span> (!child.getFileName().toString().equals(<span class="string">&quot;application.yaml&quot;</span>)) <span class="keyword">return</span>;</span><br></pre></td></tr></table></figure>
+
+<h3 id="4-3-容器里的两个特殊坑"><a href="#4-3-容器里的两个特殊坑" class="headerlink" title="4.3 容器里的两个特殊坑"></a>4.3 容器里的两个特殊坑</h3><ul>
+<li><strong>K8s ConfigMap 挂载</strong>：更新时不是原地改文件，而是切换 <code>..data</code> 符号链接。你监听的是旧 inode，事件不会来。要么监听整个目录并在 <code>ENTRY_DELETE</code> 时重扫，要么用 sidecar 定期 hash 对比。</li>
+<li><strong>overlayfs &#x2F; NFS</strong>：容器根文件系统是 overlayfs，底层变更不一定上报到容器的 inotify 实例；NFS 根本不支持 inotify 通知（客户端看不到别的客户端的写）。这两种情况只能退化为轮询。</li>
+</ul>
+<h2 id="五、轮询兜底：什么时候该放弃-inotify"><a href="#五、轮询兜底：什么时候该放弃-inotify" class="headerlink" title="五、轮询兜底：什么时候该放弃 inotify"></a>五、轮询兜底：什么时候该放弃 inotify</h2><table>
+<thead>
+<tr>
+<th>场景</th>
+<th>方案</th>
+</tr>
+</thead>
+<tbody><tr>
+<td>本地目录、单机、目录数 &lt; 5000</td>
+<td>WatchService + 防抖</td>
+</tr>
+<tr>
+<td>目录数上万（代码仓库）</td>
+<td>只监听关键子目录，或用 <code>git</code>&#x2F;构建工具自带的 watch</td>
+</tr>
+<tr>
+<td>K8s ConfigMap</td>
+<td>定时 hash 轮询（30s）或 sidecar reloader</td>
+</tr>
+<tr>
+<td>NFS &#x2F; 对象存储挂载</td>
+<td>只能轮询</td>
+</tr>
+<tr>
+<td>需要知道「谁改的」「改了什么」</td>
+<td>fanotify + <code>FAN_REPORT_FID</code>，或 eBPF 挂 <code>vfs_write</code></td>
+</tr>
+</tbody></table>
+<p>轮询的成本控制要点：<strong>先比 size + mtime，再比 hash</strong>，避免每次都读全文件。</p>
+<figure class="highlight java"><table><tr><td class="gutter"><pre><span class="line">1</span><br><span class="line">2</span><br><span class="line">3</span><br><span class="line">4</span><br><span class="line">5</span><br><span class="line">6</span><br><span class="line">7</span><br><span class="line">8</span><br></pre></td><td class="code"><pre><span class="line"><span class="keyword">record</span> <span class="title class_">Fingerprint</span><span class="params">(<span class="type">long</span> size, <span class="type">long</span> mtime, String sha256)</span> &#123;&#125;</span><br><span class="line"></span><br><span class="line">Fingerprint <span class="title function_">fp</span><span class="params">(Path p)</span> <span class="keyword">throws</span> IOException &#123;</span><br><span class="line">    <span class="type">long</span> <span class="variable">size</span> <span class="operator">=</span> Files.size(p);</span><br><span class="line">    <span class="type">long</span> <span class="variable">mtime</span> <span class="operator">=</span> Files.getLastModifiedTime(p).toMillis();</span><br><span class="line">    <span class="type">String</span> <span class="variable">sha</span> <span class="operator">=</span> sha256(p);   <span class="comment">// 仅当 size/mtime 变化时才算</span></span><br><span class="line">    <span class="keyword">return</span> <span class="keyword">new</span> <span class="title class_">Fingerprint</span>(size, mtime, sha);</span><br><span class="line">&#125;</span><br></pre></td></tr></table></figure>
+
+<p>注意 <code>mtime</code> 精度：部分文件系统只有秒级精度，同一秒内的两次修改会被漏掉，所以 hash 仍是最终裁决。</p>
+<h2 id="六、一个真实的容量算式"><a href="#六、一个真实的容量算式" class="headerlink" title="六、一个真实的容量算式"></a>六、一个真实的容量算式</h2><p>假设一个 Java 服务监听 3000 个目录，机器上跑 8 个服务：</p>
+<ul>
+<li>watches 需求 &#x3D; 3000 × 8 &#x3D; 24000 → 默认 8192 直接不够，必须调 <code>max_user_watches</code>（临时 <code>sysctl -w</code>，持久化写 <code>/etc/sysctl.d/99-inotify.conf</code>）。</li>
+<li>instances &#x3D; 8（每个服务 1 个），远小于 128，OK。</li>
+<li>队列：批量解压 5000 个文件时，事件生成速度可能超过消费速度 → OVERFLOW。要么加大 <code>max_queued_events</code>，要么让消费线程只做「打标记 + 异步处理」，绝不在事件循环里做 IO。</li>
+</ul>
+<p>代码里要做<strong>消费速率与生产速率的解耦</strong>：事件循环只更新一个 <code>volatile</code> 脏标记&#x2F;集合，另起线程做实际 reload。</p>
+<h2 id="七、排障速查"><a href="#七、排障速查" class="headerlink" title="七、排障速查"></a>七、排障速查</h2><figure class="highlight bash"><table><tr><td class="gutter"><pre><span class="line">1</span><br><span class="line">2</span><br><span class="line">3</span><br><span class="line">4</span><br><span class="line">5</span><br><span class="line">6</span><br><span class="line">7</span><br><span class="line">8</span><br><span class="line">9</span><br><span class="line">10</span><br><span class="line">11</span><br><span class="line">12</span><br><span class="line">13</span><br><span class="line">14</span><br><span class="line">15</span><br><span class="line">16</span><br></pre></td><td class="code"><pre><span class="line"><span class="comment"># 1. 谁在用 inotify</span></span><br><span class="line"><span class="keyword">for</span> p <span class="keyword">in</span> /proc/[0-9]*; <span class="keyword">do</span></span><br><span class="line">  n=$(<span class="built_in">ls</span> <span class="variable">$p</span>/fd 2&gt;/dev/null | <span class="built_in">wc</span> -l)</span><br><span class="line">  [ <span class="string">&quot;<span class="variable">$n</span>&quot;</span> -gt 0 ] &amp;&amp; grep -l inotify <span class="variable">$p</span>/fdinfo/* 2&gt;/dev/null | <span class="built_in">head</span> -1 | \</span><br><span class="line">    sed <span class="string">&quot;s|/fdinfo.*|  pid=<span class="variable">$&#123;p#/proc/&#125;</span>|&quot;</span></span><br><span class="line"><span class="keyword">done</span></span><br><span class="line"></span><br><span class="line"><span class="comment"># 2. 全局限制与当前使用</span></span><br><span class="line">sysctl fs.inotify</span><br><span class="line"><span class="built_in">cat</span> /proc/sys/fs/inotify/max_user_watches</span><br><span class="line"></span><br><span class="line"><span class="comment"># 3. 单个实例监听了什么</span></span><br><span class="line"><span class="built_in">cat</span> /proc/&lt;pid&gt;/fdinfo/&lt;fd&gt; | grep -c <span class="string">&quot;inotify wd&quot;</span></span><br><span class="line"></span><br><span class="line"><span class="comment"># 4. 是否有溢出（dmesg 里偶见）</span></span><br><span class="line">dmesg | grep -i inotify</span><br></pre></td></tr></table></figure>
+
+<h2 id="八、面试追问"><a href="#八、面试追问" class="headerlink" title="八、面试追问"></a>八、面试追问</h2><p><strong>Q：inotify 是同步还是异步？</strong><br>事件由内核在 VFS 操作路径上产生并投递到队列，用户态通过 <code>read</code> 同步读取，本质是「内核异步产生 + 用户态同步消费」。它不是信号驱动，也不会丢回调，只会在队列满时丢事件并报 OVERFLOW。</p>
+<p><strong>Q：为什么 <code>IN_MODIFY</code> 会合并，<code>IN_CREATE</code> 不会？</strong><br>合并只发生在「队列尾部事件与新闻事件完全相同」时。创建不同文件名的事件 <code>name</code> 不同，自然不合并；而同一个文件连续多次 <code>write</code> 会产生相同的 <code>(wd, mask, name)</code> 三元组，被内核折叠。</p>
+<p><strong>Q：<code>WatchService</code> 能监听文件内容变化吗？</strong><br>只能知道「变了」，不知道变了什么。要拿差异得自己读文件比对，或者用 fanotify 的事件 + 文件句柄，或者上 eBPF。</p>
+<h2 id="总结"><a href="#总结" class="headerlink" title="总结"></a>总结</h2><p>WatchService 的问题几乎全部来自 inotify 的三个内核配额，以及「监听 inode 而非路径」这个语义。落地时记住四句话：<strong>监听目录不监听文件、递归要算 watch 预算、事件必须防抖、OVERFLOW 必须全量重扫</strong>。剩下的就是容器和网络文件系统这些「根本不给你事件」的场景，老老实实轮询。</p>
+</article><div class="post-copyright"><div class="post-copyright__author"><span class="post-copyright-meta"><i class="fas fa-circle-user fa-fw"></i>文章作者: </span><span class="post-copyright-info"><a href="https://jiweidong.github.io">东哥</a></span></div><div class="post-copyright__type"><span class="post-copyright-meta"><i class="fas fa-square-arrow-up-right fa-fw"></i>文章链接: </span><span class="post-copyright-info"><a href="https://jiweidong.github.io/2026/12/14/linux-inotify-watchservice-file-event-deep-dive/">https://jiweidong.github.io/2026/12/14/linux-inotify-watchservice-file-event-deep-dive/</a></span></div><div class="post-copyright__notice"><span class="post-copyright-meta"><i class="fas fa-circle-exclamation fa-fw"></i>版权声明: </span><span class="post-copyright-info">本博客所有文章除特别声明外，均采用 <a href="https://creativecommons.org/licenses/by-nc-sa/4.0/" target="_blank">CC BY-NC-SA 4.0</a> 许可协议。转载请注明来源 <a href="https://jiweidong.github.io" target="_blank">东哥的技术博客</a>！</span></div></div><div class="tag_share"><div class="post-meta__tag-list"><a class="post-meta__tags" href="/tags/Java/">Java</a><a class="post-meta__tags" href="/tags/%E6%80%A7%E8%83%BD%E8%B0%83%E4%BC%98/">性能调优</a><a class="post-meta__tags" href="/tags/Linux/">Linux</a><a class="post-meta__tags" href="/tags/NIO/">NIO</a><a class="post-meta__tags" href="/tags/inotify/">inotify</a></div><div class="post-share"><div class="social-share" data-image="/img/butterfly-icon.png" data-sites="facebook,x,wechat,weibo,qq"></div><link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/butterfly-extsrc@1.1.6/sharejs/dist/css/share.min.css" media="print" onload="this.media='all'"><script src="https://cdn.jsdelivr.net/npm/butterfly-extsrc@1.1.6/sharejs/dist/js/social-share.min.js" defer></script></div></div><nav class="pagination-post" id="pagination"><a class="pagination-related" href="/2026/12/14/java-llm-log-stacktrace-structured-context-deep-practice/" title="【Java AI】日志与堆栈的结构化上下文深度实战：把 200MB 日志喂成 4K token 的可用证据"><div class="cover" style="background: var(--default-bg-color)"></div><div class="info"><div class="info-1"><div class="info-item-1">上一篇</div><div class="info-item-2">【Java AI】日志与堆栈的结构化上下文深度实战：把 200MB 日志喂成 4K token 的可用证据</div></div><div class="info-2"><div class="info-item-1">【Java AI】日志与堆栈的结构化上下文深度实战：把 200MB 日志喂成 4K token 的可用证据前言让大模型帮忙看线上问题，最直觉的做法是把异常堆栈和最近日志 grep 出来贴进 prompt。做一次 demo 很惊艳，做成产品就立刻崩：一个中等服务的异常日志动辄几百 MB，一次请求的 MDC 上下文能有 200 行，堆栈里 60% 是框架帧，还有手机号、身份证、token 混在里面。 这篇文章讲的是表示层问题：怎么把「给人看的日志」变成「给模型用的证据」。它和排障 Agent 的工作流（怎么规划、怎么调工具）是两件事——本篇只解决「单次上下文怎么组装」，这是所有 Agent 方案里最容易被低估、也最决定效果的一层。 一、为什么原始日志不能直接进上下文先把成本算清楚。一条典型的 Spring Boot 异常： 1234562026-12-14 08:12:33.441 ERROR [order-service,7f3a9c1b2d4e5f60,9a8b7c6d5e4f3a2b] 42 --- [http-nio-8080-exec-7] c.e.order.OrderC...</div></div></div></a><a class="pagination-related" href="/2026/12/14/mysql-binlog-commit-order-dependency-deep-dive/" title="【MySQL 底层】提交顺序与从库回放依赖：last_committed 是怎么决定并行度的"><div class="cover" style="background: var(--default-bg-color)"></div><div class="info text-right"><div class="info-1"><div class="info-item-1">下一篇</div><div class="info-item-2">【MySQL 底层】提交顺序与从库回放依赖：last_committed 是怎么决定并行度的</div></div><div class="info-2"><div class="info-item-1">【MySQL 底层】提交顺序与从库回放依赖：last_committed 是怎么决定并行度的前言「从库延迟高，把 replica_parallel_workers 从 4 调到 16」——这是最常见的错误优化。很多团队调完之后发现延迟没降，CPU 反而上去了。原因是：从库的并行度不是由 worker 数量决定的，而是由主库 binlog 里写的依赖关系决定的。worker 再多，如果每个事务的 last_committed 都等于前一个事务的 sequence_number，那它们只能串行。 这篇拆开讲：last_committed &#x2F; sequence_number 到底是什么、主库用哪种策略算它、WRITESET 为什么能提升并行度、以及为什么你的库永远「并行不起来」。 一、两个数字：写在 GTID event 里的依赖MySQL 5.7 之后，每个事务的 GTID_LOG_EVENT 里带两个字段：    字段 含义    sequence_number 该事务在 binlog 中的逻辑序号，单调递增，从 1 开始   last_committed 该事务依赖的「...</div></div></div></a></nav><div class="relatedPosts"><div class="headline"><i class="fas fa-thumbs-up fa-fw"></i><span>相关推荐</span></div><div class="relatedPosts-list"><a class="pagination-related" href="/2026/11/09/linux-pressure-stall-information-psi-deep-dive/" title="【性能调优】PSI 压力失速信息深度解析：内存、IO、CPU 争抢的量化归因与 Java 应用落地"><div class="cover" style="background: var(--default-bg-color)"></div><div class="info text-center"><div class="info-1"><div class="info-item-1"><i class="far fa-calendar-alt fa-fw"></i> 2026-11-09</div><div class="info-item-2">【性能调优】PSI 压力失速信息深度解析：内存、IO、CPU 争抢的量化归因与 Java 应用落地</div></div><div class="info-2"><div class="info-item-1">【性能调优】PSI 压力失速信息深度解析前言：那个”CPU 只用了 35%，但 P99 抖到 800ms”的下午先说一个真实场景。线上支付服务，8 核容器，CPU 使用率稳定在 30%40%，JVM GC 日志干净（Young GC 30ms 一次，一天没有 Full GC），但每天下午三点和晚上八点，接口 P99 从 60ms 飙升到 700900ms，且抖动持续 10~20 分钟。查 JVM 什么都查不到，查应用日志只能看到”耗时变长”，查业务代码没有慢查询。 最后定位到的答案是：宿主机上另一台虚拟机的备份任务在猛写磁盘，导致这个容器的脏页回写排队，Java 线程在做任何有磁盘&#x2F;内存分配的路径上被内核 block 住了。JVM 完全不知道自己被 block 了——因为在 JVM 看来，那只是一次”有点慢的系统调用”。 这就是传统观测体系的盲区：top 告诉你 CPU 不满，vmstat 告诉你 wa 高，但”到底有多少任务被卡住了、卡了多久、卡在哪个资源上”,这些指标回答不了。Linux 4.20 引入的 PSI（Pressure Stall Information...</div></div></div></a><a class="pagination-related" href="/2026/12/05/linux-cpu-affinity-cpuset-irq-isolation-deep-dive/" title="【性能调优】CPU 亲和性、cpuset 与中断隔离深度解析：从 taskset 到 Java 线程绑核"><div class="cover" style="background: var(--default-bg-color)"></div><div class="info text-center"><div class="info-1"><div class="info-item-1"><i class="far fa-calendar-alt fa-fw"></i> 2026-12-05</div><div class="info-item-2">【性能调优】CPU 亲和性、cpuset 与中断隔离深度解析：从 taskset 到 Java 线程绑核</div></div><div class="info-2"><div class="info-item-1">【性能调优】CPU 亲和性、cpuset 与中断隔离深度解析前言一个真实的事故：  交易网关，8 核容器，平均延迟 80µs，但 P99 每隔几十秒就跳到 2~5ms，抓不到规律。最后定位：线程被内核迁移到了另一颗 CPU，L1&#x2F;L2 缓存全冷，一次 HashMap.get 花了 3µs 而不是 30ns。  这类问题在监控上通常表现为：CPU 使用率不高、GC 正常、锁竞争没有、下游正常，只有尾延迟周期性抖动。答案往往在调度层：线程在核之间”漂移”。 站内已有 linux-eevdf-scheduler-java-thread-latency（调度器算法）、cgroup-v2-cpu-quota-jvm-throttling（CPU 配额节流）、numa-aware-jvm-performance-tuning（NUMA 内存亲和）。本篇专攻放置（placement）：CPU 亲和性、cpuset 隔离、中断绑核，以及 Java 线程怎么真正”钉”在一颗核上。  一、亲和性是什么：一张 CPU 掩码Linux 给每个线程维护一个 cpus_allowed 掩码，表示”...</div></div></div></a><a class="pagination-related" href="/2026/11/10/linux-file-descriptor-exhaustion-java-deep-dive/" title="【性能调优】文件描述符耗尽深度治理：Too many open files 的 Java 根因定位、fd 泄漏排查与容量估算"><div class="cover" style="background: var(--default-bg-color)"></div><div class="info text-center"><div class="info-1"><div class="info-item-1"><i class="far fa-calendar-alt fa-fw"></i> 2026-11-10</div><div class="info-item-2">【性能调优】文件描述符耗尽深度治理：Too many open files 的 Java 根因定位、fd 泄漏排查与容量估算</div></div><div class="info-2"><div class="info-item-1">【性能调优】文件描述符耗尽深度治理前言java.io.IOException: Too many open files 这个异常，几乎每个 Java 工程师都在某次深夜告警里见过。它的迷惑性在于：代码看起来没问题，连接池也配了上限，但 fd 就是一直涨。 更麻烦的是，它的表现形式千奇百怪：  接口偶发 500，重启就好，过几天再犯 accept 失败但 connect 正常（新连接进不来，老连接还在用） 日志突然不写了（logback 打不开新文件） 明明 lsof 只有 3000 个 fd，ulimit -n 是 65535，却还是报错  这篇把 fd 从内核数据结构讲到 Java 侧泄漏点，给一套能在 5 分钟内定位到具体泄漏源的排查方法论，最后给容量估算公式。  一、fd 到底是什么：三层配额先建立一个模型。一个进程能打开多少文件，受三层限制，任何一层撞墙都会报 EMFILE 或 ENFILE：    层级 限制项 查看方式 超出后果    进程级（soft） RLIMIT_NOFILE ulimit -Sn &#x2F; cat /proc/&lt;pid&gt;/lim...</div></div></div></a><a class="pagination-related" href="/2026/12/08/linux-cpufreq-pstate-cstate-java-latency-deep-dive/" title="【性能调优】CPU 频率与 C-state 如何制造 Java 的 P99 抖动：P-state、idle 唤醒与云上 steal"><div class="cover" style="background: var(--default-bg-color)"></div><div class="info text-center"><div class="info-1"><div class="info-item-1"><i class="far fa-calendar-alt fa-fw"></i> 2026-12-08</div><div class="info-item-2">【性能调优】CPU 频率与 C-state 如何制造 Java 的 P99 抖动：P-state、idle 唤醒与云上 steal</div></div><div class="info-2"><div class="info-item-1">【性能调优】CPU 频率与 C-state 如何制造 Java 的 P99 抖动前言有一个非常折磨人的问题类型：吞吐正常、CPU 使用率不高、GC 正常、慢 SQL 没有、依赖 RT 正常，但 P99 就是有规律地抖。 监控上看不到任何”资源不足”的迹象，于是最后往往落在两个词上：机器抖动 &#x2F; 网络抖动。 但如果你把 turbostat 打开看一眼，很可能会发现另一件事： 123CPU    Bzy_MHz   TSC_MHz   CPU%c1   CPU%c6   PkgWatt  0      800       2400      2.1     94.6      12.3  1      800       2400      3.4     92.8  核心有 90% 的时间在 C6（深度睡眠），运行频率只有 800MHz 而不是基频 2.4GHz。 这就是 P99 抖动的隐形来源：请求稀疏的那几十毫秒里，CPU 降频、进深度睡眠；下一个请求到达时，它要先把频率拉起来、把核心唤醒，这段几十微秒到几百微秒的延迟，会全额加在请求的处理时间上。对 3ms 的接口来...</div></div></div></a><a class="pagination-related" href="/2026/11/15/linux-eevdf-scheduler-java-thread-latency-deep-dive/" title="【性能调优】Linux EEVDF 调度器与 Java 线程延迟深度解析：从 CFS 的 vruntime 到 lag&#x2F;vslice"><div class="cover" style="background: var(--default-bg-color)"></div><div class="info text-center"><div class="info-1"><div class="info-item-1"><i class="far fa-calendar-alt fa-fw"></i> 2026-11-15</div><div class="info-item-2">【性能调优】Linux EEVDF 调度器与 Java 线程延迟深度解析：从 CFS 的 vruntime 到 lag&#x2F;vslice</div></div><div class="info-2"><div class="info-item-1">【性能调优】Linux EEVDF 调度器与 Java 线程延迟深度解析前言先看一个线上真实场景： 一个 Spring Boot 服务，接口 P99 从 40ms 涨到 380ms。GC 日志干净（单次 8ms），CPU 使用率 62%（没打满），线程池队列不深，下游依赖 RT 正常。top 看每个线程都在 R 状态，没死锁没 BLOCKED。 最后定位到的原因是：这台机器上同时跑了一个数据导出任务，两者共享同一 cgroup，EEVDF&#x2F;CFS 把可运行线程按权重公平分配 CPU 时间片，业务线程每次被唤醒后，要等「别人用完属于它的那一段」才能拿到 CPU。 也就是说，Java 侧的线程池、GC、异步编排都做对了，但真正决定你的请求什么时候被 CPU 执行的是内核调度器，而这一层几乎没有人写进 Java 的性能排查清单。 这篇把 CFS → EEVDF 的演进讲清楚，然后把「内核调度语义」翻译成 Java 工程师能用的东西：哪些 JVM 参数是假的、哪些指标能观测、混部时怎么隔离。 一、先回顾 CFS：Java 工程师最该知道的三件事CFS（Completely Fa...</div></div></div></a><a class="pagination-related" href="/2026/12/12/linux-iocost-io-weight-allocation-deep-dive/" title="【性能调优】cgroup v2 iocost 深度解析：从 io.max 硬限流到基于成本模型的比例分配"><div class="cover" style="background: var(--default-bg-color)"></div><div class="info text-center"><div class="info-1"><div class="info-item-1"><i class="far fa-calendar-alt fa-fw"></i> 2026-12-12</div><div class="info-item-2">【性能调优】cgroup v2 iocost 深度解析：从 io.max 硬限流到基于成本模型的比例分配</div></div><div class="info-2"><div class="info-item-1">【性能调优】cgroup v2 iocost 深度解析：从 io.max 硬限流到基于成本模型的比例分配前言一个很典型的线上场景：一台 8C16G 的机器上跑了四个 Java 服务，共用一块 NVMe。其中报表导出服务白天做批量导出，磁盘读带宽能冲到 1.8GB&#x2F;s，另外三个在线服务的 P99 从 8ms 涨到 400ms。运维第一反应是限流： 12# 给导出服务限死 200MB/secho &quot;8:0 rbps=209715200 wbps=104857600&quot; &gt; /sys/fs/cgroup/report/io.max  限完 P99 确实回到了 20ms，但马上出现两个新问题：  凌晨导出服务跑任务时，磁盘几乎全空，它还是只能跑 200MB&#x2F;s，任务从 40 分钟变成 4 小时； 某个在线服务偶尔做一次大文件落盘，被自己没设置的 io.max 之外的路径打爆，因为它压根没被限。  io.max 是硬上限（hard ceiling）：它保证「不超过」，但不保证「该用的时候能用」，也不保证「谁更重要」。要解决「按权重分配、空闲时可以...</div></div></div></a></div></div></div><div class="aside-content" id="aside-content"><div class="card-widget card-info text-center"><div class="avatar-img"><img src="/img/butterfly-icon.png" onerror="this.onerror=null;this.src='/img/friend_404.gif'" alt="avatar"/></div><div class="author-info-name">东哥</div><div class="author-info-description">Java、SpringBoot、后端技术分享</div><div class="site-data"><a href="/archives/"><div class="headline">文章</div><div class="length-num">1072</div></a><a href="/tags/"><div class="headline">标签</div><div class="length-num">1147</div></a><a href="/categories/"><div class="headline">分类</div><div class="length-num">260</div></a></div><a id="card-info-btn" target="_blank" rel="noopener" href="https://github.com/jiweidong"><i class="fab fa-github"></i><span>关注我</span></a><div class="card-info-social-icons"><a class="social-icon" href="https://github.com/jiweidong" target="_blank" title="GitHub"><i class="fab fa-github" style="color: #24292e;"></i></a></div></div><div class="card-widget card-announcement"><div class="item-headline"><i class="fas fa-bullhorn fa-shake"></i><span>公告</span></div><div class="announcement_content">欢迎来到我的博客！分享技术和生活。</div></div><div class="sticky_layout"><div class="card-widget" id="card-toc"><div class="item-headline"><i class="fas fa-stream"></i><span>目录</span><span class="toc-percentage"></span></div><div class="toc-content"><ol class="toc"><li class="toc-item toc-level-1"><a class="toc-link" href="#%E3%80%90%E6%80%A7%E8%83%BD%E8%B0%83%E4%BC%98%E3%80%91inotify-%E4%B8%8E-Java-WatchService-%E6%B7%B1%E5%BA%A6%E5%AE%9E%E6%88%98%EF%BC%9Awatch-%E4%B8%8A%E9%99%90%E3%80%81%E4%BA%8B%E4%BB%B6%E5%90%88%E5%B9%B6%E4%B8%8E-IN-Q-OVERFLOW"><span class="toc-number">1.</span> <span class="toc-text">【性能调优】inotify 与 Java WatchService 深度实战：watch 上限、事件合并与 IN_Q_OVERFLOW</span></a><ol class="toc-child"><li class="toc-item toc-level-2"><a class="toc-link" href="#%E5%89%8D%E8%A8%80"><span class="toc-number">1.1.</span> <span class="toc-text">前言</span></a></li><li class="toc-item toc-level-2"><a class="toc-link" href="#%E4%B8%80%E3%80%81%E5%86%85%E6%A0%B8%E9%87%8C%E5%88%B0%E5%BA%95%E6%9C%89%E4%BB%80%E4%B9%88"><span class="toc-number">1.2.</span> <span class="toc-text">一、内核里到底有什么</span></a></li><li class="toc-item toc-level-2"><a class="toc-link" href="#%E4%BA%8C%E3%80%81%E4%B8%89%E4%B8%AA%E9%99%90%E5%88%B6%EF%BC%8C%E4%B8%89%E5%9C%BA%E4%BA%8B%E6%95%85"><span class="toc-number">1.3.</span> <span class="toc-text">二、三个限制，三场事故</span></a><ol class="toc-child"><li class="toc-item toc-level-3"><a class="toc-link" href="#2-1-max-user-watches%EF%BC%9A%E9%80%92%E5%BD%92%E7%9B%91%E5%90%AC%E7%9A%84%E7%AC%AC%E4%B8%80%E4%B8%AA%E5%9D%91"><span class="toc-number">1.3.1.</span> <span class="toc-text">2.1 max_user_watches：递归监听的第一个坑</span></a></li><li class="toc-item toc-level-3"><a class="toc-link" href="#2-2-max-user-instances%EF%BC%9A%E6%AF%8F%E4%B8%AA-WatchService-%E4%B8%80%E4%B8%AA%E5%AE%9E%E4%BE%8B"><span class="toc-number">1.3.2.</span> <span class="toc-text">2.2 max_user_instances：每个 WatchService 一个实例</span></a></li><li class="toc-item toc-level-3"><a class="toc-link" href="#2-3-max-queued-events%EF%BC%9A%E4%BA%8B%E4%BB%B6%E9%98%9F%E5%88%97%E6%BA%A2%E5%87%BA"><span class="toc-number">1.3.3.</span> <span class="toc-text">2.3 max_queued_events：事件队列溢出</span></a></li></ol></li><li class="toc-item toc-level-2"><a class="toc-link" href="#%E4%B8%89%E3%80%81%E4%BA%8B%E4%BB%B6%E5%90%88%E5%B9%B6%EF%BC%9A%E4%BD%A0%E4%BB%A5%E4%B8%BA%E4%BC%9A%E6%94%B6%E5%88%B0-100-%E6%9D%A1%EF%BC%8C%E5%85%B6%E5%AE%9E%E5%8F%AA%E6%9C%89-1-%E6%9D%A1"><span class="toc-number">1.4.</span> <span class="toc-text">三、事件合并：你以为会收到 100 条，其实只有 1 条</span></a></li><li class="toc-item toc-level-2"><a class="toc-link" href="#%E5%9B%9B%E3%80%81Java-%E4%BE%A7%E7%9A%84%E6%AD%A3%E7%A1%AE%E5%86%99%E6%B3%95"><span class="toc-number">1.5.</span> <span class="toc-text">四、Java 侧的正确写法</span></a><ol class="toc-child"><li class="toc-item toc-level-3"><a class="toc-link" href="#4-1-%E9%80%92%E5%BD%92%E6%B3%A8%E5%86%8C-%E9%A2%84%E7%AE%97%E6%8E%A7%E5%88%B6"><span class="toc-number">1.5.1.</span> <span class="toc-text">4.1 递归注册 + 预算控制</span></a></li><li class="toc-item toc-level-3"><a class="toc-link" href="#4-2-rename-%E8%AF%AD%E4%B9%89%EF%BC%9A%E5%88%AB%E7%9B%91%E5%90%AC%E6%96%87%E4%BB%B6%EF%BC%8C%E7%9B%91%E5%90%AC%E7%9B%AE%E5%BD%95"><span class="toc-number">1.5.2.</span> <span class="toc-text">4.2 rename 语义：别监听文件，监听目录</span></a></li><li class="toc-item toc-level-3"><a class="toc-link" href="#4-3-%E5%AE%B9%E5%99%A8%E9%87%8C%E7%9A%84%E4%B8%A4%E4%B8%AA%E7%89%B9%E6%AE%8A%E5%9D%91"><span class="toc-number">1.5.3.</span> <span class="toc-text">4.3 容器里的两个特殊坑</span></a></li></ol></li><li class="toc-item toc-level-2"><a class="toc-link" href="#%E4%BA%94%E3%80%81%E8%BD%AE%E8%AF%A2%E5%85%9C%E5%BA%95%EF%BC%9A%E4%BB%80%E4%B9%88%E6%97%B6%E5%80%99%E8%AF%A5%E6%94%BE%E5%BC%83-inotify"><span class="toc-number">1.6.</span> <span class="toc-text">五、轮询兜底：什么时候该放弃 inotify</span></a></li><li class="toc-item toc-level-2"><a class="toc-link" href="#%E5%85%AD%E3%80%81%E4%B8%80%E4%B8%AA%E7%9C%9F%E5%AE%9E%E7%9A%84%E5%AE%B9%E9%87%8F%E7%AE%97%E5%BC%8F"><span class="toc-number">1.7.</span> <span class="toc-text">六、一个真实的容量算式</span></a></li><li class="toc-item toc-level-2"><a class="toc-link" href="#%E4%B8%83%E3%80%81%E6%8E%92%E9%9A%9C%E9%80%9F%E6%9F%A5"><span class="toc-number">1.8.</span> <span class="toc-text">七、排障速查</span></a></li><li class="toc-item toc-level-2"><a class="toc-link" href="#%E5%85%AB%E3%80%81%E9%9D%A2%E8%AF%95%E8%BF%BD%E9%97%AE"><span class="toc-number">1.9.</span> <span class="toc-text">八、面试追问</span></a></li><li class="toc-item toc-level-2"><a class="toc-link" href="#%E6%80%BB%E7%BB%93"><span class="toc-number">1.10.</span> <span class="toc-text">总结</span></a></li></ol></li></ol></div></div><div class="card-widget card-recent-post"><div class="item-headline"><i class="fas fa-history"></i><span>最新文章</span></div><div class="aside-list"><div class="aside-list-item no-cover"><div class="content"><a class="title" href="/2026/12/14/gpu-inference-memory-isolation-k8s-scheduling-deep-dive/" title="【AI 体系】GPU 推理服务的显存隔离与 K8s 调度：MIG、time-slicing 与「整卡」的取舍">【AI 体系】GPU 推理服务的显存隔离与 K8s 调度：MIG、time-slicing 与「整卡」的取舍</a><time datetime="2026-12-14T01:20:00.000Z" title="发表于 2026-12-14 09:20:00">2026-12-14</time></div></div><div class="aside-list-item no-cover"><div class="content"><a class="title" href="/2026/12/14/java-llm-log-stacktrace-structured-context-deep-practice/" title="【Java AI】日志与堆栈的结构化上下文深度实战：把 200MB 日志喂成 4K token 的可用证据">【Java AI】日志与堆栈的结构化上下文深度实战：把 200MB 日志喂成 4K token 的可用证据</a><time datetime="2026-12-14T01:00:00.000Z" title="发表于 2026-12-14 09:00:00">2026-12-14</time></div></div><div class="aside-list-item no-cover"><div class="content"><a class="title" href="/2026/12/14/linux-inotify-watchservice-file-event-deep-dive/" title="【性能调优】inotify 与 Java WatchService 深度实战：watch 上限、事件合并与 IN_Q_OVERFLOW">【性能调优】inotify 与 Java WatchService 深度实战：watch 上限、事件合并与 IN_Q_OVERFLOW</a><time datetime="2026-12-14T00:40:00.000Z" title="发表于 2026-12-14 08:40:00">2026-12-14</time></div></div><div class="aside-list-item no-cover"><div class="content"><a class="title" href="/2026/12/14/mysql-binlog-commit-order-dependency-deep-dive/" title="【MySQL 底层】提交顺序与从库回放依赖：last_committed 是怎么决定并行度的">【MySQL 底层】提交顺序与从库回放依赖：last_committed 是怎么决定并行度的</a><time datetime="2026-12-14T00:20:00.000Z" title="发表于 2026-12-14 08:20:00">2026-12-14</time></div></div><div class="aside-list-item no-cover"><div class="content"><a class="title" href="/2026/12/14/postgresql-declarative-partitioning-deep-dive/" title="【PostgreSQL 深挖】声明式分区深度解析：分区裁剪、分区数爆炸与 DETACH 的锁真相">【PostgreSQL 深挖】声明式分区深度解析：分区裁剪、分区数爆炸与 DETACH 的锁真相</a><time datetime="2026-12-14T00:00:00.000Z" title="发表于 2026-12-14 08:00:00">2026-12-14</time></div></div></div></div></div></div></main><footer id="footer"><div class="footer-other"><div class="footer-copyright"><span class="copyright">&copy;&nbsp;2025 - 2026 By 东哥</span></div><div class="footer_custom_text"><div style="line-height: 1.8;">
+  <span>❤️ 分享Java、SpringBoot、后端技术</span><br>
+  <span><a href="https://github.com/jiweidong/" target="_blank" rel="noopener">京ICP备2026000001号</a></span><br>
+  <span><a href="https://github.com/jiweidong" target="_blank" rel="noopener">GitHub</a> | 
+  <a href="/sitemap.xml" target="_blank">站点地图</a></span>
+</div>
+</div></div></footer></div><div id="rightside"><div id="rightside-config-hide"><button id="readmode" type="button" title="阅读模式"><i class="fas fa-book-open"></i></button><button id="darkmode" type="button" title="日间和夜间模式切换"><i class="fas fa-adjust"></i></button><button id="hide-aside-btn" type="button" title="单栏和双栏切换"><i class="fas fa-arrows-alt-h"></i></button></div><div id="rightside-config-show"><button id="rightside-config" type="button" title="设置"><i class="fas fa-cog fa-spin"></i></button><button class="close" id="mobile-toc-button" type="button" title="目录"><i class="fas fa-list-ul"></i></button><button id="go-up" type="button" title="回到顶部"><span class="scroll-percent"></span><i class="fas fa-arrow-up"></i></button></div></div><div><script src="/js/utils.js?v=5.6.1"></script><script src="/js/main.js?v=5.6.1"></script><div class="js-pjax"></div><script async data-pjax src="//busuanzi.ibruce.info/busuanzi/2.3/busuanzi.pure.mini.js"></script></div></body></html>
