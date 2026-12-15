@@ -1,0 +1,452 @@
+<!DOCTYPE html><html lang="zh-CN" data-theme="light"><head><meta charset="UTF-8"><meta http-equiv="X-UA-Compatible" content="IE=edge"><meta name="viewport" content="width=device-width, initial-scale=1.0,viewport-fit=cover"><title>【AI 体系】Prefill/Decode 分离深度解析：PD 分离、chunked prefill 与推理池化 | 东哥的技术博客</title><meta name="author" content="东哥"><meta name="copyright" content="东哥"><meta name="format-detection" content="telephone=no"><meta name="theme-color" content="#ffffff"><meta name="description" content="【AI 体系】Prefill&#x2F;Decode 分离深度解析：PD 分离、chunked prefill 与推理池化前言LLM 推理有两个阶段：prefill（把整段 prompt 一次性算完，产出第一个 token 的 KV Cache）和 decode（一个一个 token 往外蹦）。这两个阶段的硬件特征几乎是相反的：  prefill：算力密集（compute-bound），矩阵乘吃满">
+<meta property="og:type" content="article">
+<meta property="og:title" content="【AI 体系】Prefill&#x2F;Decode 分离深度解析：PD 分离、chunked prefill 与推理池化">
+<meta property="og:url" content="https://jiweidong.github.io/2026/12/15/llm-inference-prefill-decode-disaggregation-deep-dive/index.html">
+<meta property="og:site_name" content="东哥的技术博客">
+<meta property="og:description" content="【AI 体系】Prefill&#x2F;Decode 分离深度解析：PD 分离、chunked prefill 与推理池化前言LLM 推理有两个阶段：prefill（把整段 prompt 一次性算完，产出第一个 token 的 KV Cache）和 decode（一个一个 token 往外蹦）。这两个阶段的硬件特征几乎是相反的：  prefill：算力密集（compute-bound），矩阵乘吃满">
+<meta property="og:locale" content="zh_CN">
+<meta property="og:image" content="https://jiweidong.github.io/img/butterfly-icon.png">
+<meta property="article:published_time" content="2026-12-15T00:00:00.000Z">
+<meta property="article:modified_time" content="2026-12-15T00:06:08.619Z">
+<meta property="article:author" content="东哥">
+<meta property="article:tag" content="AI">
+<meta property="article:tag" content="LLM">
+<meta property="article:tag" content="性能调优">
+<meta property="article:tag" content="推理优化">
+<meta property="article:tag" content="系统设计">
+<meta name="twitter:card" content="summary">
+<meta name="twitter:image" content="https://jiweidong.github.io/img/butterfly-icon.png"><script type="application/ld+json">{
+  "@context": "https://schema.org",
+  "@type": "BlogPosting",
+  "headline": "【AI 体系】Prefill/Decode 分离深度解析：PD 分离、chunked prefill 与推理池化",
+  "url": "https://jiweidong.github.io/2026/12/15/llm-inference-prefill-decode-disaggregation-deep-dive/",
+  "image": "https://jiweidong.github.io/img/butterfly-icon.png",
+  "datePublished": "2026-12-15T00:00:00.000Z",
+  "dateModified": "2026-12-15T00:06:08.619Z",
+  "author": [
+    {
+      "@type": "Person",
+      "name": "东哥",
+      "url": "https://jiweidong.github.io"
+    }
+  ]
+}</script><link rel="shortcut icon" href="/img/favicon.png"><link rel="canonical" href="https://jiweidong.github.io/2026/12/15/llm-inference-prefill-decode-disaggregation-deep-dive/index.html"><link rel="preconnect" href="//cdn.jsdelivr.net"/><link rel="preconnect" href="//busuanzi.ibruce.info"/><link rel="stylesheet" href="/css/index.css?v=5.6.1"><link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/@fortawesome/fontawesome-free@7.3.1/css/all.min.css"><script>
+    (() => {
+      
+    const saveToLocal = {
+      set: (key, value, ttl) => {
+        const data = { value }
+
+        if (ttl != null) {
+          data.expiry = Date.now() + ttl * 86400000
+        }
+
+        localStorage.setItem(key, JSON.stringify(data))
+      },
+      get: key => {
+        const itemStr = localStorage.getItem(key)
+        if (!itemStr) return
+
+        try {
+          const data = JSON.parse(itemStr)
+
+          if (data.expiry && Date.now() > data.expiry) {
+            localStorage.removeItem(key)
+            return
+          }
+
+          return data.value
+        } catch {
+          localStorage.removeItem(key)
+        }
+      }
+    }
+
+    const scriptCache = new Map()
+    const cssCache = new Map()
+    window.btf = {
+      saveToLocal,
+      getScript: (url, attr = {}) => {
+        if (scriptCache.has(url)) {
+          return scriptCache.get(url)
+        }
+
+        const promise = new Promise((resolve, reject) => {
+          const script = document.createElement('script')
+
+          script.src = url
+          script.async = true
+
+          for (const key in attr) {
+            script.setAttribute(key, attr[key])
+          }
+
+          script.onload = resolve
+          script.onerror = reject
+
+          document.head.appendChild(script)
+        })
+
+        scriptCache.set(url, promise)
+
+        return promise
+      },
+      getCSS: (url, id) => {
+        if (cssCache.has(url)) {
+          return cssCache.get(url)
+        }
+
+        const promise = new Promise((resolve, reject) => {
+          const link = document.createElement('link')
+
+          link.rel = 'stylesheet'
+          link.href = url
+
+          if (id) {
+            link.id = id
+          }
+
+          link.onload = resolve
+          link.onerror = reject
+
+          document.head.appendChild(link)
+        })
+
+        cssCache.set(url, promise)
+
+        return promise
+      },
+      addGlobalFn: (key, fn, name = false, parent = window) => {
+        if (!false && key.startsWith('pjax')) return
+        const globalFn = parent.globalFn || {}
+        globalFn[key] = globalFn[key] || {}
+        globalFn[key][name || Object.keys(globalFn[key]).length] = fn
+        parent.globalFn = globalFn
+      }
+    }
+  
+      
+      const metaThemeColor = document.querySelector('meta[name="theme-color"]')
+      const activateDarkMode = () => {
+        document.documentElement.dataset.theme = 'dark'
+        if (metaThemeColor !== null) {
+          metaThemeColor.setAttribute('content', '#0d0d0d')
+        }
+      }
+      const activateLightMode = () => {
+        document.documentElement.dataset.theme = 'light'
+        if (metaThemeColor !== null) {
+          metaThemeColor.setAttribute('content', '#ffffff')
+        }
+      }
+
+      btf.activateDarkMode = activateDarkMode
+      btf.activateLightMode = activateLightMode
+
+      const theme = saveToLocal.get('theme')
+    
+          theme === 'dark' ? activateDarkMode() : theme === 'light' ? activateLightMode() : null
+        
+      
+      const asideStatus = saveToLocal.get('aside-status')
+      if (asideStatus !== undefined) {
+        document.documentElement.classList.toggle('hide-aside', asideStatus === 'hide')
+      }
+    
+      
+    const detectApple = () => {
+      if (/iPad|iPhone|iPod|Macintosh/.test(navigator.userAgent)) {
+        document.documentElement.classList.add('apple')
+      }
+    }
+    detectApple()
+  
+    })()
+  </script><script>const GLOBAL_CONFIG = {
+  root: '/',
+  algolia: undefined,
+  localSearch: undefined,
+  translate: undefined,
+  highlight: {"plugin":"highlight.js","highlightCopy":true,"highlightLang":true,"highlightHeightLimit":false,"highlightFullpage":false,"highlightMacStyle":false},
+  copy: {
+    success: '复制成功',
+    error: '复制失败',
+    noSupport: '浏览器不支持'
+  },
+  relativeDate: {
+    homepage: false,
+    post: false
+  },
+  runtime: '',
+  dateSuffix: {
+    just: '刚刚',
+    min: '分钟前',
+    hour: '小时前',
+    day: '天前',
+    month: '个月前'
+  },
+  copyright: undefined,
+  lightbox: 'null',
+  Snackbar: undefined,
+  infinitegrid: {
+    js: 'https://cdn.jsdelivr.net/npm/@egjs/infinitegrid@4.13.0/dist/infinitegrid.min.js',
+    buttonText: '加载更多'
+  },
+  isPhotoFigcaption: false,
+  islazyloadPlugin: false,
+  isAnchor: false,
+  percent: {
+    toc: true,
+    rightside: false,
+  },
+  autoDarkmode: false
+}</script><script id="config-diff">var GLOBAL_CONFIG_SITE = {
+  title: '【AI 体系】Prefill/Decode 分离深度解析：PD 分离、chunked prefill 与推理池化',
+  isHighlightShrink: false,
+  isToc: true,
+  pageType: 'post'
+}</script><link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/font-awesome/6.0.0-beta3/css/all.min.css"><meta name="generator" content="Hexo 8.1.2"></head><body><div id="sidebar"><div id="menu-mask"></div><div id="sidebar-menus"><div class="avatar-img text-center"><img src="/img/butterfly-icon.png" onerror="this.onerror=null;this.src='/img/friend_404.gif'" alt="avatar"/></div><div class="site-data text-center"><a href="/archives/"><div class="headline">文章</div><div class="length-num">1077</div></a><a href="/tags/"><div class="headline">标签</div><div class="length-num">1153</div></a><a href="/categories/"><div class="headline">分类</div><div class="length-num">261</div></a></div><div class="menus_items"><div class="menus_item"><a class="site-page" href="/"><i class="fa-fw fas fa-home"></i><span> 首页</span></a></div><div class="menus_item"><a class="site-page" href="/archives/"><i class="fa-fw fas fa-archive"></i><span> 归档</span></a></div><div class="menus_item"><a class="site-page" href="/categories/"><i class="fa-fw fas fa-folder-open"></i><span> 分类</span></a></div><div class="menus_item"><a class="site-page" href="/tags/"><i class="fa-fw fas fa-tags"></i><span> 标签</span></a></div><div class="menus_item"><a class="site-page" href="/about/"><i class="fa-fw fas fa-heart"></i><span> 关于</span></a></div></div></div></div><div class="post" id="body-wrap"><header class="post-bg" id="page-header"><nav id="nav"><span id="blog-info"><a class="nav-site-title" href="/"><span class="site-name">东哥的技术博客</span></a><a class="nav-page-title" href="/"><span class="site-name">【AI 体系】Prefill/Decode 分离深度解析：PD 分离、chunked prefill 与推理池化</span><span class="site-name"><i class="fa-solid fa-circle-arrow-left"></i><span>  返回首页</span></span></a></span><div id="menus"><div class="menus_items"><div class="menus_item"><a class="site-page" href="/"><i class="fa-fw fas fa-home"></i><span> 首页</span></a></div><div class="menus_item"><a class="site-page" href="/archives/"><i class="fa-fw fas fa-archive"></i><span> 归档</span></a></div><div class="menus_item"><a class="site-page" href="/categories/"><i class="fa-fw fas fa-folder-open"></i><span> 分类</span></a></div><div class="menus_item"><a class="site-page" href="/tags/"><i class="fa-fw fas fa-tags"></i><span> 标签</span></a></div><div class="menus_item"><a class="site-page" href="/about/"><i class="fa-fw fas fa-heart"></i><span> 关于</span></a></div></div><div id="toggle-menu"><span class="site-page"><i class="fas fa-bars fa-fw"></i></span></div></div></nav><div id="post-info"><h1 class="post-title">【AI 体系】Prefill/Decode 分离深度解析：PD 分离、chunked prefill 与推理池化</h1><div id="post-meta"><div class="meta-firstline"><span class="post-meta-date"><i class="far fa-calendar-alt fa-fw post-meta-icon"></i><span class="post-meta-label">发表于</span><time class="post-meta-date-created" datetime="2026-12-15T00:00:00.000Z" title="发表于 2026-12-15 08:00:00">2026-12-15</time><span class="post-meta-separator">|</span><i class="fas fa-history fa-fw post-meta-icon"></i><span class="post-meta-label">更新于</span><time class="post-meta-date-updated" datetime="2026-12-15T00:06:08.619Z" title="更新于 2026-12-15 08:06:08">2026-12-15</time></span><span class="post-meta-categories"><span class="post-meta-separator">|</span><i class="fas fa-inbox fa-fw post-meta-icon"></i><a class="post-meta-categories" href="/categories/AI-%E5%B7%A5%E7%A8%8B/">AI 工程</a></span></div><div class="meta-secondline"><span class="post-meta-separator">|</span><span class="post-meta-pv-cv" id="" data-flag-title=""><i class="far fa-eye fa-fw post-meta-icon"></i><span class="post-meta-label">浏览量:</span><span id="busuanzi_value_page_pv"><i class="fa-solid fa-spinner fa-spin"></i></span></span></div></div></div></header><main class="layout" id="content-inner"><div id="post"><article class="container post-content" id="article-container"><h1 id="【AI-体系】Prefill-Decode-分离深度解析：PD-分离、chunked-prefill-与推理池化"><a href="#【AI-体系】Prefill-Decode-分离深度解析：PD-分离、chunked-prefill-与推理池化" class="headerlink" title="【AI 体系】Prefill&#x2F;Decode 分离深度解析：PD 分离、chunked prefill 与推理池化"></a>【AI 体系】Prefill&#x2F;Decode 分离深度解析：PD 分离、chunked prefill 与推理池化</h1><h2 id="前言"><a href="#前言" class="headerlink" title="前言"></a>前言</h2><p>LLM 推理有两个阶段：<strong>prefill</strong>（把整段 prompt 一次性算完，产出第一个 token 的 KV Cache）和 <strong>decode</strong>（一个一个 token 往外蹦）。这两个阶段的硬件特征几乎是相反的：</p>
+<ul>
+<li>prefill：<strong>算力密集</strong>（compute-bound），矩阵乘吃满 Tensor Core，延迟指标是 <strong>TTFT</strong>；</li>
+<li>decode：<strong>显存带宽密集</strong>（memory-bandwidth-bound），每步只算 1 个 token，却要把权重和 KV Cache 全读一遍，延迟指标是 <strong>TPOT &#x2F; ITL</strong>。</li>
+</ul>
+<p>混在同一张卡上跑，会互相干扰：一个 30K 的长 prompt 进来做 prefill，正在 decode 的几十条请求的 TPOT 瞬间从 20ms 抖到 300ms。这就是「PD 分离」（Prefill-Decode Disaggregation）要解决的问题：<strong>把两个阶段放到不同的 GPU 池子里，各自独立扩缩容</strong>。</p>
+<p>这篇讲清三件事：为什么要分、KV 传输的真实成本、什么时候不该分。</p>
+<h2 id="一、两个阶段的不对称性"><a href="#一、两个阶段的不对称性" class="headerlink" title="一、两个阶段的不对称性"></a>一、两个阶段的不对称性</h2><table>
+<thead>
+<tr>
+<th>维度</th>
+<th>Prefill</th>
+<th>Decode</th>
+</tr>
+</thead>
+<tbody><tr>
+<td>输入</td>
+<td>整段 prompt（S 个 token）</td>
+<td>上一步的输出（1 个 token）</td>
+</tr>
+<tr>
+<td>计算量</td>
+<td>随 S <strong>超线性</strong>增长（attention 部分是 S²）</td>
+<td>随 batch 线性，单请求恒定</td>
+</tr>
+<tr>
+<td>瓶颈</td>
+<td>Tensor Core 算力 &#x2F; 显存带宽的比值高</td>
+<td>HBM 带宽</td>
+</tr>
+<tr>
+<td>并行方式</td>
+<td>沿序列维切分（chunk）、沿 head 维切分</td>
+<td>沿 batch 维 batching、沿 KV 维切分</td>
+</tr>
+<tr>
+<td>指标</td>
+<td>TTFT、prefill 吞吐（prompt tokens&#x2F;s）</td>
+<td>TPOT、decode 吞吐（output tokens&#x2F;s）</td>
+</tr>
+<tr>
+<td>KV Cache 需求</td>
+<td>瞬时产生，之后可以放走</td>
+<td>必须一直持有到生成结束</td>
+</tr>
+</tbody></table>
+<p>粗略的算力账（忽略 MLP 与注意力头细节）：</p>
+<figure class="highlight text"><table><tr><td class="gutter"><pre><span class="line">1</span><br><span class="line">2</span><br><span class="line">3</span><br></pre></td><td class="code"><pre><span class="line">prefill FLOPs  ≈ 2·P·S + 4·L·H·S²        (P: 参数量, L: 层数, H: 隐藏维)</span><br><span class="line">decode  FLOPs  ≈ 2·P                      (每生成 1 个 token)</span><br><span class="line">decode 访存    ≈ 权重字节数 + KV Cache 字节数</span><br></pre></td></tr></table></figure>
+
+<p>第一项里的 <code>S²</code> 是长上下文的分水岭：S&#x3D;1K 时 MLP 项占主导，S&#x3D;64K 时 attention 项轻松超过前者。<strong>长 prompt 的 prefill 是「一台昂贵的算术机器」，而 decode 是「一台昂贵的搬运机器」</strong>，用同一种卡、同一个并行配置去服务两者，注定有一边浪费。</p>
+<h2 id="二、混部（co-location）的三种干扰"><a href="#二、混部（co-location）的三种干扰" class="headerlink" title="二、混部（co-location）的三种干扰"></a>二、混部（co-location）的三种干扰</h2><ol>
+<li><strong>算力争抢</strong>：prefill 的长请求把 SM 占满，同卡的 decode 请求排队 → TPOT P99 尖刺。</li>
+<li><strong>显存争抢</strong>：KV Cache 的分块池是共享的。长请求 prefill 完立刻要占几 GB KV，decode 请求的可用块被压缩，触发抢占&#x2F;重算（recompute）或 swap。</li>
+<li><strong>配比固化</strong>：混部时你只能设一个 <code>max_num_batched_tokens</code>、一个 <code>gpu_memory_utilization</code>。但业务里 prompt:output 的比例是随时间变化的（白天问答短 prompt、夜间长文档总结），固定配比必然有一侧长期闲置。</li>
+</ol>
+<p><strong>chunked prefill</strong> 是混部下的第一层缓解：把长 prompt 切成小块，和 decode 一起组 batch（Sarathi-Serve 的思路），避免一个长 prefill 独占一步。它把 TPOT 的抖动压下来了，但代价是长请求的 TTFT 略微变长，且<strong>算力争抢的本质没变</strong> —— 只是把「一次性抢占」摊成了「持续占用」。</p>
+<p>PD 分离是第二层：彻底解耦。</p>
+<h2 id="三、PD-分离的架构"><a href="#三、PD-分离的架构" class="headerlink" title="三、PD 分离的架构"></a>三、PD 分离的架构</h2><figure class="highlight text"><table><tr><td class="gutter"><pre><span class="line">1</span><br><span class="line">2</span><br><span class="line">3</span><br><span class="line">4</span><br><span class="line">5</span><br><span class="line">6</span><br><span class="line">7</span><br><span class="line">8</span><br><span class="line">9</span><br><span class="line">10</span><br><span class="line">11</span><br><span class="line">12</span><br></pre></td><td class="code"><pre><span class="line">               ┌──────────────┐</span><br><span class="line">请求 ──────────▶│  Router/网关  │</span><br><span class="line">               └──────┬───────┘</span><br><span class="line">                ┌─────┴──────┐</span><br><span class="line">                ▼            ▼</span><br><span class="line">        ┌────────────┐  ┌────────────┐</span><br><span class="line">        │ Prefill 池  │  │  Decode 池  │</span><br><span class="line">        │ (无状态)    │  │ (持有 KV)   │</span><br><span class="line">        └─────┬──────┘  └─────▲──────┘</span><br><span class="line">              │  KV 传输        │</span><br><span class="line">              └────────────────┘</span><br><span class="line">              NVLink / RDMA / PCIe</span><br></pre></td></tr></table></figure>
+
+<p>要点：</p>
+<ul>
+<li><strong>Prefill 池无状态</strong>：算完 KV、传走，就可以处理下一个请求 → 扩缩容非常灵活，可以按 prefill 吞吐单独扩容。</li>
+<li><strong>Decode 池有状态</strong>：必须持有 KV 直到生成结束 → 容量受显存限制，且要考虑 KV 分块、抢占。</li>
+<li><strong>KV 传输是新增成本</strong>：多了跨设备拷贝，也多了失败模式。</li>
+<li><strong>可以异构</strong>：prefill 用高算力、低显存的卡；decode 用大显存、高带宽的卡。</li>
+</ul>
+<h3 id="3-1-KV-传输到底多贵"><a href="#3-1-KV-传输到底多贵" class="headerlink" title="3.1 KV 传输到底多贵"></a>3.1 KV 传输到底多贵</h3><p>单个 token 的 KV 字节数：</p>
+<figure class="highlight text"><table><tr><td class="gutter"><pre><span class="line">1</span><br></pre></td><td class="code"><pre><span class="line">KV_bytes_per_token = 2(K,V) × L × n_kv_heads × head_dim × dtype_bytes</span><br></pre></td></tr></table></figure>
+
+<table>
+<thead>
+<tr>
+<th>模型形态</th>
+<th>层数</th>
+<th>KV heads</th>
+<th>head_dim</th>
+<th>dtype</th>
+<th>每 token</th>
+</tr>
+</thead>
+<tbody><tr>
+<td>8B 级 GQA</td>
+<td>32</td>
+<td>8</td>
+<td>128</td>
+<td>fp16</td>
+<td><strong>128KB</strong></td>
+</tr>
+<tr>
+<td>70B 级 GQA</td>
+<td>80</td>
+<td>8</td>
+<td>128</td>
+<td>fp16</td>
+<td><strong>320KB</strong></td>
+</tr>
+<tr>
+<td>传统 MHA 32 头</td>
+<td>32</td>
+<td>32</td>
+<td>128</td>
+<td>fp16</td>
+<td><strong>512KB</strong></td>
+</tr>
+</tbody></table>
+<p>于是：</p>
+<table>
+<thead>
+<tr>
+<th>Prompt 长度</th>
+<th>8B GQA</th>
+<th>70B GQA</th>
+</tr>
+</thead>
+<tbody><tr>
+<td>2K</td>
+<td>256MB</td>
+<td>640MB</td>
+</tr>
+<tr>
+<td>8K</td>
+<td>1GB</td>
+<td>2.5GB</td>
+</tr>
+<tr>
+<td>32K</td>
+<td>4GB</td>
+<td>10GB</td>
+</tr>
+</tbody></table>
+<p>一次 8K 请求要搬 1GB，这个量级相当惊人。按 50GB&#x2F;s 的 RDMA 有效带宽算，理论传输 <del>20ms；加上协议与调度开销，**KV 传输本身就可能贡献 20</del>40ms 的 TTFT**。如果是 32K，4GB 就要 100ms+，PD 分离的收益会被吃掉一大半。</p>
+<p>所以工程上必须做两件事：</p>
+<ol>
+<li><strong>overlap</strong>：按层（layer-wise）传输 —— 第 k 层算完就开始传第 k 层，与第 k+1 层的计算重叠（Splitwise 的做法），把传输藏在计算后面；</li>
+<li><strong>压缩&#x2F;量化</strong>：KV 用 fp8&#x2F;int8 跨池传输（两端格式必须一致），或者只传 GQA 压缩后的 KV，不要传冗余。</li>
+</ol>
+<p>这条成本线也直接给出适用边界：<strong>短 prompt、高 QPS 的在线问答收益最大；超长上下文（32K+）做 PD 分离要非常谨慎</strong>，除非在同一个 NVLink 域内（几百 GB&#x2F;s 带宽，代价完全不同）。</p>
+<h2 id="四、收益与代价：一张决策表"><a href="#四、收益与代价：一张决策表" class="headerlink" title="四、收益与代价：一张决策表"></a>四、收益与代价：一张决策表</h2><table>
+<thead>
+<tr>
+<th>项目</th>
+<th>混部 + chunked prefill</th>
+<th>PD 分离</th>
+</tr>
+</thead>
+<tbody><tr>
+<td>TTFT（单请求）</td>
+<td>好</td>
+<td>多一次 KV 传输，可能略差</td>
+</tr>
+<tr>
+<td>TPOT 抖动</td>
+<td>中</td>
+<td><strong>好</strong>（decode 池不受 prefill 干扰）</td>
+</tr>
+<tr>
+<td>独立扩缩容</td>
+<td>不可</td>
+<td><strong>可以</strong>，P:D 比例独立调</td>
+</tr>
+<tr>
+<td>硬件选型</td>
+<td>统一</td>
+<td>可异构（算力卡 &#x2F; 显存卡）</td>
+</tr>
+<tr>
+<td>显存利用率</td>
+<td>KV 池共享，弹性好</td>
+<td>两池各自留余量，<strong>总显存可能更高</strong></td>
+</tr>
+<tr>
+<td>系统复杂度</td>
+<td>低</td>
+<td>高（传输、路由、故障恢复）</td>
+</tr>
+<tr>
+<td>故障域</td>
+<td>单池</td>
+<td>两池 + 传输链路，decode 节点故障丢 KV</td>
+</tr>
+<tr>
+<td>适合场景</td>
+<td>中小规模、单模型、请求长度均衡</td>
+<td>大规模、长上下文占比高、多 SLO 多租户</td>
+</tr>
+</tbody></table>
+<p>经验判据：</p>
+<ul>
+<li><strong>卡数少于 8~16 张、模型单一、prompt 长度分布集中</strong> → 老老实实混部 + chunked prefill，PD 分离的复杂度不值；</li>
+<li><strong>几十张卡以上、K&#x2F;V 流量占比高、TTFT 与 TPOT 都有明确 SLO</strong> → PD 分离开始值；</li>
+<li><strong>多租户&#x2F;多模型</strong>：把「agent 交互式短请求」放 decode 池、把「批量摘要&#x2F;评测」放 prefill 池，收益最明显。</li>
+</ul>
+<h2 id="五、路由与调度：PD-分离后新的难点"><a href="#五、路由与调度：PD-分离后新的难点" class="headerlink" title="五、路由与调度：PD 分离后新的难点"></a>五、路由与调度：PD 分离后新的难点</h2><p>分离之后，router 要回答比「选一台卡」复杂得多的问题：</p>
+<ol>
+<li><strong>prefill 选谁</strong>：看排队长度、显存余量、以及 <strong>prefix cache 命中</strong>（prefix 匹配上的 prefill 节点能省掉大量计算）；</li>
+<li><strong>decode 选谁</strong>：看 KV 剩余块数（不是 GPU 利用率！），按 KV 容量做准入控制；</li>
+<li><strong>P:D 比例</strong>：由吞吐反推</li>
+</ol>
+<figure class="highlight text"><table><tr><td class="gutter"><pre><span class="line">1</span><br></pre></td><td class="code"><pre><span class="line">P:D = (prompt_tokens / prefill_tps) / (output_tokens / decode_tps)</span><br></pre></td></tr></table></figure>
+
+<p>其中 <code>prefill_tps</code> 与 <code>decode_tps</code> 是实测的单卡吞吐。假设 prompt 1K、输出 300、prefill 单卡 8000 tok&#x2F;s、decode 单卡 1500 tok&#x2F;s：</p>
+<figure class="highlight text"><table><tr><td class="gutter"><pre><span class="line">1</span><br><span class="line">2</span><br><span class="line">3</span><br></pre></td><td class="code"><pre><span class="line">prefill 时间 = 1000 / 8000 = 0.125s</span><br><span class="line">decode  时间 = 300 / 1500 = 0.2s</span><br><span class="line">P:D ≈ 0.125 : 0.2 = 1 : 1.6</span><br></pre></td></tr></table></figure>
+
+<p>注意这个比例<strong>会随业务流量结构变化</strong>，所以 P 池和 D 池必须能独立扩缩容 —— 这正是 PD 分离最大的运维收益。</p>
+<ol start="4">
+<li><strong>KV 感知的负载均衡</strong>：decode 池里每个请求占的 KV 块数不同，按「连接数」均衡会让某台卡先 OOM；要按 <code>blocks_used / blocks_total</code> 做加权。</li>
+<li><strong>重试语义</strong>：prefill 失败可以换节点重算（幂等）；decode 失败则 KV 已丢，只能从 prefill 重来 —— 对长输出任务意味着几秒的损失，需要在网关侧记录 checkpoint 或接受重算。</li>
+</ol>
+<h2 id="六、Java-网关侧：容量算账与准入控制"><a href="#六、Java-网关侧：容量算账与准入控制" class="headerlink" title="六、Java 网关侧：容量算账与准入控制"></a>六、Java 网关侧：容量算账与准入控制</h2><p>推理网关不需要自己做 KV 传输，但<strong>必须做容量准入</strong>，否则 decode 池会被打爆。</p>
+<figure class="highlight java"><table><tr><td class="gutter"><pre><span class="line">1</span><br><span class="line">2</span><br><span class="line">3</span><br><span class="line">4</span><br><span class="line">5</span><br><span class="line">6</span><br><span class="line">7</span><br><span class="line">8</span><br><span class="line">9</span><br><span class="line">10</span><br><span class="line">11</span><br><span class="line">12</span><br><span class="line">13</span><br><span class="line">14</span><br><span class="line">15</span><br><span class="line">16</span><br><span class="line">17</span><br><span class="line">18</span><br><span class="line">19</span><br><span class="line">20</span><br><span class="line">21</span><br><span class="line">22</span><br><span class="line">23</span><br><span class="line">24</span><br><span class="line">25</span><br><span class="line">26</span><br><span class="line">27</span><br><span class="line">28</span><br></pre></td><td class="code"><pre><span class="line"><span class="keyword">public</span> <span class="keyword">record</span> <span class="title class_">PoolBudget</span><span class="params">(<span class="type">long</span> totalKvBytes, <span class="type">long</span> usedKvBytes, <span class="type">int</span> queued)</span> &#123;</span><br><span class="line">    <span class="keyword">public</span> <span class="type">boolean</span> <span class="title function_">canAdmit</span><span class="params">(<span class="type">long</span> kvBytes, <span class="type">int</span> maxQueue)</span> &#123;</span><br><span class="line">        <span class="keyword">return</span> usedKvBytes + kvBytes &lt;= totalKvBytes &amp;&amp; queued &lt; maxQueue;</span><br><span class="line">    &#125;</span><br><span class="line">&#125;</span><br><span class="line"></span><br><span class="line"><span class="keyword">public</span> <span class="keyword">class</span> <span class="title class_">DisaggRouter</span> &#123;</span><br><span class="line">    <span class="comment">// 每 token KV 字节，来自模型配置（GQA/L、dtype）</span></span><br><span class="line">    <span class="keyword">private</span> <span class="keyword">final</span> <span class="type">long</span> kvBytesPerToken;</span><br><span class="line"></span><br><span class="line">    <span class="keyword">public</span> String <span class="title function_">route</span><span class="params">(Req req, List&lt;Node&gt; prefill, List&lt;Node&gt; decode)</span> &#123;</span><br><span class="line">        <span class="type">long</span> <span class="variable">kvBytes</span> <span class="operator">=</span> (<span class="type">long</span>) req.promptTokens() * kvBytesPerToken;</span><br><span class="line"></span><br><span class="line">        <span class="comment">// 1) decode 侧先做 KV 容量准入，按剩余 KV 块比例选节点</span></span><br><span class="line">        <span class="type">Node</span> <span class="variable">d</span> <span class="operator">=</span> decode.stream()</span><br><span class="line">            .filter(n -&gt; n.budget().canAdmit(kvBytes, n.maxQueue()))</span><br><span class="line">            .max(Comparator.comparingDouble(n -&gt; n.freeKvRatio()))</span><br><span class="line">            .orElseThrow(() -&gt; <span class="keyword">new</span> <span class="title class_">OverloadedException</span>(<span class="string">&quot;decode pool full&quot;</span>));</span><br><span class="line"></span><br><span class="line">        <span class="comment">// 2) prefill 侧优先 prefix cache 命中，其次排队最短</span></span><br><span class="line">        <span class="type">Node</span> <span class="variable">p</span> <span class="operator">=</span> prefill.stream()</span><br><span class="line">            .min(Comparator.comparingDouble(n -&gt; n.prefixCacheScore(req) * <span class="number">0.6</span></span><br><span class="line">                                             + n.queueRatio() * <span class="number">0.4</span>))</span><br><span class="line">            .orElseThrow(() -&gt; <span class="keyword">new</span> <span class="title class_">OverloadedException</span>(<span class="string">&quot;prefill pool full&quot;</span>));</span><br><span class="line"></span><br><span class="line">        <span class="keyword">return</span> p.id() + <span class="string">&quot;-&gt;&quot;</span> + d.id();</span><br><span class="line">    &#125;</span><br><span class="line">&#125;</span><br></pre></td></tr></table></figure>
+
+<p>再配三个保护：</p>
+<ul>
+<li><strong>两级信号量</strong>：prefill 池、decode 池各自限流，避免一个池的拥塞把另一个池的队列拉长；</li>
+<li><strong>KV 预算上限</strong>：按「最长可能输出」预留 KV（<code>prompt + max_output</code>），否则生成到一半才发现放不下；</li>
+<li><strong>降级链</strong>：decode 池满 → 拒绝新请求（快速失败）优先于排队雪崩；prefill 池满 → 短 prompt 优先，长 prompt 排队或走批处理通道。</li>
+</ul>
+<h2 id="七、生产坑"><a href="#七、生产坑" class="headerlink" title="七、生产坑"></a>七、生产坑</h2><ol>
+<li><strong>只算 TTFT 不算 TPOT</strong>：PD 分离的价值主要在 TPOT 稳定性，只看 TTFT 会得出「没提升」的错误结论。</li>
+<li><strong>KV 传输格式不一致</strong>：两端 dtype&#x2F;量化不同、layer 数不同，传输成功但数值错，表现为「回答质量莫名下降」—— 这比报错更难查。</li>
+<li><strong>忽略 prefix cache 的归属</strong>：prefill 池换了节点，prefix cache 就失效，重复 prefill 成本上升；要么按 prefix 粘滞，要么接受成本。</li>
+<li><strong>decode 池按 GPU 利用率扩容</strong>：显存才是瓶颈，利用率可能只有 30% 而 KV 已经满了。</li>
+<li><strong>长 prompt 没有单独通道</strong>：32K 的请求在 prefill 池里会阻塞 100 个短请求；应单独设长上下文队列&#x2F;限流。</li>
+<li><strong>trace 断链</strong>：KV 传输跨节点，如果不在 trace 里打 <code>kv_transfer_ms</code> 与 <code>prefill_node/decode_node</code>，排障时根本不知道慢在算还是慢在传。</li>
+<li><strong>故障恢复没演练</strong>：prefill 副本挂掉时，router 是否摘除？decode 节点挂掉时，正在生成的任务如何重试？这是分离架构的必修课。</li>
+</ol>
+<h2 id="八、面试追问"><a href="#八、面试追问" class="headerlink" title="八、面试追问"></a>八、面试追问</h2><p><strong>Q1：为什么 prefill 和 decode 要分开？</strong><br>因为算力特征相反：prefill 计算密集、decode 访存密集；混部时会互相干扰，且无法各自扩缩容、无法异构硬件选型。</p>
+<p><strong>Q2：chunked prefill 和 PD 分离冲突吗？</strong><br>不冲突，是两层手段。PD 分离后，prefill 池内部仍然可以用 chunked prefill 做长 prompt 调度；区别是干扰被限制在 prefill 池内部，不再影响 decode 的 TPOT。</p>
+<p><strong>Q3：PD 分离多出来的 KV 传输，为什么有时反而能让 TTFT 更低？</strong><br>因为 prefill 不再和 decode 抢算力，prefill 的排队时间大幅下降；且按层传输可以 overlap。额外传输的几十毫秒，可能换来排队时间从几百毫秒降到几毫秒。</p>
+<p><strong>Q4：什么时候不该做 PD 分离？</strong><br>规模小、单模型、请求长度集中、上下文超长（KV 传输成本过高）、且没有独立扩缩容诉求时。此时混部 + chunked prefill + prefix caching 性价比更高。</p>
+<p><strong>Q5：怎么估算 P:D 比例？</strong><br>用「prefill 时间 &#x2F; decode 时间」，两者分别等于 <code>prompt_tokens / prefill_tps</code> 与 <code>output_tokens / decode_tps</code>；按业务分布的均值算，再留 20~30% 余量，并做成可动态调整。</p>
+<h2 id="九、总结"><a href="#九、总结" class="headerlink" title="九、总结"></a>九、总结</h2><ul>
+<li>PD 分离的本质是<strong>按硬件特征拆分工作负载</strong>：prefill 要算力，decode 要显存带宽。</li>
+<li>KV 传输是核心成本，公式是 <code>2 × L × n_kv_heads × head_dim × dtype</code>，8K prompt 就是 GB 级；overlap 与 KV 量化是必需品。</li>
+<li>收益在 <strong>TPOT 稳定性、独立扩缩容、异构选型</strong>；代价在复杂度、显存总占用和故障恢复。</li>
+<li>小规模先做 chunked prefill + prefix caching，大规模再上 PD 分离；<strong>别把架构升级当成性能优化</strong>。</li>
+</ul>
+<p>推理优化的路线图从来没变：先把 batch 做满，再把 KV 用省，再考虑拆池子。PD 分离是这一步的终点，而不是起点。</p>
+</article><div class="post-copyright"><div class="post-copyright__author"><span class="post-copyright-meta"><i class="fas fa-circle-user fa-fw"></i>文章作者: </span><span class="post-copyright-info"><a href="https://jiweidong.github.io">东哥</a></span></div><div class="post-copyright__type"><span class="post-copyright-meta"><i class="fas fa-square-arrow-up-right fa-fw"></i>文章链接: </span><span class="post-copyright-info"><a href="https://jiweidong.github.io/2026/12/15/llm-inference-prefill-decode-disaggregation-deep-dive/">https://jiweidong.github.io/2026/12/15/llm-inference-prefill-decode-disaggregation-deep-dive/</a></span></div><div class="post-copyright__notice"><span class="post-copyright-meta"><i class="fas fa-circle-exclamation fa-fw"></i>版权声明: </span><span class="post-copyright-info">本博客所有文章除特别声明外，均采用 <a href="https://creativecommons.org/licenses/by-nc-sa/4.0/" target="_blank">CC BY-NC-SA 4.0</a> 许可协议。转载请注明来源 <a href="https://jiweidong.github.io" target="_blank">东哥的技术博客</a>！</span></div></div><div class="tag_share"><div class="post-meta__tag-list"><a class="post-meta__tags" href="/tags/%E7%B3%BB%E7%BB%9F%E8%AE%BE%E8%AE%A1/">系统设计</a><a class="post-meta__tags" href="/tags/AI/">AI</a><a class="post-meta__tags" href="/tags/%E6%80%A7%E8%83%BD%E8%B0%83%E4%BC%98/">性能调优</a><a class="post-meta__tags" href="/tags/LLM/">LLM</a><a class="post-meta__tags" href="/tags/%E6%8E%A8%E7%90%86%E4%BC%98%E5%8C%96/">推理优化</a></div><div class="post-share"><div class="social-share" data-image="/img/butterfly-icon.png" data-sites="facebook,x,wechat,weibo,qq"></div><link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/butterfly-extsrc@1.1.6/sharejs/dist/css/share.min.css" media="print" onload="this.media='all'"><script src="https://cdn.jsdelivr.net/npm/butterfly-extsrc@1.1.6/sharejs/dist/js/social-share.min.js" defer></script></div></div><nav class="pagination-post" id="pagination"><a class="pagination-related" href="/2026/12/15/mysql-connection-memory-limit-per-thread-governance-deep-dive/" title="【MySQL 治理】单连接资源上限深度解析：connection_memory_limit、max_execution_time 与资源组"><div class="cover" style="background: var(--default-bg-color)"></div><div class="info"><div class="info-1"><div class="info-item-1">上一篇</div><div class="info-item-2">【MySQL 治理】单连接资源上限深度解析：connection_memory_limit、max_execution_time 与资源组</div></div><div class="info-2"><div class="info-item-1">【MySQL 治理】单连接资源上限深度解析：connection_memory_limit、max_execution_time 与资源组前言max_connections 这个参数，几乎每个 DBA 都调过，但它的语义是「允许多少个连接同时存在」，不是「允许它们消耗多少资源」。一个开了 1000 个连接、每个连接跑一条带 filesort 的大查询的实例，和 1000 个空闲连接的实例，看起来 Threads_connected 一模一样，实际内存可能差几十倍。 MySQL 在 8.0.28 之后补齐了连接级内存记账与限额（connection_memory_limit），再加上更早就有的 max_execution_time 和 8.0 的资源组，才凑齐了「单连接三个维度的治理」：内存、时间、CPU。 这篇把这三个维度拼成一套可以落地的方案，并给出 Java 侧（HikariCP + Connector&#x2F;J）的执行细节。 一、先算账：一个连接到底能吃掉多少内存MySQL 的内存分两大类，只有第一类能按连接归属：    类别 归属 例子    连接私有内存 可按 th...</div></div></div></a><a class="pagination-related" href="/2026/12/15/jvm-codecache-sweeper-nmethod-reclaim-deep-dive/" title="【JVM 底层】CodeCache 回收机制深度解析：Sweeper、nmethod 状态机与分段缓存碎片"><div class="cover" style="background: var(--default-bg-color)"></div><div class="info text-right"><div class="info-1"><div class="info-item-1">下一篇</div><div class="info-item-2">【JVM 底层】CodeCache 回收机制深度解析：Sweeper、nmethod 状态机与分段缓存碎片</div></div><div class="info-2"><div class="info-item-1">【JVM 底层】CodeCache 回收机制深度解析：Sweeper、nmethod 状态机与分段缓存碎片前言CodeCache is full. Compiler has been disabled 这句话，很多同学只在面试八股里见过，真在生产日志里看到时往往第一反应是「加机器」。但实际上 CodeCache 满的后半段故事更值得搞清楚：满了以后 JVM 会先试着回收，回收不动才会禁用编译器；而「回收不动」的原因，八成不是容量不够，而是碎片和僵尸 nmethod 释放不掉。 CodeCache 的基础结构（三段式 CodeHeap、分层编译、ReservedCodeCacheSize）在《JVM 实战】Code Cache 代码缓存深度解析》里已经讲过，这篇不重复，专门讲回收：nmethod 的生命周期、Sweeper 线程什么时候干活、为什么 compilation: enabled 却再也编译不出新方法、以及怎么观测。 一、先纠正一个直觉：nmethod 不是「编译完就一直躺着」nmethod 是 HotSpot 里对「一块已编译代码 + 元数据」的封装。它的状态机大致是：...</div></div></div></a></nav><div class="relatedPosts"><div class="headline"><i class="fas fa-thumbs-up fa-fw"></i><span>相关推荐</span></div><div class="relatedPosts-list"><a class="pagination-related" href="/2026/11/14/llm-inference-kv-cache-pagedattention-deep-dive/" title="【AI 体系】KV Cache 与 PagedAttention 深度解析：显存账、分页调度与并发容量规划"><div class="cover" style="background: var(--default-bg-color)"></div><div class="info text-center"><div class="info-1"><div class="info-item-1"><i class="far fa-calendar-alt fa-fw"></i> 2026-11-14</div><div class="info-item-2">【AI 体系】KV Cache 与 PagedAttention 深度解析：显存账、分页调度与并发容量规划</div></div><div class="info-2"><div class="info-item-1">【AI 体系】KV Cache 与 PagedAttention 深度解析前言很多人算「一台机器能扛多少并发」时，算法是： 12显存 80G - 模型权重 16G = 64G 可用每个请求上下文 8k，好像能跑很多个？  然后上线发现并发到 20 就开始排队、OOM、请求被拒。 问题出在：大模型推理的显存大头不是权重，而是 KV Cache。它跟「上下文长度 × 并发数」线性相关，而这两者都是业务侧不断往上加的参数。 这篇把 KV Cache 的显存账、PagedAttention 的分页思想、prefix caching 的工程价值讲清楚，最后给一套 Java 侧可用的容量规划模型和准入控制代码。  一、为什么 decode 阶段是 memory-boundTransformer 推理分两段：    阶段 计算 瓶颈 指标    Prefill 一次性处理整个 prompt，矩阵乘 算力（compute-bound） TTFT（首 token 延迟）   Decode 逐 token 生成，每步一个矩阵乘 显存带宽（memory-bound） TPOT（每 token 延迟） ...</div></div></div></a><a class="pagination-related" href="/2026/11/03/moe-quantization-inference-cost-deep-dive/" title="【AI 体系】MoE 与量化深度解析：大模型推理成本到底花在哪"><div class="cover" style="background: var(--default-bg-color)"></div><div class="info text-center"><div class="info-1"><div class="info-item-1"><i class="far fa-calendar-alt fa-fw"></i> 2026-11-03</div><div class="info-item-2">【AI 体系】MoE 与量化深度解析：大模型推理成本到底花在哪</div></div><div class="info-2"><div class="info-item-1">【AI 体系】MoE 与量化深度解析：推理成本到底花在哪前言2026 年做大模型应用，你会发现一个奇怪的现象：  API 价格一年降了 10 倍，但你的账单反而涨了——因为用量涨了 30 倍 同一个「70B」模型，不同厂商价格差 5 倍，质量看起来差不多 自己部署开源模型，24G 显存的卡跑不起来 32B，但厂商说他们「用 8 卡跑 671B」  这些现象背后是两件事：MoE（混合专家）改变了「参数量 ≈ 成本」的等式，量化改变了「精度 ≈ 显存」的等式。 不理解这两件事，你在做技术选型和成本核算时会一直算错。这篇文章从原理讲到工程决策，最后给一套 Java 侧的「精度档位灰度 + 质量门禁」落地代码。  一、先把成本公式写对1.1 三个不同的「参数量」这是最容易搞混的地方：    概念 含义 决定什么    总参数量（Total Params） 所有权重之和 显存占用（权重部分）   激活参数量（Active Params） 单次前向实际参与计算的参数 单 token 计算量（FLOPs）   KV Cache 推理时缓存的 K&#x2F;V 长上下文下的显存爆炸源   举例（...</div></div></div></a><a class="pagination-related" href="/2026/11/07/llm-inference-batching-speculative-decoding-deep-dive/" title="【AI 体系】推理服务批调度与投机解码深度解析：吞吐、TTFT 与加速比的真实账本"><div class="cover" style="background: var(--default-bg-color)"></div><div class="info text-center"><div class="info-1"><div class="info-item-1"><i class="far fa-calendar-alt fa-fw"></i> 2026-11-07</div><div class="info-item-2">【AI 体系】推理服务批调度与投机解码深度解析：吞吐、TTFT 与加速比的真实账本</div></div><div class="info-2"><div class="info-item-1">【AI 体系】推理服务批调度与投机解码深度解析：吞吐、TTFT 与加速比的真实账本前言：为什么同一张卡，别人吞吐是你的 5 倍自建推理服务的第一课，通常是这样的对比：  你用 HuggingFace model.generate() 起一个 HTTP 服务，单卡 A100 跑 7B 模型，每秒 8 个请求； 隔壁用 vLLM 起同一个模型，每秒 40 个请求。  硬件一样、模型一样、精度一样。差别几乎全部来自两件事：批调度（batching &#x2F; scheduling） 和 解码优化（speculative decoding）。 很多人对这两个词的理解停留在”vLLM 快””投机解码能加速 2 倍”。但真到做容量规划、SLA 设计、成本核算的时候，你需要知道：为什么快、快多少、在什么条件下不快。这篇就从推理的物理约束讲起。 一、先理解推理的两个阶段LLM 推理分两段，特性完全相反：    阶段 计算形态 瓶颈 关键指标    Prefill（预填充） 一次处理整个 prompt，矩阵乘 算力密集 TTFT（首 token 延迟）   Decode（解码） 每步生成 1 个...</div></div></div></a><a class="pagination-related" href="/2026/10/24/enterprise-knowledge-base-rag-system-design/" title="【系统设计】企业知识库问答系统架构设计：文档解析、权限隔离与引用溯源"><div class="cover" style="background: var(--default-bg-color)"></div><div class="info text-center"><div class="info-1"><div class="info-item-1"><i class="far fa-calendar-alt fa-fw"></i> 2026-10-24</div><div class="info-item-2">【系统设计】企业知识库问答系统架构设计：文档解析、权限隔离与引用溯源</div></div><div class="info-2"><div class="info-item-1">【系统设计】企业知识库问答系统架构设计：文档解析、权限隔离与引用溯源前言搭一个 RAG demo 只要两小时：pdf → 切分 → embedding → 向量库 → 拼 prompt → 调模型。但把它做成企业内部可用的知识库问答，通常要六个月。 差距不在模型，在四件事：  文档解析：企业文档是 PDF 扫描件、Word 里的合并单元格、PPT 里的图片、Confluence 导出页。解析质量直接决定上限。 权限隔离：员工 A 不能通过问答看到员工 B 的薪酬表。而向量检索天然是「按相似度返回 Top-K」——它不管你有没有权限。 引用溯源：回答必须能点回原文的具体段落，否则没人敢用（尤其在法务、财务、运维场景）。 时效性：文档更新、删除、改权限，索引必须跟上，否则就是「拿旧制度回答新问题」。  这篇文章给一套完整的架构设计，重点讲清三件事：解析链路怎么分层、权限怎么做才能不漏、引用怎么做才可信。代码用 Java（Spring Boot + Spring AI）视角。  一、先定指标，再谈架构企业知识库问答不是「好玩」，是要被考核的。上线前必须和业务方对齐这组指标：    类别...</div></div></div></a><a class="pagination-related" href="/2026/11/24/java-llm-constrained-decoding-grammar-deep-practice/" title="【Java AI】结构化约束解码深度实战：JSON Schema、Grammar 与 logits 掩码的底层原理"><div class="cover" style="background: var(--default-bg-color)"></div><div class="info text-center"><div class="info-1"><div class="info-item-1"><i class="far fa-calendar-alt fa-fw"></i> 2026-11-24</div><div class="info-item-2">【Java AI】结构化约束解码深度实战：JSON Schema、Grammar 与 logits 掩码的底层原理</div></div><div class="info-2"><div class="info-item-1">【Java AI】结构化约束解码深度实战：JSON Schema、Grammar 与 logits 掩码前言：为什么「让模型输出 JSON」永远有 1% 的失败率几乎所有 Java 团队都写过这段代码： 123String prompt = &quot;请输出 JSON，格式：&#123;\&quot;name\&quot;: \&quot;...\&quot;, \&quot;age\&quot;: 0&#125;&quot;;String raw = chatClient.prompt(prompt).call().content();Order order = objectMapper.readValue(raw, Order.class);  // 偶尔在这里炸  失败的样子很固定：模型在 JSON 前面加了一句「好的，这是结果：」、用了单引号、多了一个逗号、把数字写成 &quot;18&quot;、或者输出到一半被 max_tokens 截断。 这类问题的根源是：大模型生成的是 token 序列，它并不「知道」什么是合法 JSON。你在 prompt 里写的格式要求，只...</div></div></div></a><a class="pagination-related" href="/2026/12/09/ai-writing-platform-system-design/" title="【系统设计】AI 写作平台架构设计：长文规划、一致性维护与编辑回环"><div class="cover" style="background: var(--default-bg-color)"></div><div class="info text-center"><div class="info-1"><div class="info-item-1"><i class="far fa-calendar-alt fa-fw"></i> 2026-12-09</div><div class="info-item-2">【系统设计】AI 写作平台架构设计：长文规划、一致性维护与编辑回环</div></div><div class="info-2"><div class="info-item-1">【系统设计】AI 写作平台架构设计前言“让模型写一篇 8000 字的行业分析”——这句话听起来和”让模型回答一个问题”是同一类需求，实际上差了三个数量级。 单轮问答的失败模式是”答错”，可以容忍；长文写作的失败模式是结构崩、前后矛盾、越写越空、改一处坏三处，而且用户会真的拿去发。这决定了 AI 写作平台不能是”一个 prompt + 一个输入框”，它必须是一套带状态、带一致性约束、带编辑回环的系统。 这篇按系统设计面试的节奏走：需求 → 分层架构 → 核心难点（长文规划、一致性、编辑回环）→ 数据模型 → 成本与评测 → 故障模式。 一、需求拆解与边界先明确”写作”到底包含哪些动作：    动作 输入 输出 难点    一键成文 主题 + 要求 全文 结构、长度、稳定性   大纲生成 主题 章节树 覆盖度、层级合理   逐节扩写 大纲节点 段落 与全局一致   局部改写 选区 + 指令 新选区 不破坏上下文   续写 光标前文 后续内容 衔接、不复读   审校 全文 批注列表 事实、逻辑、风格   多语言 全文 译文 术语一致   关键边界：  不做”通用聊天”。写作是任务型的，...</div></div></div></a></div></div></div><div class="aside-content" id="aside-content"><div class="card-widget card-info text-center"><div class="avatar-img"><img src="/img/butterfly-icon.png" onerror="this.onerror=null;this.src='/img/friend_404.gif'" alt="avatar"/></div><div class="author-info-name">东哥</div><div class="author-info-description">Java、SpringBoot、后端技术分享</div><div class="site-data"><a href="/archives/"><div class="headline">文章</div><div class="length-num">1077</div></a><a href="/tags/"><div class="headline">标签</div><div class="length-num">1153</div></a><a href="/categories/"><div class="headline">分类</div><div class="length-num">261</div></a></div><a id="card-info-btn" target="_blank" rel="noopener" href="https://github.com/jiweidong"><i class="fab fa-github"></i><span>关注我</span></a><div class="card-info-social-icons"><a class="social-icon" href="https://github.com/jiweidong" target="_blank" title="GitHub"><i class="fab fa-github" style="color: #24292e;"></i></a></div></div><div class="card-widget card-announcement"><div class="item-headline"><i class="fas fa-bullhorn fa-shake"></i><span>公告</span></div><div class="announcement_content">欢迎来到我的博客！分享技术和生活。</div></div><div class="sticky_layout"><div class="card-widget" id="card-toc"><div class="item-headline"><i class="fas fa-stream"></i><span>目录</span><span class="toc-percentage"></span></div><div class="toc-content"><ol class="toc"><li class="toc-item toc-level-1"><a class="toc-link" href="#%E3%80%90AI-%E4%BD%93%E7%B3%BB%E3%80%91Prefill-Decode-%E5%88%86%E7%A6%BB%E6%B7%B1%E5%BA%A6%E8%A7%A3%E6%9E%90%EF%BC%9APD-%E5%88%86%E7%A6%BB%E3%80%81chunked-prefill-%E4%B8%8E%E6%8E%A8%E7%90%86%E6%B1%A0%E5%8C%96"><span class="toc-number">1.</span> <span class="toc-text">【AI 体系】Prefill&#x2F;Decode 分离深度解析：PD 分离、chunked prefill 与推理池化</span></a><ol class="toc-child"><li class="toc-item toc-level-2"><a class="toc-link" href="#%E5%89%8D%E8%A8%80"><span class="toc-number">1.1.</span> <span class="toc-text">前言</span></a></li><li class="toc-item toc-level-2"><a class="toc-link" href="#%E4%B8%80%E3%80%81%E4%B8%A4%E4%B8%AA%E9%98%B6%E6%AE%B5%E7%9A%84%E4%B8%8D%E5%AF%B9%E7%A7%B0%E6%80%A7"><span class="toc-number">1.2.</span> <span class="toc-text">一、两个阶段的不对称性</span></a></li><li class="toc-item toc-level-2"><a class="toc-link" href="#%E4%BA%8C%E3%80%81%E6%B7%B7%E9%83%A8%EF%BC%88co-location%EF%BC%89%E7%9A%84%E4%B8%89%E7%A7%8D%E5%B9%B2%E6%89%B0"><span class="toc-number">1.3.</span> <span class="toc-text">二、混部（co-location）的三种干扰</span></a></li><li class="toc-item toc-level-2"><a class="toc-link" href="#%E4%B8%89%E3%80%81PD-%E5%88%86%E7%A6%BB%E7%9A%84%E6%9E%B6%E6%9E%84"><span class="toc-number">1.4.</span> <span class="toc-text">三、PD 分离的架构</span></a><ol class="toc-child"><li class="toc-item toc-level-3"><a class="toc-link" href="#3-1-KV-%E4%BC%A0%E8%BE%93%E5%88%B0%E5%BA%95%E5%A4%9A%E8%B4%B5"><span class="toc-number">1.4.1.</span> <span class="toc-text">3.1 KV 传输到底多贵</span></a></li></ol></li><li class="toc-item toc-level-2"><a class="toc-link" href="#%E5%9B%9B%E3%80%81%E6%94%B6%E7%9B%8A%E4%B8%8E%E4%BB%A3%E4%BB%B7%EF%BC%9A%E4%B8%80%E5%BC%A0%E5%86%B3%E7%AD%96%E8%A1%A8"><span class="toc-number">1.5.</span> <span class="toc-text">四、收益与代价：一张决策表</span></a></li><li class="toc-item toc-level-2"><a class="toc-link" href="#%E4%BA%94%E3%80%81%E8%B7%AF%E7%94%B1%E4%B8%8E%E8%B0%83%E5%BA%A6%EF%BC%9APD-%E5%88%86%E7%A6%BB%E5%90%8E%E6%96%B0%E7%9A%84%E9%9A%BE%E7%82%B9"><span class="toc-number">1.6.</span> <span class="toc-text">五、路由与调度：PD 分离后新的难点</span></a></li><li class="toc-item toc-level-2"><a class="toc-link" href="#%E5%85%AD%E3%80%81Java-%E7%BD%91%E5%85%B3%E4%BE%A7%EF%BC%9A%E5%AE%B9%E9%87%8F%E7%AE%97%E8%B4%A6%E4%B8%8E%E5%87%86%E5%85%A5%E6%8E%A7%E5%88%B6"><span class="toc-number">1.7.</span> <span class="toc-text">六、Java 网关侧：容量算账与准入控制</span></a></li><li class="toc-item toc-level-2"><a class="toc-link" href="#%E4%B8%83%E3%80%81%E7%94%9F%E4%BA%A7%E5%9D%91"><span class="toc-number">1.8.</span> <span class="toc-text">七、生产坑</span></a></li><li class="toc-item toc-level-2"><a class="toc-link" href="#%E5%85%AB%E3%80%81%E9%9D%A2%E8%AF%95%E8%BF%BD%E9%97%AE"><span class="toc-number">1.9.</span> <span class="toc-text">八、面试追问</span></a></li><li class="toc-item toc-level-2"><a class="toc-link" href="#%E4%B9%9D%E3%80%81%E6%80%BB%E7%BB%93"><span class="toc-number">1.10.</span> <span class="toc-text">九、总结</span></a></li></ol></li></ol></div></div><div class="card-widget card-recent-post"><div class="item-headline"><i class="fas fa-history"></i><span>最新文章</span></div><div class="aside-list"><div class="aside-list-item no-cover"><div class="content"><a class="title" href="/2026/12/15/java-agent-failure-postmortem-knowledge-writeback-deep-practice/" title="【Java AI】Agent 失败复盘与知识沉淀深度实战：从失败轨迹到可复用经验卡">【Java AI】Agent 失败复盘与知识沉淀深度实战：从失败轨迹到可复用经验卡</a><time datetime="2026-12-15T00:00:00.000Z" title="发表于 2026-12-15 08:00:00">2026-12-15</time></div></div><div class="aside-list-item no-cover"><div class="content"><a class="title" href="/2026/12/15/java-webassembly-chicory-graalwasm-deep-practice/" title="【Java 前沿】JVM 上跑 WebAssembly 深度实战：Chicory、GraalWasm 与沙箱插件落地">【Java 前沿】JVM 上跑 WebAssembly 深度实战：Chicory、GraalWasm 与沙箱插件落地</a><time datetime="2026-12-15T00:00:00.000Z" title="发表于 2026-12-15 08:00:00">2026-12-15</time></div></div><div class="aside-list-item no-cover"><div class="content"><a class="title" href="/2026/12/15/jvm-codecache-sweeper-nmethod-reclaim-deep-dive/" title="【JVM 底层】CodeCache 回收机制深度解析：Sweeper、nmethod 状态机与分段缓存碎片">【JVM 底层】CodeCache 回收机制深度解析：Sweeper、nmethod 状态机与分段缓存碎片</a><time datetime="2026-12-15T00:00:00.000Z" title="发表于 2026-12-15 08:00:00">2026-12-15</time></div></div><div class="aside-list-item no-cover"><div class="content"><a class="title" href="/2026/12/15/llm-inference-prefill-decode-disaggregation-deep-dive/" title="【AI 体系】Prefill/Decode 分离深度解析：PD 分离、chunked prefill 与推理池化">【AI 体系】Prefill/Decode 分离深度解析：PD 分离、chunked prefill 与推理池化</a><time datetime="2026-12-15T00:00:00.000Z" title="发表于 2026-12-15 08:00:00">2026-12-15</time></div></div><div class="aside-list-item no-cover"><div class="content"><a class="title" href="/2026/12/15/mysql-connection-memory-limit-per-thread-governance-deep-dive/" title="【MySQL 治理】单连接资源上限深度解析：connection_memory_limit、max_execution_time 与资源组">【MySQL 治理】单连接资源上限深度解析：connection_memory_limit、max_execution_time 与资源组</a><time datetime="2026-12-15T00:00:00.000Z" title="发表于 2026-12-15 08:00:00">2026-12-15</time></div></div></div></div></div></div></main><footer id="footer"><div class="footer-other"><div class="footer-copyright"><span class="copyright">&copy;&nbsp;2025 - 2026 By 东哥</span></div><div class="footer_custom_text"><div style="line-height: 1.8;">
+  <span>❤️ 分享Java、SpringBoot、后端技术</span><br>
+  <span><a href="https://github.com/jiweidong/" target="_blank" rel="noopener">京ICP备2026000001号</a></span><br>
+  <span><a href="https://github.com/jiweidong" target="_blank" rel="noopener">GitHub</a> | 
+  <a href="/sitemap.xml" target="_blank">站点地图</a></span>
+</div>
+</div></div></footer></div><div id="rightside"><div id="rightside-config-hide"><button id="readmode" type="button" title="阅读模式"><i class="fas fa-book-open"></i></button><button id="darkmode" type="button" title="日间和夜间模式切换"><i class="fas fa-adjust"></i></button><button id="hide-aside-btn" type="button" title="单栏和双栏切换"><i class="fas fa-arrows-alt-h"></i></button></div><div id="rightside-config-show"><button id="rightside-config" type="button" title="设置"><i class="fas fa-cog fa-spin"></i></button><button class="close" id="mobile-toc-button" type="button" title="目录"><i class="fas fa-list-ul"></i></button><button id="go-up" type="button" title="回到顶部"><span class="scroll-percent"></span><i class="fas fa-arrow-up"></i></button></div></div><div><script src="/js/utils.js?v=5.6.1"></script><script src="/js/main.js?v=5.6.1"></script><div class="js-pjax"></div><script async data-pjax src="//busuanzi.ibruce.info/busuanzi/2.3/busuanzi.pure.mini.js"></script></div></body></html>

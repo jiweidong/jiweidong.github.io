@@ -1,0 +1,419 @@
+<!DOCTYPE html><html lang="zh-CN" data-theme="light"><head><meta charset="UTF-8"><meta http-equiv="X-UA-Compatible" content="IE=edge"><meta name="viewport" content="width=device-width, initial-scale=1.0,viewport-fit=cover"><title>【JVM 底层】CodeCache 回收机制深度解析：Sweeper、nmethod 状态机与分段缓存碎片 | 东哥的技术博客</title><meta name="author" content="东哥"><meta name="copyright" content="东哥"><meta name="format-detection" content="telephone=no"><meta name="theme-color" content="#ffffff"><meta name="description" content="【JVM 底层】CodeCache 回收机制深度解析：Sweeper、nmethod 状态机与分段缓存碎片前言CodeCache is full. Compiler has been disabled 这句话，很多同学只在面试八股里见过，真在生产日志里看到时往往第一反应是「加机器」。但实际上 CodeCache 满的后半段故事更值得搞清楚：满了以后 JVM 会先试着回收，回收不动才会禁用编译器；而">
+<meta property="og:type" content="article">
+<meta property="og:title" content="【JVM 底层】CodeCache 回收机制深度解析：Sweeper、nmethod 状态机与分段缓存碎片">
+<meta property="og:url" content="https://jiweidong.github.io/2026/12/15/jvm-codecache-sweeper-nmethod-reclaim-deep-dive/index.html">
+<meta property="og:site_name" content="东哥的技术博客">
+<meta property="og:description" content="【JVM 底层】CodeCache 回收机制深度解析：Sweeper、nmethod 状态机与分段缓存碎片前言CodeCache is full. Compiler has been disabled 这句话，很多同学只在面试八股里见过，真在生产日志里看到时往往第一反应是「加机器」。但实际上 CodeCache 满的后半段故事更值得搞清楚：满了以后 JVM 会先试着回收，回收不动才会禁用编译器；而">
+<meta property="og:locale" content="zh_CN">
+<meta property="og:image" content="https://jiweidong.github.io/img/butterfly-icon.png">
+<meta property="article:published_time" content="2026-12-15T00:00:00.000Z">
+<meta property="article:modified_time" content="2026-12-15T00:03:14.706Z">
+<meta property="article:author" content="东哥">
+<meta property="article:tag" content="CodeCache">
+<meta property="article:tag" content="JIT">
+<meta property="article:tag" content="JVM">
+<meta property="article:tag" content="Java">
+<meta property="article:tag" content="性能调优">
+<meta name="twitter:card" content="summary">
+<meta name="twitter:image" content="https://jiweidong.github.io/img/butterfly-icon.png"><script type="application/ld+json">{
+  "@context": "https://schema.org",
+  "@type": "BlogPosting",
+  "headline": "【JVM 底层】CodeCache 回收机制深度解析：Sweeper、nmethod 状态机与分段缓存碎片",
+  "url": "https://jiweidong.github.io/2026/12/15/jvm-codecache-sweeper-nmethod-reclaim-deep-dive/",
+  "image": "https://jiweidong.github.io/img/butterfly-icon.png",
+  "datePublished": "2026-12-15T00:00:00.000Z",
+  "dateModified": "2026-12-15T00:03:14.706Z",
+  "author": [
+    {
+      "@type": "Person",
+      "name": "东哥",
+      "url": "https://jiweidong.github.io"
+    }
+  ]
+}</script><link rel="shortcut icon" href="/img/favicon.png"><link rel="canonical" href="https://jiweidong.github.io/2026/12/15/jvm-codecache-sweeper-nmethod-reclaim-deep-dive/index.html"><link rel="preconnect" href="//cdn.jsdelivr.net"/><link rel="preconnect" href="//busuanzi.ibruce.info"/><link rel="stylesheet" href="/css/index.css?v=5.6.1"><link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/@fortawesome/fontawesome-free@7.3.1/css/all.min.css"><script>
+    (() => {
+      
+    const saveToLocal = {
+      set: (key, value, ttl) => {
+        const data = { value }
+
+        if (ttl != null) {
+          data.expiry = Date.now() + ttl * 86400000
+        }
+
+        localStorage.setItem(key, JSON.stringify(data))
+      },
+      get: key => {
+        const itemStr = localStorage.getItem(key)
+        if (!itemStr) return
+
+        try {
+          const data = JSON.parse(itemStr)
+
+          if (data.expiry && Date.now() > data.expiry) {
+            localStorage.removeItem(key)
+            return
+          }
+
+          return data.value
+        } catch {
+          localStorage.removeItem(key)
+        }
+      }
+    }
+
+    const scriptCache = new Map()
+    const cssCache = new Map()
+    window.btf = {
+      saveToLocal,
+      getScript: (url, attr = {}) => {
+        if (scriptCache.has(url)) {
+          return scriptCache.get(url)
+        }
+
+        const promise = new Promise((resolve, reject) => {
+          const script = document.createElement('script')
+
+          script.src = url
+          script.async = true
+
+          for (const key in attr) {
+            script.setAttribute(key, attr[key])
+          }
+
+          script.onload = resolve
+          script.onerror = reject
+
+          document.head.appendChild(script)
+        })
+
+        scriptCache.set(url, promise)
+
+        return promise
+      },
+      getCSS: (url, id) => {
+        if (cssCache.has(url)) {
+          return cssCache.get(url)
+        }
+
+        const promise = new Promise((resolve, reject) => {
+          const link = document.createElement('link')
+
+          link.rel = 'stylesheet'
+          link.href = url
+
+          if (id) {
+            link.id = id
+          }
+
+          link.onload = resolve
+          link.onerror = reject
+
+          document.head.appendChild(link)
+        })
+
+        cssCache.set(url, promise)
+
+        return promise
+      },
+      addGlobalFn: (key, fn, name = false, parent = window) => {
+        if (!false && key.startsWith('pjax')) return
+        const globalFn = parent.globalFn || {}
+        globalFn[key] = globalFn[key] || {}
+        globalFn[key][name || Object.keys(globalFn[key]).length] = fn
+        parent.globalFn = globalFn
+      }
+    }
+  
+      
+      const metaThemeColor = document.querySelector('meta[name="theme-color"]')
+      const activateDarkMode = () => {
+        document.documentElement.dataset.theme = 'dark'
+        if (metaThemeColor !== null) {
+          metaThemeColor.setAttribute('content', '#0d0d0d')
+        }
+      }
+      const activateLightMode = () => {
+        document.documentElement.dataset.theme = 'light'
+        if (metaThemeColor !== null) {
+          metaThemeColor.setAttribute('content', '#ffffff')
+        }
+      }
+
+      btf.activateDarkMode = activateDarkMode
+      btf.activateLightMode = activateLightMode
+
+      const theme = saveToLocal.get('theme')
+    
+          theme === 'dark' ? activateDarkMode() : theme === 'light' ? activateLightMode() : null
+        
+      
+      const asideStatus = saveToLocal.get('aside-status')
+      if (asideStatus !== undefined) {
+        document.documentElement.classList.toggle('hide-aside', asideStatus === 'hide')
+      }
+    
+      
+    const detectApple = () => {
+      if (/iPad|iPhone|iPod|Macintosh/.test(navigator.userAgent)) {
+        document.documentElement.classList.add('apple')
+      }
+    }
+    detectApple()
+  
+    })()
+  </script><script>const GLOBAL_CONFIG = {
+  root: '/',
+  algolia: undefined,
+  localSearch: undefined,
+  translate: undefined,
+  highlight: {"plugin":"highlight.js","highlightCopy":true,"highlightLang":true,"highlightHeightLimit":false,"highlightFullpage":false,"highlightMacStyle":false},
+  copy: {
+    success: '复制成功',
+    error: '复制失败',
+    noSupport: '浏览器不支持'
+  },
+  relativeDate: {
+    homepage: false,
+    post: false
+  },
+  runtime: '',
+  dateSuffix: {
+    just: '刚刚',
+    min: '分钟前',
+    hour: '小时前',
+    day: '天前',
+    month: '个月前'
+  },
+  copyright: undefined,
+  lightbox: 'null',
+  Snackbar: undefined,
+  infinitegrid: {
+    js: 'https://cdn.jsdelivr.net/npm/@egjs/infinitegrid@4.13.0/dist/infinitegrid.min.js',
+    buttonText: '加载更多'
+  },
+  isPhotoFigcaption: false,
+  islazyloadPlugin: false,
+  isAnchor: false,
+  percent: {
+    toc: true,
+    rightside: false,
+  },
+  autoDarkmode: false
+}</script><script id="config-diff">var GLOBAL_CONFIG_SITE = {
+  title: '【JVM 底层】CodeCache 回收机制深度解析：Sweeper、nmethod 状态机与分段缓存碎片',
+  isHighlightShrink: false,
+  isToc: true,
+  pageType: 'post'
+}</script><link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/font-awesome/6.0.0-beta3/css/all.min.css"><meta name="generator" content="Hexo 8.1.2"></head><body><div id="sidebar"><div id="menu-mask"></div><div id="sidebar-menus"><div class="avatar-img text-center"><img src="/img/butterfly-icon.png" onerror="this.onerror=null;this.src='/img/friend_404.gif'" alt="avatar"/></div><div class="site-data text-center"><a href="/archives/"><div class="headline">文章</div><div class="length-num">1077</div></a><a href="/tags/"><div class="headline">标签</div><div class="length-num">1153</div></a><a href="/categories/"><div class="headline">分类</div><div class="length-num">261</div></a></div><div class="menus_items"><div class="menus_item"><a class="site-page" href="/"><i class="fa-fw fas fa-home"></i><span> 首页</span></a></div><div class="menus_item"><a class="site-page" href="/archives/"><i class="fa-fw fas fa-archive"></i><span> 归档</span></a></div><div class="menus_item"><a class="site-page" href="/categories/"><i class="fa-fw fas fa-folder-open"></i><span> 分类</span></a></div><div class="menus_item"><a class="site-page" href="/tags/"><i class="fa-fw fas fa-tags"></i><span> 标签</span></a></div><div class="menus_item"><a class="site-page" href="/about/"><i class="fa-fw fas fa-heart"></i><span> 关于</span></a></div></div></div></div><div class="post" id="body-wrap"><header class="post-bg" id="page-header"><nav id="nav"><span id="blog-info"><a class="nav-site-title" href="/"><span class="site-name">东哥的技术博客</span></a><a class="nav-page-title" href="/"><span class="site-name">【JVM 底层】CodeCache 回收机制深度解析：Sweeper、nmethod 状态机与分段缓存碎片</span><span class="site-name"><i class="fa-solid fa-circle-arrow-left"></i><span>  返回首页</span></span></a></span><div id="menus"><div class="menus_items"><div class="menus_item"><a class="site-page" href="/"><i class="fa-fw fas fa-home"></i><span> 首页</span></a></div><div class="menus_item"><a class="site-page" href="/archives/"><i class="fa-fw fas fa-archive"></i><span> 归档</span></a></div><div class="menus_item"><a class="site-page" href="/categories/"><i class="fa-fw fas fa-folder-open"></i><span> 分类</span></a></div><div class="menus_item"><a class="site-page" href="/tags/"><i class="fa-fw fas fa-tags"></i><span> 标签</span></a></div><div class="menus_item"><a class="site-page" href="/about/"><i class="fa-fw fas fa-heart"></i><span> 关于</span></a></div></div><div id="toggle-menu"><span class="site-page"><i class="fas fa-bars fa-fw"></i></span></div></div></nav><div id="post-info"><h1 class="post-title">【JVM 底层】CodeCache 回收机制深度解析：Sweeper、nmethod 状态机与分段缓存碎片</h1><div id="post-meta"><div class="meta-firstline"><span class="post-meta-date"><i class="far fa-calendar-alt fa-fw post-meta-icon"></i><span class="post-meta-label">发表于</span><time class="post-meta-date-created" datetime="2026-12-15T00:00:00.000Z" title="发表于 2026-12-15 08:00:00">2026-12-15</time><span class="post-meta-separator">|</span><i class="fas fa-history fa-fw post-meta-icon"></i><span class="post-meta-label">更新于</span><time class="post-meta-date-updated" datetime="2026-12-15T00:03:14.706Z" title="更新于 2026-12-15 08:03:14">2026-12-15</time></span><span class="post-meta-categories"><span class="post-meta-separator">|</span><i class="fas fa-inbox fa-fw post-meta-icon"></i><a class="post-meta-categories" href="/categories/JVM/">JVM</a></span></div><div class="meta-secondline"><span class="post-meta-separator">|</span><span class="post-meta-pv-cv" id="" data-flag-title=""><i class="far fa-eye fa-fw post-meta-icon"></i><span class="post-meta-label">浏览量:</span><span id="busuanzi_value_page_pv"><i class="fa-solid fa-spinner fa-spin"></i></span></span></div></div></div></header><main class="layout" id="content-inner"><div id="post"><article class="container post-content" id="article-container"><h1 id="【JVM-底层】CodeCache-回收机制深度解析：Sweeper、nmethod-状态机与分段缓存碎片"><a href="#【JVM-底层】CodeCache-回收机制深度解析：Sweeper、nmethod-状态机与分段缓存碎片" class="headerlink" title="【JVM 底层】CodeCache 回收机制深度解析：Sweeper、nmethod 状态机与分段缓存碎片"></a>【JVM 底层】CodeCache 回收机制深度解析：Sweeper、nmethod 状态机与分段缓存碎片</h1><h2 id="前言"><a href="#前言" class="headerlink" title="前言"></a>前言</h2><p><code>CodeCache is full. Compiler has been disabled</code> 这句话，很多同学只在面试八股里见过，真在生产日志里看到时往往第一反应是「加机器」。但实际上 CodeCache 满的后半段故事更值得搞清楚：<strong>满了以后 JVM 会先试着回收，回收不动才会禁用编译器</strong>；而「回收不动」的原因，八成不是容量不够，而是<strong>碎片</strong>和<strong>僵尸 nmethod 释放不掉</strong>。</p>
+<p>CodeCache 的基础结构（三段式 CodeHeap、分层编译、<code>ReservedCodeCacheSize</code>）在《JVM 实战】Code Cache 代码缓存深度解析》里已经讲过，这篇不重复，专门讲<strong>回收</strong>：nmethod 的生命周期、Sweeper 线程什么时候干活、为什么 <code>compilation: enabled</code> 却再也编译不出新方法、以及怎么观测。</p>
+<h2 id="一、先纠正一个直觉：nmethod-不是「编译完就一直躺着」"><a href="#一、先纠正一个直觉：nmethod-不是「编译完就一直躺着」" class="headerlink" title="一、先纠正一个直觉：nmethod 不是「编译完就一直躺着」"></a>一、先纠正一个直觉：nmethod 不是「编译完就一直躺着」</h2><p>nmethod 是 HotSpot 里对「一块已编译代码 + 元数据」的封装。它的状态机大致是：</p>
+<table>
+<thead>
+<tr>
+<th>状态</th>
+<th>含义</th>
+<th>还能进入新调用吗</th>
+<th>内存能回收吗</th>
+</tr>
+</thead>
+<tbody><tr>
+<td><code>not_installed</code></td>
+<td>刚生成，还没挂进方法表</td>
+<td>否</td>
+<td>可以</td>
+</tr>
+<tr>
+<td><code>in_use</code></td>
+<td>正常服役</td>
+<td>能</td>
+<td>不能</td>
+</tr>
+<tr>
+<td><code>not_entrant</code></td>
+<td>已被反优化（made not entrant）</td>
+<td><strong>不能</strong></td>
+<td>不能，栈上可能还有帧</td>
+</tr>
+<tr>
+<td><code>zombie</code></td>
+<td>栈上已无帧、无 oop 引用</td>
+<td>否</td>
+<td><strong>可以</strong>，等 Sweeper 处理</td>
+</tr>
+<tr>
+<td><code>unloaded</code></td>
+<td>已释放</td>
+<td>否</td>
+<td>已回收</td>
+</tr>
+</tbody></table>
+<p>关键在于 <code>in_use → not_entrant</code> 这一步。触发它的情况不止「热点代码被反优化」一种：</p>
+<ul>
+<li>类卸载（ClassUnloading）：持有该类元数据的 nmethod 必须失效；</li>
+<li>依赖假设被打破（比如某个 <code>final</code> 方法被重定义、某个接口多了一个实现导致 CHA&#x2F;<code>inline_cache</code> 失效）；</li>
+<li>分层编译升级：C1 版本被 C2 版本取代，老的 C1 nmethod 变成 not_entrant；</li>
+<li>显式 <code>CompileCommand</code> 排除、JIT 编译策略变化。</li>
+</ul>
+<p>用 <code>-XX:+PrintCompilation</code> 就能看到这类日志：</p>
+<figure class="highlight text"><table><tr><td class="gutter"><pre><span class="line">1</span><br><span class="line">2</span><br></pre></td><td class="code"><pre><span class="line">2841 1287       4       java.util.HashMap::get (145 bytes)   made not entrant</span><br><span class="line">2841 1290       3       com.demo.OrderService::calc (231 bytes)   made zombie</span><br></pre></td></tr></table></figure>
+
+<p><code>synchronization</code>：<strong>made not entrant 不等于可以回收</strong>。它可能正被几十个线程停在栈上执行，线程返回地址指向这块代码，栈帧里还有指向堆对象的 oop。GC 必须能扫到这些 oop，所以这块代码必须留着。</p>
+<h2 id="二、真正干活的是谁：Sweeper-与-GC-的分工"><a href="#二、真正干活的是谁：Sweeper-与-GC-的分工" class="headerlink" title="二、真正干活的是谁：Sweeper 与 GC 的分工"></a>二、真正干活的是谁：Sweeper 与 GC 的分工</h2><p>回收分两步，两步的责任方不同：</p>
+<ol>
+<li><strong>判定可以死</strong>：nmethod 变成 <code>not_entrant</code>（deopt 时打标），随后当所有栈帧退出，在某个 safepoint 上确认没有任何线程执行它、也没有 oop 引用，它变成 <code>zombie</code>。</li>
+<li><strong>真正把内存还回 CodeHeap</strong>：由 <code>CodeCacheSweeperThread</code>（JVM 内部的并发线程）在 GC 周期中扫描并释放 zombie nmethod。</li>
+</ol>
+<p>这解释了两个常见现象。</p>
+<p><strong>现象 1：看到很多 “made not entrant” 但 CodeCache 占用不降。</strong><br>因为转化成 zombie 需要等到「没有任何线程还在这个方法里」。如果某个方法被卡在慢 IO 上，或者有长事务的线程停在它的栈帧里，就会一直挂着。这类残留会让 <code>profiled nmethods</code> &#x2F; <code>non-profiled nmethods</code> 空间长期不降。</p>
+<p><strong>现象 2：MethodHandle &#x2F; Lambda 用得多的服务，CodeCache 特别容易满。</strong><br>每个 <code>LambdaMetafactory</code> 生成的隐藏类、每个绑定后的 MethodHandle 适配器，都可能激发独立编译，产生大量小 nmethod。它们单个不大，但数量多，且高度分散，最容易把空闲空间切碎。</p>
+<p>Sweeper 不是随时能跑：它依赖 GC 和 safepoint。<strong>如果 GC 长时间不发生（ZGC 尤其明显，因为 ZGC 大部分工作并发、暂停极少），zombie 的回收也会被推迟</strong>。这是很多人用 ZGC 之后 CodeCache 反而更容易报满的原因之一。</p>
+<h2 id="三、满了以后：UseCodeCacheFlushing-到底做了什么"><a href="#三、满了以后：UseCodeCacheFlushing-到底做了什么" class="headerlink" title="三、满了以后：UseCodeCacheFlushing 到底做了什么"></a>三、满了以后：UseCodeCacheFlushing 到底做了什么</h2><p>JVM 发现「空闲空间低于 <code>CodeCacheMinimumFreeSpace</code>（默认 500KB 量级）」时，会按下面的顺序处理：</p>
+<ol>
+<li>触发一次清理：把冷门的 <code>not_entrant</code> nmethod 尽早标记、让 Sweeper 释放；</li>
+<li>如果腾挪之后仍然放不下，打印 <code>CodeCache is full. Compiler has been disabled.</code>（分段模式下会是 <code>CodeHeap &#39;profiled nmethods&#39; is full...</code>）；</li>
+<li>之后所有编译请求被拒绝，新热点只能解释执行，直到有足够空间被归还；</li>
+<li>进程继续活着 —— <strong>这就是最坑的地方：服务不挂、不报错、只是慢慢变慢</strong>。</li>
+</ol>
+<p>对应开关：</p>
+<table>
+<thead>
+<tr>
+<th>参数</th>
+<th>默认</th>
+<th>作用</th>
+</tr>
+</thead>
+<tbody><tr>
+<td><code>-XX:+UseCodeCacheFlushing</code></td>
+<td>true（JDK 8+）</td>
+<td>允许在满的时候 flush 冷 nmethod，而不是直接禁用</td>
+</tr>
+<tr>
+<td><code>-XX:CodeCacheMinimumFreeSpace</code></td>
+<td>500KB 量级</td>
+<td>剩余空间低于它就认为「放不下新代码」</td>
+</tr>
+<tr>
+<td><code>-XX:ReservedCodeCacheSize</code></td>
+<td>240MB</td>
+<td>三段 CodeHeap 的总预留</td>
+</tr>
+<tr>
+<td><code>-XX:+SegmentedCodeCache</code></td>
+<td>240MB 及以上、分层编译开启时默认 true</td>
+<td>分成 non-nmethods &#x2F; profiled &#x2F; non-profiled</td>
+</tr>
+<tr>
+<td><code>-XX:+PrintCodeCache</code></td>
+<td>false</td>
+<td>JVM 退出时打印汇总</td>
+</tr>
+</tbody></table>
+<p>注意 <code>-XX:+PrintCodeCache</code> <strong>只在退出时打印</strong>，线上想实时看只能用 <code>jcmd</code>：</p>
+<figure class="highlight bash"><table><tr><td class="gutter"><pre><span class="line">1</span><br><span class="line">2</span><br><span class="line">3</span><br><span class="line">4</span><br><span class="line">5</span><br><span class="line">6</span><br><span class="line">7</span><br><span class="line">8</span><br></pre></td><td class="code"><pre><span class="line"><span class="comment"># 三段堆的 used/committed/reserved</span></span><br><span class="line">jcmd &lt;pid&gt; Compiler.code_heap_memory_usage</span><br><span class="line"></span><br><span class="line"><span class="comment"># 列出缓存里的 nmethod（输出可能很大，常用 head/tail 或用 grep 看某个方法）</span></span><br><span class="line">jcmd &lt;pid&gt; Compiler.codecache | <span class="built_in">head</span> -50</span><br><span class="line"></span><br><span class="line"><span class="comment"># Native Memory Tracking 里的 Code 分类</span></span><br><span class="line">jcmd &lt;pid&gt; VM.native_memory summary | grep -A2 <span class="string">&quot;Code&quot;</span></span><br></pre></td></tr></table></figure>
+
+<p><code>Compiler.code_heap_memory_usage</code> 的输出才是分段视角：</p>
+<figure class="highlight text"><table><tr><td class="gutter"><pre><span class="line">1</span><br><span class="line">2</span><br><span class="line">3</span><br></pre></td><td class="code"><pre><span class="line">CodeHeap &#x27;non-nmethods&#x27;          used 1629K, committed 1920K, reserved 5056K</span><br><span class="line">CodeHeap &#x27;profiled nmethods&#x27;     used 14318K, committed 15872K, reserved 122880K</span><br><span class="line">CodeHeap &#x27;non-profiled nmethods&#x27; used 110754K, committed 112384K, reserved 122880K</span><br></pre></td></tr></table></figure>
+
+<p><strong>看到 <code>non-profiled</code> 满了而 <code>profiled</code> 还很空，就是典型的分段墙</strong>：三段之间不能互相借空间，<code>-Xmx</code> 加多少都没用。</p>
+<h2 id="四、为什么「总量够、就是编不进去」：三种碎片"><a href="#四、为什么「总量够、就是编不进去」：三种碎片" class="headerlink" title="四、为什么「总量够、就是编不进去」：三种碎片"></a>四、为什么「总量够、就是编不进去」：三种碎片</h2><ol>
+<li><strong>分段墙</strong>：C2 产物只能进 <code>non-profiled</code>，那一段满了就是满了。</li>
+<li><strong>外部碎片</strong>：CodeHeap 按块分配，要求连续空间。几十个中等方法交错装卸之后，空闲块全是 8KB、16KB 的小洞，而新编译的大方法要 200KB 连续块，于是「还剩 30MB 却分配失败」。</li>
+<li><strong>僵尸堆积</strong>：deopt 很多但线程一直不从栈帧退出，zombie 只增不减。</li>
+</ol>
+<p>外部碎片在 <code>-XX:+SegmentedCodeCache</code> 下更容易观察：<code>jcmd</code> 显示 committed 长期贴着 reserved，used 却上不去。</p>
+<h2 id="五、观测的四个层面"><a href="#五、观测的四个层面" class="headerlink" title="五、观测的四个层面"></a>五、观测的四个层面</h2><table>
+<thead>
+<tr>
+<th>层面</th>
+<th>手段</th>
+<th>看什么</th>
+</tr>
+</thead>
+<tbody><tr>
+<td>总量&#x2F;分段</td>
+<td><code>jcmd Compiler.code_heap_memory_usage</code></td>
+<td>哪一段先满</td>
+</tr>
+<tr>
+<td>事件流</td>
+<td><code>-XX:+PrintCompilation</code>、JFR <code>jdk.Compilation</code> &#x2F; <code>jdk.Deoptimization</code></td>
+<td>deopt 是否异常多、是否有 “made not entrant” 风暴</td>
+</tr>
+<tr>
+<td>JVM 汇总</td>
+<td><code>-Xlog:codecache</code>（统一日志）、<code>-XX:+PrintCodeCache</code>（退出时）</td>
+<td>退出前 snapshot、<code>compilation: enabled/disabled</code></td>
+</tr>
+<tr>
+<td>内存归属</td>
+<td>NMT <code>Code</code> 分类、<code>pmap</code></td>
+<td>CodeCache 与 Metaspace、线程栈的份额划分</td>
+</tr>
+</tbody></table>
+<p>JFR 里还有 <code>jdk.CodeCacheStatistics</code> 一类事件（不同 JDK 版本的事件集合有差异，落地前用 <code>jfr summary</code> 确认），适合做周期采样上报。</p>
+<p>顺带说一个坑：<strong>通过 MXBean 看 <code>Code Cache</code> MemoryPool 只能得到总和</strong>。</p>
+<figure class="highlight java"><table><tr><td class="gutter"><pre><span class="line">1</span><br><span class="line">2</span><br><span class="line">3</span><br><span class="line">4</span><br><span class="line">5</span><br></pre></td><td class="code"><pre><span class="line"><span class="type">MemoryPoolMXBean</span> <span class="variable">pool</span> <span class="operator">=</span> ManagementFactory.getMemoryPoolMXBeans().stream()</span><br><span class="line">        .filter(p -&gt; p.getName().equals(<span class="string">&quot;Code Cache&quot;</span>))</span><br><span class="line">        .findFirst().orElseThrow();</span><br><span class="line">System.out.printf(<span class="string">&quot;used=%dMB max=%dMB%n&quot;</span>,</span><br><span class="line">        pool.getUsage().getUsed() &gt;&gt; <span class="number">20</span>, pool.getUsage().getMax() &gt;&gt; <span class="number">20</span>);</span><br></pre></td></tr></table></figure>
+
+<p>总分还有 20MB 就去告警，但实际 <code>non-profiled</code> 已经满了 —— 告警永远发不出来。<strong>分段视角只能用 jcmd 或 JFR</strong>，这是很多监控体系漏掉 CodeCache 的原因。</p>
+<h2 id="六、生产治理模板：从「加缓存」到「减生成」"><a href="#六、生产治理模板：从「加缓存」到「减生成」" class="headerlink" title="六、生产治理模板：从「加缓存」到「减生成」"></a>六、生产治理模板：从「加缓存」到「减生成」</h2><h3 id="6-1-先定容量"><a href="#6-1-先定容量" class="headerlink" title="6.1 先定容量"></a>6.1 先定容量</h3><table>
+<thead>
+<tr>
+<th>服务画像</th>
+<th>ReservedCodeCacheSize 建议</th>
+</tr>
+</thead>
+<tbody><tr>
+<td>简单 CRUD、无动态类</td>
+<td>默认 240MB 通常够</td>
+</tr>
+<tr>
+<td>大量 AOP&#x2F;CGLIB&#x2F;ByteBuddy、JSON 反射、脚本引擎</td>
+<td>512MB 起，并显式 <code>-XX:+SegmentedCodeCache</code></td>
+</tr>
+<tr>
+<td>金融&#x2F;规则引擎，运行期加载大量动态类</td>
+<td>512MB~1GB，配合类卸载验证</td>
+</tr>
+<tr>
+<td>CI 短期任务、跑几分钟就退</td>
+<td>不必调，反而应 <code>-XX:TieredStopAtLevel=1</code> 降低编译开销</td>
+</tr>
+</tbody></table>
+<p>显式写清楚分段，避免不同 JDK 小版本默认值差异导致行为漂移：</p>
+<figure class="highlight bash"><table><tr><td class="gutter"><pre><span class="line">1</span><br><span class="line">2</span><br><span class="line">3</span><br><span class="line">4</span><br></pre></td><td class="code"><pre><span class="line">-XX:ReservedCodeCacheSize=512m</span><br><span class="line">-XX:+SegmentedCodeCache</span><br><span class="line">-XX:+UseCodeCacheFlushing</span><br><span class="line">-Xlog:codecache=info</span><br></pre></td></tr></table></figure>
+
+<h3 id="6-2-再压-deopt-与动态生成"><a href="#6-2-再压-deopt-与动态生成" class="headerlink" title="6.2 再压 deopt 与动态生成"></a>6.2 再压 deopt 与动态生成</h3><p>CodeCache 问题的根因往往不在 JVM，而在「一秒钟生成几百个类」的代码：</p>
+<ul>
+<li>反射 <code>Method.invoke</code> 高频调用 → 生成 <code>GeneratedMethodAccessor</code>，改成 <code>MethodHandle</code>&#x2F;<code>VarHandle</code> 或缓存 <code>Method</code> 并预热；</li>
+<li>每次请求都 <code>Proxy.newProxyInstance</code> 或 <code>CGLIB Enhancer</code> → 缓存代理类，别每次新建；</li>
+<li>表达式引擎（SpEL&#x2F;OGNL&#x2F;Groovy）、模板引擎在热路径上反复 parse → 缓存编译结果；</li>
+<li>单测&#x2F;压测里疯狂 reload 类 → 检查自定义 ClassLoader 是否泄漏。</li>
+</ul>
+<p>排查「谁在制造 nmethod」：</p>
+<figure class="highlight bash"><table><tr><td class="gutter"><pre><span class="line">1</span><br></pre></td><td class="code"><pre><span class="line">jcmd &lt;pid&gt; Compiler.codecache | awk <span class="string">&#x27;&#123;print $NF&#125;&#x27;</span> | <span class="built_in">sort</span> | <span class="built_in">uniq</span> -c | <span class="built_in">sort</span> -rn | <span class="built_in">head</span></span><br></pre></td></tr></table></figure>
+
+<p>或者打开 <code>-XX:+PrintCompilation</code> 采 30 秒，统计 <code>made not entrant</code> 与 <code>made zombie</code> 的条数。正常业务服务这两个数字是稀疏的；如果每秒几十上百条，先修 deopt 而不是调大 CodeCache。</p>
+<h3 id="6-3-最后才是告警"><a href="#6-3-最后才是告警" class="headerlink" title="6.3 最后才是告警"></a>6.3 最后才是告警</h3><figure class="highlight bash"><table><tr><td class="gutter"><pre><span class="line">1</span><br><span class="line">2</span><br><span class="line">3</span><br><span class="line">4</span><br><span class="line">5</span><br></pre></td><td class="code"><pre><span class="line"><span class="comment"># 简单可用：分段 used/reserved 都超过 85% 就告警</span></span><br><span class="line">jcmd $$ Compiler.code_heap_memory_usage | awk <span class="string">&#x27;/CodeHeap/ &#123;</span></span><br><span class="line"><span class="string">    for (i=1;i&lt;=NF;i++) if ($i ~ /used/) used=$i;</span></span><br><span class="line"><span class="string">    print</span></span><br><span class="line"><span class="string">&#125;&#x27;</span></span><br></pre></td></tr></table></figure>
+
+<p>生产里更稳的做法是让 JFR 周期快照落到监控，按 <code>non-profiled</code> 的 used&#x2F;reserved 设 85% 预警、95% 严重，并同时看 <code>compilation: disabled</code> 的日志关键字。<strong>只加容量不设监控，等于把炸弹留给下一个大促。</strong></p>
+<h2 id="七、面试追问"><a href="#七、面试追问" class="headerlink" title="七、面试追问"></a>七、面试追问</h2><p><strong>Q1：CodeCache 满了进程会挂吗？</strong><br>不会。JIT 编译器被禁用，热点代码退化为解释执行，RT 上升、CPU 上升，但进程存活。正因为它「不挂」，才更容易被忽略。</p>
+<p><strong>Q2：<code>not_entrant</code> 和 <code>zombie</code> 的区别？</strong><br>前者是「不再接受新调用，但栈上可能还有帧」，后者是「已确认无任何执行中的帧且无引用」，只有后者可以被 Sweeper 释放。</p>
+<p><strong>Q3：为什么加了 <code>-Xmx</code> 没用？</strong><br>CodeCache 在 Native Memory 里，独立于 Java 堆，由 <code>ReservedCodeCacheSize</code> 控制，分三段且不能互相借。</p>
+<p><strong>Q4：怎么判断是碎片还是真不够？</strong><br>看 <code>used</code> 与 <code>committed</code> 的差距：committed≈reserved 而 used 远低于它，且日志频繁出现分配失败&#x2F;禁用编译器，基本是碎片；<code>used</code> 贴着 <code>reserved</code> 才是容量不足。</p>
+<p><strong>Q5：ZGC 下 CodeCache 为什么回收变慢？</strong><br>ZGC 停顿极少，Sweeper 依赖的 safepoint 和 GC 周期变少，zombie 释放被推迟；同时 ZGC 的类卸载&#x2F;并发处理路径不同，需要实际压测确认。必要时调小 GC 间隔或直接扩大 <code>non-profiled</code> 段。</p>
+<h2 id="八、总结"><a href="#八、总结" class="headerlink" title="八、总结"></a>八、总结</h2><ul>
+<li>nmethod 走 <code>in_use → not_entrant → zombie → unloaded</code>，<strong>deopt 只是打标，回收要等栈帧退出 + Sweeper</strong>。</li>
+<li>满的时候 <code>UseCodeCacheFlushing</code> 会先清冷的 not_entrant，清不动才禁用编译器；分段模式下是分段先满，<strong>不是总量满</strong>。</li>
+<li>观测三件套：<code>jcmd Compiler.code_heap_memory_usage</code>（分段）、<code>-XX:+PrintCompilation</code>（deopt 风暴）、JFR（趋势）。</li>
+<li>治理顺序：<strong>先减动态类&#x2F;deopt，再调 <code>ReservedCodeCacheSize</code> + <code>SegmentedCodeCache</code>，最后补监控</strong>。</li>
+</ul>
+<p>CodeCache 是一个「不报错但掉性能」的经典陷阱，和 Metaspace 泄漏、线程栈溢出一样，属于面试能答、线上能救的那种知识。</p>
+</article><div class="post-copyright"><div class="post-copyright__author"><span class="post-copyright-meta"><i class="fas fa-circle-user fa-fw"></i>文章作者: </span><span class="post-copyright-info"><a href="https://jiweidong.github.io">东哥</a></span></div><div class="post-copyright__type"><span class="post-copyright-meta"><i class="fas fa-square-arrow-up-right fa-fw"></i>文章链接: </span><span class="post-copyright-info"><a href="https://jiweidong.github.io/2026/12/15/jvm-codecache-sweeper-nmethod-reclaim-deep-dive/">https://jiweidong.github.io/2026/12/15/jvm-codecache-sweeper-nmethod-reclaim-deep-dive/</a></span></div><div class="post-copyright__notice"><span class="post-copyright-meta"><i class="fas fa-circle-exclamation fa-fw"></i>版权声明: </span><span class="post-copyright-info">本博客所有文章除特别声明外，均采用 <a href="https://creativecommons.org/licenses/by-nc-sa/4.0/" target="_blank">CC BY-NC-SA 4.0</a> 许可协议。转载请注明来源 <a href="https://jiweidong.github.io" target="_blank">东哥的技术博客</a>！</span></div></div><div class="tag_share"><div class="post-meta__tag-list"><a class="post-meta__tags" href="/tags/Java/">Java</a><a class="post-meta__tags" href="/tags/JVM/">JVM</a><a class="post-meta__tags" href="/tags/%E6%80%A7%E8%83%BD%E8%B0%83%E4%BC%98/">性能调优</a><a class="post-meta__tags" href="/tags/JIT/">JIT</a><a class="post-meta__tags" href="/tags/CodeCache/">CodeCache</a></div><div class="post-share"><div class="social-share" data-image="/img/butterfly-icon.png" data-sites="facebook,x,wechat,weibo,qq"></div><link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/butterfly-extsrc@1.1.6/sharejs/dist/css/share.min.css" media="print" onload="this.media='all'"><script src="https://cdn.jsdelivr.net/npm/butterfly-extsrc@1.1.6/sharejs/dist/js/social-share.min.js" defer></script></div></div><nav class="pagination-post" id="pagination"><a class="pagination-related" href="/2026/12/15/llm-inference-prefill-decode-disaggregation-deep-dive/" title="【AI 体系】Prefill/Decode 分离深度解析：PD 分离、chunked prefill 与推理池化"><div class="cover" style="background: var(--default-bg-color)"></div><div class="info"><div class="info-1"><div class="info-item-1">上一篇</div><div class="info-item-2">【AI 体系】Prefill/Decode 分离深度解析：PD 分离、chunked prefill 与推理池化</div></div><div class="info-2"><div class="info-item-1">【AI 体系】Prefill&#x2F;Decode 分离深度解析：PD 分离、chunked prefill 与推理池化前言LLM 推理有两个阶段：prefill（把整段 prompt 一次性算完，产出第一个 token 的 KV Cache）和 decode（一个一个 token 往外蹦）。这两个阶段的硬件特征几乎是相反的：  prefill：算力密集（compute-bound），矩阵乘吃满 Tensor Core，延迟指标是 TTFT； decode：显存带宽密集（memory-bandwidth-bound），每步只算 1 个 token，却要把权重和 KV Cache 全读一遍，延迟指标是 TPOT &#x2F; ITL。  混在同一张卡上跑，会互相干扰：一个 30K 的长 prompt 进来做 prefill，正在 decode 的几十条请求的 TPOT 瞬间从 20ms 抖到 300ms。这就是「PD 分离」（Prefill-Decode Disaggregation）要解决的问题：把两个阶段放到不同的 GPU 池子里，各自独立扩缩容。 这篇讲清三件事：为什么要分...</div></div></div></a><a class="pagination-related" href="/2026/12/15/java-webassembly-chicory-graalwasm-deep-practice/" title="【Java 前沿】JVM 上跑 WebAssembly 深度实战：Chicory、GraalWasm 与沙箱插件落地"><div class="cover" style="background: var(--default-bg-color)"></div><div class="info text-right"><div class="info-1"><div class="info-item-1">下一篇</div><div class="info-item-2">【Java 前沿】JVM 上跑 WebAssembly 深度实战：Chicory、GraalWasm 与沙箱插件落地</div></div><div class="info-2"><div class="info-item-1">【Java 前沿】JVM 上跑 WebAssembly 深度实战：Chicory、GraalWasm 与沙箱插件落地前言Java 服务里最怕什么？执行一段「别人写的、你控制不了」的代码。用户自定义的计费规则、运营配置的风控表达式、租户上传的插件、Agent 生成后要立刻跑的脚本——这些东西放在 JVM 里跑，就意味着类加载、反射、线程、文件、网络，全部暴露出去。 WASM 提供的正是另一个方向的安全模型：没有 syscall、没有隐式能力、线性内存、入口必须显式导入。它不是你熟悉的「Java 沙箱」（SecurityManager 已被废弃，见《内存马》与《SecurityManager 移除》两篇），而是把不可信代码放进一个数学上更干净的盒子里。 这篇文章讲三件事：WASM 的能力边界到底是什么；Java 侧三条落地路线（Chicory &#x2F; wasmtime-java &#x2F; GraalWasm）怎么选；以及把 WASM 做成「插件沙箱」时，资源限额、主机函数和观测该怎么设计。 一、WASM 执行模型的四条铁律 线性内存（Linear Memory）：一块连续的...</div></div></div></a></nav><div class="relatedPosts"><div class="headline"><i class="fas fa-thumbs-up fa-fw"></i><span>相关推荐</span></div><div class="relatedPosts-list"><a class="pagination-related" href="/2026/09/18/jvm-code-cache-jit-tuning-deep-dive/" title="【JVM 实战】Code Cache 代码缓存深度解析：分层编译、缓存耗尽与 ReservedCodeCacheSize 调优"><div class="cover" style="background: var(--default-bg-color)"></div><div class="info text-center"><div class="info-1"><div class="info-item-1"><i class="far fa-calendar-alt fa-fw"></i> 2026-09-18</div><div class="info-item-2">【JVM 实战】Code Cache 代码缓存深度解析：分层编译、缓存耗尽与 ReservedCodeCacheSize 调优</div></div><div class="info-2"><div class="info-item-1">【JVM 实战】Code Cache 代码缓存深度解析：分层编译、缓存耗尽与 ReservedCodeCacheSize 调优面试官：你见过日志里出现 CodeCache is full. Compiler has been disabled 吗？这句话是 JIT 的求救信号。它出现在 stdout &#x2F; GC 日志里时，意味着 JVM 已经不再编译新代码，所有热点方法退化为解释执行。表面上看服务「没挂」，但 RT 会毫无征兆地翻倍甚至翻十倍。 很多同学对 Code Cache 的印象停留在「JIT 编译后的代码放哪」，真要问「它多大、怎么分区域、满了会怎样、怎么监控」，就答不上来了。这篇把它讲透。  一、Code Cache 是什么，为什么必须有它Java 是解释 + 编译混合执行的：  解释器（interpreter）：启动快、执行慢； JIT 编译器（C1&#x2F;C2）：执行快、编译有成本，编译产物必须存在某个可执行内存区。  这块可执行内存就是 Code Cache（代码缓存），属于 非堆内存（Non-Heap），位于 JVM 的 Native Memory ...</div></div></div></a><a class="pagination-related" href="/2026/12/08/jvm-jit-compilation-log-analysis-deep-dive/" title="【JVM 底层】JIT 编译日志分析实战：PrintCompilation 字段读法、LogCompilation 与编译线程归因"><div class="cover" style="background: var(--default-bg-color)"></div><div class="info text-center"><div class="info-1"><div class="info-item-1"><i class="far fa-calendar-alt fa-fw"></i> 2026-12-08</div><div class="info-item-2">【JVM 底层】JIT 编译日志分析实战：PrintCompilation 字段读法、LogCompilation 与编译线程归因</div></div><div class="info-2"><div class="info-item-1">【JVM 底层】JIT 编译日志分析实战前言线上有一个很典型的场景：服务刚发布时 P99 是 80ms，跑了十分钟变成 25ms；或者反过来，一个接口平时 3ms，业务低峰期偶尔飙到 60ms。看 CPU 不高、GC 正常、慢 SQL 没有，最后只能归因为「机器抖动」。 这类问题的答案，很多时候就藏在 JIT 的编译日志里。 JIT 相关的文章不少，但大多在讲原理（内联、逃逸分析、分层编译）和参数（Code Cache 大小、编译阈值）。真正做线上归因时，缺的是第三块：日志怎么开、每一列什么意思、看到某种模式该怀疑什么。 这篇就专门讲这块：  -XX:+PrintCompilation 的输出到底怎么逐字段读，%、s、!、b、n、made not entrant、made zombie 分别意味着什么； LogCompilation 的 XML 结构、&lt;task&gt; &#x2F; &lt;nmethod&gt; &#x2F; &lt;inline_success&gt; &#x2F; &lt;uncommon_trap&gt; 怎么用，以及为什么它不能长期开着； 编译线...</div></div></div></a><a class="pagination-related" href="/2026/12/06/jvm-compiler-control-directives-deep-dive/" title="【JVM 底层】Compiler Control 深度解析：用指令文件精确控制 JIT 编译、内联与排除"><div class="cover" style="background: var(--default-bg-color)"></div><div class="info text-center"><div class="info-1"><div class="info-item-1"><i class="far fa-calendar-alt fa-fw"></i> 2026-12-06</div><div class="info-item-2">【JVM 底层】Compiler Control 深度解析：用指令文件精确控制 JIT 编译、内联与排除</div></div><div class="info-2"><div class="info-item-1">【JVM 底层】Compiler Control 深度解析：用指令文件精确控制 JIT 编译、内联与排除前言线上遇到一个诡异问题：某个方法在压测环境跑得好好的，一到生产就慢 3 倍；或者某个 JMH 微基准里，加了日志就快、去掉日志就慢。你怀疑是 JIT 内联决策变了，但 -XX:+PrintCompilation 只能告诉你“编译了什么”，没法告诉你“为什么没内联”，更没法在不改代码、不重启的前提下做对照实验。 JDK 9 引入的 Compiler Control（JEP 165） 就是为这类场景设计的。它允许你用一份声明式指令文件，精确控制 HotSpot 的 JIT 行为：  排除某个方法，禁止它被 C1&#x2F;C2 编译； 强制某个方法内联，或者禁止内联； 只编译指定方法，其余全部走解释执行（做隔离实验）； 为某个方法单独打开 PrintAssembly、PrintInlining、Log； 在运行时通过 jcmd 动态加载&#x2F;清除指令。  这篇文章从语法、加载方式、真实案例讲到生产坑，最后给一份可以直接抄的指令模板。  一、为什么需要 Compiler Co...</div></div></div></a><a class="pagination-related" href="/2026/11/05/jvm-native-memory-malloc-arena-deep-dive/" title="【JVM 排障】Native Memory 与 glibc malloc Arena 深度解析：堆才 4G，RSS 为什么涨到 12G"><div class="cover" style="background: var(--default-bg-color)"></div><div class="info text-center"><div class="info-1"><div class="info-item-1"><i class="far fa-calendar-alt fa-fw"></i> 2026-11-05</div><div class="info-item-2">【JVM 排障】Native Memory 与 glibc malloc Arena 深度解析：堆才 4G，RSS 为什么涨到 12G</div></div><div class="info-2"><div class="info-item-1">【JVM 排障】Native Memory 与 glibc malloc Arena 深度解析前言「堆内存 OOM 我能查，堆内存泄漏我能 dump，但 RSS 一直涨、容器一直被杀，heap dump 却是健康的」——这是 Java 生产排障里最让人无力的场景之一。 一个真实工单：Spring Boot 服务，-Xmx4g，容器 limit 8Gi。运行 3 天后 container_memory_working_set_bytes 稳定爬到 7.6Gi，被 kubelet OOMKilled。jmap -histo 正常，jstat 正常，MAT 打开 heap dump 只用了 2.8G。 剩下那 4G 去哪了？ 答案通常是三个字：malloc arena。  一、先把内存账算清楚：JVM 的 RSS 由什么构成JVM 进程的 RSS ≠ 堆大小。完整构成大致如下：    组成 典型大小 是否受 -Xmx 控制 观测手段    Java Heap -Xmx 是 jmap -heap、jstat -gc   Metaspace 100~500MB -XX:MaxMetaspa...</div></div></div></a><a class="pagination-related" href="/2026/07/02/java-oom-troubleshooting-mat-practice/" title="【生产实战】Java OOM 排查实战：从堆转储到 MAT 分析"><div class="cover" style="background: var(--default-bg-color)"></div><div class="info text-center"><div class="info-1"><div class="info-item-1"><i class="far fa-calendar-alt fa-fw"></i> 2026-07-02</div><div class="info-item-2">【生产实战】Java OOM 排查实战：从堆转储到 MAT 分析</div></div><div class="info-2"><div class="info-item-1">【生产实战】Java OOM 排查实战：从堆转储到 MAT 分析概述OutOfMemoryError（OOM）是 Java 生产环境中最具破坏力的故障之一。一次 OOM 可能导致整个应用不可用，甚至引发雪崩效应。本文从实战角度出发，系统梳理 OOM 的排查思路、常用工具和典型案例。 一、OOM 的类型与触发场景1.1 Java heap space最常见的 OOM，堆内存不足。 12345// 典型触发场景：内存泄漏或堆太小List&lt;byte[]&gt; list = new ArrayList&lt;&gt;();while (true) &#123;    list.add(new byte[1024 * 1024]); // 每秒泄漏1MB&#125;  常见原因：  内存泄漏（对象无法被 GC 回收） 堆大小设置不足（-Xmx 过小） 大对象&#x2F;大数组直接进入老年代 流量突增导致对象创建远快于 GC 回收  1.2 Metaspace12345678// 使用 CGLIB 动态生成大量类while (true) &#123;    Enhancer enha...</div></div></div></a><a class="pagination-related" href="/2026/06/17/jvm-production-tuning-practice/" title="JVM 生产环境性能调优实战：案例、工具与参数精讲"><div class="cover" style="background: var(--default-bg-color)"></div><div class="info text-center"><div class="info-1"><div class="info-item-1"><i class="far fa-calendar-alt fa-fw"></i> 2026-06-17</div><div class="info-item-2">JVM 生产环境性能调优实战：案例、工具与参数精讲</div></div><div class="info-2"><div class="info-item-1">JVM 生产环境性能调优实战：案例、工具与参数精讲一、JVM 调优的本质JVM 调优的核心目标不是”把 GC 延迟降到 0”——这是不可能的。真正的目标是在可用资源范围内，找到 GC 频率、GC 停顿时间和吞吐量之间的最优平衡。 1.1 调优三角12345678910111213      吞吐量      ▲     /|\    / | \   /  |  \  /   |   \ /    |    \────────────► 低延迟      \       \        \         ▼       内存占用  三种指标互斥：不能既要吞吐高、又要延迟低、还要内存省。    场景 优先级排序 调优方向    在线交易系统 延迟 &gt; 吞吐 &gt; 内存 G1 &#x2F; ZGC，减少 STW   批处理系统 吞吐 &gt; 内存 &gt; 延迟 Parallel GC，拉大堆内存   流式计算 吞吐 &gt; 延迟 &gt; 内存 G1 &#x2F; Parallel，调优新生代   微服务（边缘） 内存 &gt; 延迟 &gt; 吞吐 减小堆内存，Z...</div></div></div></a></div></div></div><div class="aside-content" id="aside-content"><div class="card-widget card-info text-center"><div class="avatar-img"><img src="/img/butterfly-icon.png" onerror="this.onerror=null;this.src='/img/friend_404.gif'" alt="avatar"/></div><div class="author-info-name">东哥</div><div class="author-info-description">Java、SpringBoot、后端技术分享</div><div class="site-data"><a href="/archives/"><div class="headline">文章</div><div class="length-num">1077</div></a><a href="/tags/"><div class="headline">标签</div><div class="length-num">1153</div></a><a href="/categories/"><div class="headline">分类</div><div class="length-num">261</div></a></div><a id="card-info-btn" target="_blank" rel="noopener" href="https://github.com/jiweidong"><i class="fab fa-github"></i><span>关注我</span></a><div class="card-info-social-icons"><a class="social-icon" href="https://github.com/jiweidong" target="_blank" title="GitHub"><i class="fab fa-github" style="color: #24292e;"></i></a></div></div><div class="card-widget card-announcement"><div class="item-headline"><i class="fas fa-bullhorn fa-shake"></i><span>公告</span></div><div class="announcement_content">欢迎来到我的博客！分享技术和生活。</div></div><div class="sticky_layout"><div class="card-widget" id="card-toc"><div class="item-headline"><i class="fas fa-stream"></i><span>目录</span><span class="toc-percentage"></span></div><div class="toc-content"><ol class="toc"><li class="toc-item toc-level-1"><a class="toc-link" href="#%E3%80%90JVM-%E5%BA%95%E5%B1%82%E3%80%91CodeCache-%E5%9B%9E%E6%94%B6%E6%9C%BA%E5%88%B6%E6%B7%B1%E5%BA%A6%E8%A7%A3%E6%9E%90%EF%BC%9ASweeper%E3%80%81nmethod-%E7%8A%B6%E6%80%81%E6%9C%BA%E4%B8%8E%E5%88%86%E6%AE%B5%E7%BC%93%E5%AD%98%E7%A2%8E%E7%89%87"><span class="toc-number">1.</span> <span class="toc-text">【JVM 底层】CodeCache 回收机制深度解析：Sweeper、nmethod 状态机与分段缓存碎片</span></a><ol class="toc-child"><li class="toc-item toc-level-2"><a class="toc-link" href="#%E5%89%8D%E8%A8%80"><span class="toc-number">1.1.</span> <span class="toc-text">前言</span></a></li><li class="toc-item toc-level-2"><a class="toc-link" href="#%E4%B8%80%E3%80%81%E5%85%88%E7%BA%A0%E6%AD%A3%E4%B8%80%E4%B8%AA%E7%9B%B4%E8%A7%89%EF%BC%9Anmethod-%E4%B8%8D%E6%98%AF%E3%80%8C%E7%BC%96%E8%AF%91%E5%AE%8C%E5%B0%B1%E4%B8%80%E7%9B%B4%E8%BA%BA%E7%9D%80%E3%80%8D"><span class="toc-number">1.2.</span> <span class="toc-text">一、先纠正一个直觉：nmethod 不是「编译完就一直躺着」</span></a></li><li class="toc-item toc-level-2"><a class="toc-link" href="#%E4%BA%8C%E3%80%81%E7%9C%9F%E6%AD%A3%E5%B9%B2%E6%B4%BB%E7%9A%84%E6%98%AF%E8%B0%81%EF%BC%9ASweeper-%E4%B8%8E-GC-%E7%9A%84%E5%88%86%E5%B7%A5"><span class="toc-number">1.3.</span> <span class="toc-text">二、真正干活的是谁：Sweeper 与 GC 的分工</span></a></li><li class="toc-item toc-level-2"><a class="toc-link" href="#%E4%B8%89%E3%80%81%E6%BB%A1%E4%BA%86%E4%BB%A5%E5%90%8E%EF%BC%9AUseCodeCacheFlushing-%E5%88%B0%E5%BA%95%E5%81%9A%E4%BA%86%E4%BB%80%E4%B9%88"><span class="toc-number">1.4.</span> <span class="toc-text">三、满了以后：UseCodeCacheFlushing 到底做了什么</span></a></li><li class="toc-item toc-level-2"><a class="toc-link" href="#%E5%9B%9B%E3%80%81%E4%B8%BA%E4%BB%80%E4%B9%88%E3%80%8C%E6%80%BB%E9%87%8F%E5%A4%9F%E3%80%81%E5%B0%B1%E6%98%AF%E7%BC%96%E4%B8%8D%E8%BF%9B%E5%8E%BB%E3%80%8D%EF%BC%9A%E4%B8%89%E7%A7%8D%E7%A2%8E%E7%89%87"><span class="toc-number">1.5.</span> <span class="toc-text">四、为什么「总量够、就是编不进去」：三种碎片</span></a></li><li class="toc-item toc-level-2"><a class="toc-link" href="#%E4%BA%94%E3%80%81%E8%A7%82%E6%B5%8B%E7%9A%84%E5%9B%9B%E4%B8%AA%E5%B1%82%E9%9D%A2"><span class="toc-number">1.6.</span> <span class="toc-text">五、观测的四个层面</span></a></li><li class="toc-item toc-level-2"><a class="toc-link" href="#%E5%85%AD%E3%80%81%E7%94%9F%E4%BA%A7%E6%B2%BB%E7%90%86%E6%A8%A1%E6%9D%BF%EF%BC%9A%E4%BB%8E%E3%80%8C%E5%8A%A0%E7%BC%93%E5%AD%98%E3%80%8D%E5%88%B0%E3%80%8C%E5%87%8F%E7%94%9F%E6%88%90%E3%80%8D"><span class="toc-number">1.7.</span> <span class="toc-text">六、生产治理模板：从「加缓存」到「减生成」</span></a><ol class="toc-child"><li class="toc-item toc-level-3"><a class="toc-link" href="#6-1-%E5%85%88%E5%AE%9A%E5%AE%B9%E9%87%8F"><span class="toc-number">1.7.1.</span> <span class="toc-text">6.1 先定容量</span></a></li><li class="toc-item toc-level-3"><a class="toc-link" href="#6-2-%E5%86%8D%E5%8E%8B-deopt-%E4%B8%8E%E5%8A%A8%E6%80%81%E7%94%9F%E6%88%90"><span class="toc-number">1.7.2.</span> <span class="toc-text">6.2 再压 deopt 与动态生成</span></a></li><li class="toc-item toc-level-3"><a class="toc-link" href="#6-3-%E6%9C%80%E5%90%8E%E6%89%8D%E6%98%AF%E5%91%8A%E8%AD%A6"><span class="toc-number">1.7.3.</span> <span class="toc-text">6.3 最后才是告警</span></a></li></ol></li><li class="toc-item toc-level-2"><a class="toc-link" href="#%E4%B8%83%E3%80%81%E9%9D%A2%E8%AF%95%E8%BF%BD%E9%97%AE"><span class="toc-number">1.8.</span> <span class="toc-text">七、面试追问</span></a></li><li class="toc-item toc-level-2"><a class="toc-link" href="#%E5%85%AB%E3%80%81%E6%80%BB%E7%BB%93"><span class="toc-number">1.9.</span> <span class="toc-text">八、总结</span></a></li></ol></li></ol></div></div><div class="card-widget card-recent-post"><div class="item-headline"><i class="fas fa-history"></i><span>最新文章</span></div><div class="aside-list"><div class="aside-list-item no-cover"><div class="content"><a class="title" href="/2026/12/15/java-agent-failure-postmortem-knowledge-writeback-deep-practice/" title="【Java AI】Agent 失败复盘与知识沉淀深度实战：从失败轨迹到可复用经验卡">【Java AI】Agent 失败复盘与知识沉淀深度实战：从失败轨迹到可复用经验卡</a><time datetime="2026-12-15T00:00:00.000Z" title="发表于 2026-12-15 08:00:00">2026-12-15</time></div></div><div class="aside-list-item no-cover"><div class="content"><a class="title" href="/2026/12/15/java-webassembly-chicory-graalwasm-deep-practice/" title="【Java 前沿】JVM 上跑 WebAssembly 深度实战：Chicory、GraalWasm 与沙箱插件落地">【Java 前沿】JVM 上跑 WebAssembly 深度实战：Chicory、GraalWasm 与沙箱插件落地</a><time datetime="2026-12-15T00:00:00.000Z" title="发表于 2026-12-15 08:00:00">2026-12-15</time></div></div><div class="aside-list-item no-cover"><div class="content"><a class="title" href="/2026/12/15/jvm-codecache-sweeper-nmethod-reclaim-deep-dive/" title="【JVM 底层】CodeCache 回收机制深度解析：Sweeper、nmethod 状态机与分段缓存碎片">【JVM 底层】CodeCache 回收机制深度解析：Sweeper、nmethod 状态机与分段缓存碎片</a><time datetime="2026-12-15T00:00:00.000Z" title="发表于 2026-12-15 08:00:00">2026-12-15</time></div></div><div class="aside-list-item no-cover"><div class="content"><a class="title" href="/2026/12/15/llm-inference-prefill-decode-disaggregation-deep-dive/" title="【AI 体系】Prefill/Decode 分离深度解析：PD 分离、chunked prefill 与推理池化">【AI 体系】Prefill/Decode 分离深度解析：PD 分离、chunked prefill 与推理池化</a><time datetime="2026-12-15T00:00:00.000Z" title="发表于 2026-12-15 08:00:00">2026-12-15</time></div></div><div class="aside-list-item no-cover"><div class="content"><a class="title" href="/2026/12/15/mysql-connection-memory-limit-per-thread-governance-deep-dive/" title="【MySQL 治理】单连接资源上限深度解析：connection_memory_limit、max_execution_time 与资源组">【MySQL 治理】单连接资源上限深度解析：connection_memory_limit、max_execution_time 与资源组</a><time datetime="2026-12-15T00:00:00.000Z" title="发表于 2026-12-15 08:00:00">2026-12-15</time></div></div></div></div></div></div></main><footer id="footer"><div class="footer-other"><div class="footer-copyright"><span class="copyright">&copy;&nbsp;2025 - 2026 By 东哥</span></div><div class="footer_custom_text"><div style="line-height: 1.8;">
+  <span>❤️ 分享Java、SpringBoot、后端技术</span><br>
+  <span><a href="https://github.com/jiweidong/" target="_blank" rel="noopener">京ICP备2026000001号</a></span><br>
+  <span><a href="https://github.com/jiweidong" target="_blank" rel="noopener">GitHub</a> | 
+  <a href="/sitemap.xml" target="_blank">站点地图</a></span>
+</div>
+</div></div></footer></div><div id="rightside"><div id="rightside-config-hide"><button id="readmode" type="button" title="阅读模式"><i class="fas fa-book-open"></i></button><button id="darkmode" type="button" title="日间和夜间模式切换"><i class="fas fa-adjust"></i></button><button id="hide-aside-btn" type="button" title="单栏和双栏切换"><i class="fas fa-arrows-alt-h"></i></button></div><div id="rightside-config-show"><button id="rightside-config" type="button" title="设置"><i class="fas fa-cog fa-spin"></i></button><button class="close" id="mobile-toc-button" type="button" title="目录"><i class="fas fa-list-ul"></i></button><button id="go-up" type="button" title="回到顶部"><span class="scroll-percent"></span><i class="fas fa-arrow-up"></i></button></div></div><div><script src="/js/utils.js?v=5.6.1"></script><script src="/js/main.js?v=5.6.1"></script><div class="js-pjax"></div><script async data-pjax src="//busuanzi.ibruce.info/busuanzi/2.3/busuanzi.pure.mini.js"></script></div></body></html>
