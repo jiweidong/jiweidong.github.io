@@ -1,0 +1,343 @@
+<!DOCTYPE html><html lang="zh-CN" data-theme="light"><head><meta charset="UTF-8"><meta http-equiv="X-UA-Compatible" content="IE=edge"><meta name="viewport" content="width=device-width, initial-scale=1.0,viewport-fit=cover"><title>【PostgreSQL 深挖】可见性映射、hint bits 与 Index-Only Scan：一条查询到底少读了几页 | 东哥的技术博客</title><meta name="author" content="东哥"><meta name="copyright" content="东哥"><meta name="format-detection" content="telephone=no"><meta name="theme-color" content="#ffffff"><meta name="description" content="【PostgreSQL 深挖】可见性映射、hint bits 与 Index-Only Scan前言你可能遇到过这种怪事： 12EXPLAIN (ANALYZE, BUFFERS)SELECT count(*) FROM orders WHERE created_at &gt; now() - interval &#x27;1 day&#x27;;  计划里明明白白写着 Index Only Sc">
+<meta property="og:type" content="article">
+<meta property="og:title" content="【PostgreSQL 深挖】可见性映射、hint bits 与 Index-Only Scan：一条查询到底少读了几页">
+<meta property="og:url" content="https://jiweidong.github.io/2026/12/16/postgresql-visibility-map-index-only-scan-deep-dive/index.html">
+<meta property="og:site_name" content="东哥的技术博客">
+<meta property="og:description" content="【PostgreSQL 深挖】可见性映射、hint bits 与 Index-Only Scan前言你可能遇到过这种怪事： 12EXPLAIN (ANALYZE, BUFFERS)SELECT count(*) FROM orders WHERE created_at &gt; now() - interval &#x27;1 day&#x27;;  计划里明明白白写着 Index Only Sc">
+<meta property="og:locale" content="zh_CN">
+<meta property="og:image" content="https://jiweidong.github.io/img/butterfly-icon.png">
+<meta property="article:published_time" content="2026-12-16T00:00:00.000Z">
+<meta property="article:modified_time" content="2026-12-16T00:09:09.673Z">
+<meta property="article:author" content="东哥">
+<meta property="article:tag" content="Java">
+<meta property="article:tag" content="MVCC">
+<meta property="article:tag" content="PostgreSQL">
+<meta property="article:tag" content="数据库">
+<meta property="article:tag" content="索引优化">
+<meta name="twitter:card" content="summary">
+<meta name="twitter:image" content="https://jiweidong.github.io/img/butterfly-icon.png"><script type="application/ld+json">{
+  "@context": "https://schema.org",
+  "@type": "BlogPosting",
+  "headline": "【PostgreSQL 深挖】可见性映射、hint bits 与 Index-Only Scan：一条查询到底少读了几页",
+  "url": "https://jiweidong.github.io/2026/12/16/postgresql-visibility-map-index-only-scan-deep-dive/",
+  "image": "https://jiweidong.github.io/img/butterfly-icon.png",
+  "datePublished": "2026-12-16T00:00:00.000Z",
+  "dateModified": "2026-12-16T00:09:09.673Z",
+  "author": [
+    {
+      "@type": "Person",
+      "name": "东哥",
+      "url": "https://jiweidong.github.io"
+    }
+  ]
+}</script><link rel="shortcut icon" href="/img/favicon.png"><link rel="canonical" href="https://jiweidong.github.io/2026/12/16/postgresql-visibility-map-index-only-scan-deep-dive/index.html"><link rel="preconnect" href="//cdn.jsdelivr.net"/><link rel="preconnect" href="//busuanzi.ibruce.info"/><link rel="stylesheet" href="/css/index.css?v=5.6.1"><link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/@fortawesome/fontawesome-free@7.3.1/css/all.min.css"><script>
+    (() => {
+      
+    const saveToLocal = {
+      set: (key, value, ttl) => {
+        const data = { value }
+
+        if (ttl != null) {
+          data.expiry = Date.now() + ttl * 86400000
+        }
+
+        localStorage.setItem(key, JSON.stringify(data))
+      },
+      get: key => {
+        const itemStr = localStorage.getItem(key)
+        if (!itemStr) return
+
+        try {
+          const data = JSON.parse(itemStr)
+
+          if (data.expiry && Date.now() > data.expiry) {
+            localStorage.removeItem(key)
+            return
+          }
+
+          return data.value
+        } catch {
+          localStorage.removeItem(key)
+        }
+      }
+    }
+
+    const scriptCache = new Map()
+    const cssCache = new Map()
+    window.btf = {
+      saveToLocal,
+      getScript: (url, attr = {}) => {
+        if (scriptCache.has(url)) {
+          return scriptCache.get(url)
+        }
+
+        const promise = new Promise((resolve, reject) => {
+          const script = document.createElement('script')
+
+          script.src = url
+          script.async = true
+
+          for (const key in attr) {
+            script.setAttribute(key, attr[key])
+          }
+
+          script.onload = resolve
+          script.onerror = reject
+
+          document.head.appendChild(script)
+        })
+
+        scriptCache.set(url, promise)
+
+        return promise
+      },
+      getCSS: (url, id) => {
+        if (cssCache.has(url)) {
+          return cssCache.get(url)
+        }
+
+        const promise = new Promise((resolve, reject) => {
+          const link = document.createElement('link')
+
+          link.rel = 'stylesheet'
+          link.href = url
+
+          if (id) {
+            link.id = id
+          }
+
+          link.onload = resolve
+          link.onerror = reject
+
+          document.head.appendChild(link)
+        })
+
+        cssCache.set(url, promise)
+
+        return promise
+      },
+      addGlobalFn: (key, fn, name = false, parent = window) => {
+        if (!false && key.startsWith('pjax')) return
+        const globalFn = parent.globalFn || {}
+        globalFn[key] = globalFn[key] || {}
+        globalFn[key][name || Object.keys(globalFn[key]).length] = fn
+        parent.globalFn = globalFn
+      }
+    }
+  
+      
+      const metaThemeColor = document.querySelector('meta[name="theme-color"]')
+      const activateDarkMode = () => {
+        document.documentElement.dataset.theme = 'dark'
+        if (metaThemeColor !== null) {
+          metaThemeColor.setAttribute('content', '#0d0d0d')
+        }
+      }
+      const activateLightMode = () => {
+        document.documentElement.dataset.theme = 'light'
+        if (metaThemeColor !== null) {
+          metaThemeColor.setAttribute('content', '#ffffff')
+        }
+      }
+
+      btf.activateDarkMode = activateDarkMode
+      btf.activateLightMode = activateLightMode
+
+      const theme = saveToLocal.get('theme')
+    
+          theme === 'dark' ? activateDarkMode() : theme === 'light' ? activateLightMode() : null
+        
+      
+      const asideStatus = saveToLocal.get('aside-status')
+      if (asideStatus !== undefined) {
+        document.documentElement.classList.toggle('hide-aside', asideStatus === 'hide')
+      }
+    
+      
+    const detectApple = () => {
+      if (/iPad|iPhone|iPod|Macintosh/.test(navigator.userAgent)) {
+        document.documentElement.classList.add('apple')
+      }
+    }
+    detectApple()
+  
+    })()
+  </script><script>const GLOBAL_CONFIG = {
+  root: '/',
+  algolia: undefined,
+  localSearch: undefined,
+  translate: undefined,
+  highlight: {"plugin":"highlight.js","highlightCopy":true,"highlightLang":true,"highlightHeightLimit":false,"highlightFullpage":false,"highlightMacStyle":false},
+  copy: {
+    success: '复制成功',
+    error: '复制失败',
+    noSupport: '浏览器不支持'
+  },
+  relativeDate: {
+    homepage: false,
+    post: false
+  },
+  runtime: '',
+  dateSuffix: {
+    just: '刚刚',
+    min: '分钟前',
+    hour: '小时前',
+    day: '天前',
+    month: '个月前'
+  },
+  copyright: undefined,
+  lightbox: 'null',
+  Snackbar: undefined,
+  infinitegrid: {
+    js: 'https://cdn.jsdelivr.net/npm/@egjs/infinitegrid@4.13.0/dist/infinitegrid.min.js',
+    buttonText: '加载更多'
+  },
+  isPhotoFigcaption: false,
+  islazyloadPlugin: false,
+  isAnchor: false,
+  percent: {
+    toc: true,
+    rightside: false,
+  },
+  autoDarkmode: false
+}</script><script id="config-diff">var GLOBAL_CONFIG_SITE = {
+  title: '【PostgreSQL 深挖】可见性映射、hint bits 与 Index-Only Scan：一条查询到底少读了几页',
+  isHighlightShrink: false,
+  isToc: true,
+  pageType: 'post'
+}</script><link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/font-awesome/6.0.0-beta3/css/all.min.css"><meta name="generator" content="Hexo 8.1.2"></head><body><div id="sidebar"><div id="menu-mask"></div><div id="sidebar-menus"><div class="avatar-img text-center"><img src="/img/butterfly-icon.png" onerror="this.onerror=null;this.src='/img/friend_404.gif'" alt="avatar"/></div><div class="site-data text-center"><a href="/archives/"><div class="headline">文章</div><div class="length-num">1082</div></a><a href="/tags/"><div class="headline">标签</div><div class="length-num">1155</div></a><a href="/categories/"><div class="headline">分类</div><div class="length-num">261</div></a></div><div class="menus_items"><div class="menus_item"><a class="site-page" href="/"><i class="fa-fw fas fa-home"></i><span> 首页</span></a></div><div class="menus_item"><a class="site-page" href="/archives/"><i class="fa-fw fas fa-archive"></i><span> 归档</span></a></div><div class="menus_item"><a class="site-page" href="/categories/"><i class="fa-fw fas fa-folder-open"></i><span> 分类</span></a></div><div class="menus_item"><a class="site-page" href="/tags/"><i class="fa-fw fas fa-tags"></i><span> 标签</span></a></div><div class="menus_item"><a class="site-page" href="/about/"><i class="fa-fw fas fa-heart"></i><span> 关于</span></a></div></div></div></div><div class="post" id="body-wrap"><header class="post-bg" id="page-header"><nav id="nav"><span id="blog-info"><a class="nav-site-title" href="/"><span class="site-name">东哥的技术博客</span></a><a class="nav-page-title" href="/"><span class="site-name">【PostgreSQL 深挖】可见性映射、hint bits 与 Index-Only Scan：一条查询到底少读了几页</span><span class="site-name"><i class="fa-solid fa-circle-arrow-left"></i><span>  返回首页</span></span></a></span><div id="menus"><div class="menus_items"><div class="menus_item"><a class="site-page" href="/"><i class="fa-fw fas fa-home"></i><span> 首页</span></a></div><div class="menus_item"><a class="site-page" href="/archives/"><i class="fa-fw fas fa-archive"></i><span> 归档</span></a></div><div class="menus_item"><a class="site-page" href="/categories/"><i class="fa-fw fas fa-folder-open"></i><span> 分类</span></a></div><div class="menus_item"><a class="site-page" href="/tags/"><i class="fa-fw fas fa-tags"></i><span> 标签</span></a></div><div class="menus_item"><a class="site-page" href="/about/"><i class="fa-fw fas fa-heart"></i><span> 关于</span></a></div></div><div id="toggle-menu"><span class="site-page"><i class="fas fa-bars fa-fw"></i></span></div></div></nav><div id="post-info"><h1 class="post-title">【PostgreSQL 深挖】可见性映射、hint bits 与 Index-Only Scan：一条查询到底少读了几页</h1><div id="post-meta"><div class="meta-firstline"><span class="post-meta-date"><i class="far fa-calendar-alt fa-fw post-meta-icon"></i><span class="post-meta-label">发表于</span><time class="post-meta-date-created" datetime="2026-12-16T00:00:00.000Z" title="发表于 2026-12-16 08:00:00">2026-12-16</time><span class="post-meta-separator">|</span><i class="fas fa-history fa-fw post-meta-icon"></i><span class="post-meta-label">更新于</span><time class="post-meta-date-updated" datetime="2026-12-16T00:09:09.673Z" title="更新于 2026-12-16 08:09:09">2026-12-16</time></span><span class="post-meta-categories"><span class="post-meta-separator">|</span><i class="fas fa-inbox fa-fw post-meta-icon"></i><a class="post-meta-categories" href="/categories/%E6%95%B0%E6%8D%AE%E5%BA%93/">数据库</a></span></div><div class="meta-secondline"><span class="post-meta-separator">|</span><span class="post-meta-pv-cv" id="" data-flag-title=""><i class="far fa-eye fa-fw post-meta-icon"></i><span class="post-meta-label">浏览量:</span><span id="busuanzi_value_page_pv"><i class="fa-solid fa-spinner fa-spin"></i></span></span></div></div></div></header><main class="layout" id="content-inner"><div id="post"><article class="container post-content" id="article-container"><h1 id="【PostgreSQL-深挖】可见性映射、hint-bits-与-Index-Only-Scan"><a href="#【PostgreSQL-深挖】可见性映射、hint-bits-与-Index-Only-Scan" class="headerlink" title="【PostgreSQL 深挖】可见性映射、hint bits 与 Index-Only Scan"></a>【PostgreSQL 深挖】可见性映射、hint bits 与 Index-Only Scan</h1><h2 id="前言"><a href="#前言" class="headerlink" title="前言"></a>前言</h2><p>你可能遇到过这种怪事：</p>
+<figure class="highlight sql"><table><tr><td class="gutter"><pre><span class="line">1</span><br><span class="line">2</span><br></pre></td><td class="code"><pre><span class="line">EXPLAIN (ANALYZE, BUFFERS)</span><br><span class="line"><span class="keyword">SELECT</span> <span class="built_in">count</span>(<span class="operator">*</span>) <span class="keyword">FROM</span> orders <span class="keyword">WHERE</span> created_at <span class="operator">&gt;</span> now() <span class="operator">-</span> <span class="type">interval</span> <span class="string">&#x27;1 day&#x27;</span>;</span><br></pre></td></tr></table></figure>
+
+<p>计划里明明白白写着 <code>Index Only Scan using idx_orders_created_at</code>，听起来像「只读索引，不碰表」，但跑出来一看：</p>
+<figure class="highlight plaintext"><table><tr><td class="gutter"><pre><span class="line">1</span><br><span class="line">2</span><br></pre></td><td class="code"><pre><span class="line">Heap Fetches: 1843200</span><br><span class="line">Buffers: shared hit=1902340 read=812</span><br></pre></td></tr></table></figure>
+
+<p>索引明明覆盖了查询，为什么还回表一百八十万次？</p>
+<p>答案不在索引里，而在 <strong>visibility map（可见性映射，简称 VM）</strong> 里。Index-Only Scan 能不能真的「只读索引」，取决于它要读的那个堆页有没有被标记为 <strong>all-visible</strong>。而 all-visible 是由 <code>VACUUM</code> 写的，<code>VACUUM</code> 又被长事务、复制槽、autovacuum 阈值这些东西牵着走。</p>
+<p>这篇把这条链路彻底拆开：堆页上的可见性位、hint bits 的副作用、VM 的物理结构、Index-Only Scan 的判定流程、以及为什么你的 <code>Heap Fetches</code> 居高不下。</p>
+<h2 id="一、堆页上的可见性：MVCC-的代价"><a href="#一、堆页上的可见性：MVCC-的代价" class="headerlink" title="一、堆页上的可见性：MVCC 的代价"></a>一、堆页上的可见性：MVCC 的代价</h2><p>PostgreSQL 的 MVCC 是「多版本写在堆里」：一条记录的每个版本都有一个 <code>xmin</code>（插入它的事务）和 <code>xmax</code>（删除它的事务）。一行是否「对我可见」，不是看一个比特，而是要判断：</p>
+<ul>
+<li><code>xmin</code> 已经提交，并且在我这个快照的 xmin 之前；</li>
+<li><code>xmax</code> 为空，或者 <code>xmax</code> 还没提交，或者在我快照之后。</li>
+</ul>
+<p>这两个判断每次都要去翻事务状态（clog &#x2F; CLOG，现在叫 pg_xact），代价不低。于是 PostgreSQL 在元组头里加了几个 <strong>hint bits</strong>：</p>
+<table>
+<thead>
+<tr>
+<th>位</th>
+<th>含义</th>
+</tr>
+</thead>
+<tbody><tr>
+<td><code>HEAP_XMIN_COMMITTED</code></td>
+<td>插入事务已提交，不用再查 clog</td>
+</tr>
+<tr>
+<td><code>HEAP_XMIN_INVALID</code></td>
+<td>插入事务已回滚</td>
+</tr>
+<tr>
+<td><code>HEAP_XMAX_COMMITTED</code></td>
+<td>删除事务已提交</td>
+</tr>
+<tr>
+<td><code>HEAP_XMAX_INVALID</code></td>
+<td>没有有效删除，或删除事务已回滚</td>
+</tr>
+</tbody></table>
+<p><strong>hint bits 是「可重算的缓存」</strong>：任何一次读取只要查了一次 clog，就可以顺手把结果写进元组头的 <code>t_infomask</code>。于是有一个很多人忽略的副作用：</p>
+<blockquote>
+<p>一条纯 <code>SELECT</code>，也可能把堆页弄脏，产生写放大。</p>
+</blockquote>
+<p>因为这些位不写 WAL（幂等、可重算），但确实修改了页面，需要经过 shared buffer 标记 dirty、后续 checkpoint 刷盘；只读副本上也会各自重新设置一遍。</p>
+<p><strong>第一次扫描一批冷数据，往往比第二次慢</strong>，一部分原因就是第一次要把 hint bits 补上。这不只是理论：批量导入后立刻做一次全表扫描，<code>shared hit</code> 和写入的脏页都会明显高于闲时复扫。</p>
+<h2 id="二、visibility-map-是什么"><a href="#二、visibility-map-是什么" class="headerlink" title="二、visibility map 是什么"></a>二、visibility map 是什么</h2><p><code>VACUUM</code> 做完一遍之后，如果它确认某个堆页上<strong>所有元组对所有事务都可见</strong>（没有未提交、没有未来快照可见的版本），它就可以给这个页打一个「全员可见」的标签。这个标签不能放在堆页里（堆页本身可能被换出，而且需要一种比页更紧凑的索引），PostgreSQL 把它放在独立的 <strong>VM fork</strong> 里，文件后缀 <code>_vm</code>：</p>
+<figure class="highlight plaintext"><table><tr><td class="gutter"><pre><span class="line">1</span><br><span class="line">2</span><br><span class="line">3</span><br></pre></td><td class="code"><pre><span class="line">base/16384/16385       ← 堆表</span><br><span class="line">base/16384/16385_fsm   ← free space map，太空闲空间</span><br><span class="line">base/16384/16385_vm    ← visibility map</span><br></pre></td></tr></table></figure>
+
+<p>VM 的结构非常克制：<strong>每个堆页占 2 个 bit</strong>。</p>
+<ul>
+<li><code>ALL_VISIBLE</code>：这个页上的所有元组对所有事务可见；</li>
+<li><code>ALL_FROZEN</code>：这个页上的所有元组都已冻结（frozen），连 anti-wraparound 的 aggressive vacuum 都可以跳过它。</li>
+</ul>
+<p>一个 VM 页是 8KB，即 65536 bit，除以 2 正好覆盖 <strong>32768 个堆页</strong>。算一笔账：</p>
+<table>
+<thead>
+<tr>
+<th>表大小</th>
+<th>堆页数</th>
+<th>VM 大小</th>
+</tr>
+</thead>
+<tbody><tr>
+<td>1GB</td>
+<td>131072</td>
+<td>4 页 &#x3D; 32KB</td>
+</tr>
+<tr>
+<td>100GB</td>
+<td>13107200</td>
+<td>400 页 &#x3D; 3.2MB</td>
+</tr>
+<tr>
+<td>1TB</td>
+<td>131072000</td>
+<td>4000 页 &#x3D; 32MB</td>
+</tr>
+</tbody></table>
+<p>换句话说，VM 的大小只有表大小的 <strong>1&#x2F;32768</strong>（每 8KB 堆页只花 2 个 bit），完全可以常驻内存。这也解释了为什么 PostgreSQL 敢于在每次 Index-Only Scan 里检查它，而不是像 MySQL 那样搞覆盖索引加一堆优化器规则。</p>
+<p>查看它的入口：</p>
+<figure class="highlight sql"><table><tr><td class="gutter"><pre><span class="line">1</span><br><span class="line">2</span><br><span class="line">3</span><br><span class="line">4</span><br><span class="line">5</span><br><span class="line">6</span><br><span class="line">7</span><br><span class="line">8</span><br><span class="line">9</span><br><span class="line">10</span><br></pre></td><td class="code"><pre><span class="line"><span class="comment">-- 表级：有多少页被标记为 all-visible</span></span><br><span class="line"><span class="keyword">SELECT</span> relname, relpages, relallvisible,</span><br><span class="line">       round(<span class="number">100.0</span> <span class="operator">*</span> relallvisible <span class="operator">/</span> <span class="built_in">NULLIF</span>(relpages, <span class="number">0</span>), <span class="number">2</span>) <span class="keyword">AS</span> visible_pct</span><br><span class="line"><span class="keyword">FROM</span> pg_class</span><br><span class="line"><span class="keyword">WHERE</span> relname <span class="operator">=</span> <span class="string">&#x27;orders&#x27;</span>;</span><br><span class="line"></span><br><span class="line"><span class="comment">-- 扩展视角（更细，需要 CREATE EXTENSION pg_visibility）</span></span><br><span class="line"><span class="keyword">CREATE</span> EXTENSION IF <span class="keyword">NOT</span> <span class="keyword">EXISTS</span> pg_visibility;</span><br><span class="line"><span class="keyword">SELECT</span> <span class="operator">*</span> <span class="keyword">FROM</span> pg_visibility_map_summary(<span class="string">&#x27;orders&#x27;</span>);   <span class="comment">-- (all_visible, all_frozen)</span></span><br><span class="line"><span class="keyword">SELECT</span> <span class="operator">*</span> <span class="keyword">FROM</span> pg_visibility_map(<span class="string">&#x27;orders&#x27;</span>) LIMIT <span class="number">5</span>;   <span class="comment">-- 每页的 flags</span></span><br></pre></td></tr></table></figure>
+
+<p><code>pg_visibility</code> 还能 <code>pg_check_visible()</code>、<code>pg_check_frozen()</code> 做一致性校验，排查「VM 说可见、实际还有死元组」这类崩溃恢复后的可疑状态。</p>
+<h2 id="三、Index-Only-Scan-到底怎么判定"><a href="#三、Index-Only-Scan-到底怎么判定" class="headerlink" title="三、Index-Only Scan 到底怎么判定"></a>三、Index-Only Scan 到底怎么判定</h2><p>执行器拿到一个 Index-Only Scan 计划后，流程是这样的：</p>
+<figure class="highlight plaintext"><table><tr><td class="gutter"><pre><span class="line">1</span><br><span class="line">2</span><br><span class="line">3</span><br><span class="line">4</span><br><span class="line">5</span><br><span class="line">6</span><br><span class="line">7</span><br></pre></td><td class="code"><pre><span class="line">索引扫描 (返回 TID + 需要的列)</span><br><span class="line">        │</span><br><span class="line">        ├─ 检查该 TID 所在堆页的 VM 位</span><br><span class="line">        │</span><br><span class="line">        ├─ ALL_VISIBLE = 1  ──► 直接相信索引元组，跳过堆</span><br><span class="line">        │</span><br><span class="line">        └─ ALL_VISIBLE = 0  ──► 回表 (heap fetch)，走常规可见性检查</span><br></pre></td></tr></table></figure>
+
+<p>注意一个细节：<strong>索引条目本身也有可见性问题</strong>。索引里可能残留已被 DELETE 但还没被 VACUUM 清掉的条目，所以即便索引覆盖了所有列，也要靠 VM 来「担保这一页没有需要重新判断的版本」。这就是 <code>Heap Fetches</code> 计数器的来源——它统计的是因为 VM 没有置位而不得不回表的次数，而不是「索引没覆盖列」的次数。</p>
+<p>两个前提缺一不可：</p>
+<ol>
+<li><strong>索引要覆盖查询需要的所有列</strong>。<code>SELECT count(*)</code> 不看列，任何索引都行；<code>SELECT id, amount</code> 则需要 <code>(created_at, id, amount)</code> 或者 <code>INCLUDE (id, amount)</code>。</li>
+<li><strong>堆页要被 VACUUM 标记为 all-visible</strong>。插入之后不会自动置位，必须等一次 VACUUM（autovacuum 或手动）。</li>
+</ol>
+<p>做个能复现的实验：</p>
+<figure class="highlight sql"><table><tr><td class="gutter"><pre><span class="line">1</span><br><span class="line">2</span><br><span class="line">3</span><br><span class="line">4</span><br><span class="line">5</span><br><span class="line">6</span><br><span class="line">7</span><br><span class="line">8</span><br><span class="line">9</span><br><span class="line">10</span><br><span class="line">11</span><br><span class="line">12</span><br><span class="line">13</span><br><span class="line">14</span><br><span class="line">15</span><br><span class="line">16</span><br><span class="line">17</span><br><span class="line">18</span><br><span class="line">19</span><br><span class="line">20</span><br></pre></td><td class="code"><pre><span class="line"><span class="keyword">CREATE TABLE</span> orders (</span><br><span class="line">  id bigserial <span class="keyword">PRIMARY KEY</span>,</span><br><span class="line">  created_at timestamptz <span class="keyword">NOT NULL</span>,</span><br><span class="line">  amount <span class="type">numeric</span>(<span class="number">12</span>,<span class="number">2</span>) <span class="keyword">NOT NULL</span></span><br><span class="line">);</span><br><span class="line"><span class="keyword">INSERT INTO</span> orders (created_at, amount)</span><br><span class="line"><span class="keyword">SELECT</span> now() <span class="operator">-</span> (g <span class="operator">%</span> <span class="number">86400</span>) <span class="operator">*</span> <span class="type">interval</span> <span class="string">&#x27;1 second&#x27;</span>, (g <span class="operator">%</span> <span class="number">1000</span>)</span><br><span class="line"><span class="keyword">FROM</span> generate_series(<span class="number">1</span>, <span class="number">1000000</span>) g;</span><br><span class="line"><span class="keyword">CREATE</span> INDEX idx_orders_created_at <span class="keyword">ON</span> orders (created_at) INCLUDE (amount);</span><br><span class="line">ANALYZE orders;</span><br><span class="line"></span><br><span class="line">EXPLAIN (ANALYZE, BUFFERS)</span><br><span class="line"><span class="keyword">SELECT</span> <span class="built_in">count</span>(<span class="operator">*</span>) <span class="keyword">FROM</span> orders <span class="keyword">WHERE</span> created_at <span class="operator">&gt;</span> now() <span class="operator">-</span> <span class="type">interval</span> <span class="string">&#x27;1 hour&#x27;</span>;</span><br><span class="line"><span class="comment">-- Index Only Scan ..., Heap Fetches: 大量</span></span><br><span class="line"></span><br><span class="line">VACUUM orders;</span><br><span class="line"></span><br><span class="line">EXPLAIN (ANALYZE, BUFFERS)</span><br><span class="line"><span class="keyword">SELECT</span> <span class="built_in">count</span>(<span class="operator">*</span>) <span class="keyword">FROM</span> orders <span class="keyword">WHERE</span> created_at <span class="operator">&gt;</span> now() <span class="operator">-</span> <span class="type">interval</span> <span class="string">&#x27;1 hour&#x27;</span>;</span><br><span class="line"><span class="comment">-- Heap Fetches: 0 (或接近 0)</span></span><br></pre></td></tr></table></figure>
+
+<p>这里还有一个容易困惑的点：<strong>刚插入的数据，<code>ANALYZE</code> 不会设置 VM 位，只有 <code>VACUUM</code> 会</strong>。很多人跑完 <code>ANALYZE</code> 看到统计信息更新了，就以为优化器该选 Index-Only Scan 了——计划是选了，但执行时全部回表。</p>
+<h2 id="四、谁在阻止-VM-位被设置"><a href="#四、谁在阻止-VM-位被设置" class="headerlink" title="四、谁在阻止 VM 位被设置"></a>四、谁在阻止 VM 位被设置</h2><p>VM 位不是「VACUUM 想设就能设」。它必须满足：<strong>页上没有任何元组可能对未来某个仍活跃的快照可见的旧版本</strong>。换句话说，VACUUM 要能确定一个全局的「可见性水位」，而下面这些东西会把水位按死：</p>
+<h3 id="1-长事务与老快照"><a href="#1-长事务与老快照" class="headerlink" title="1. 长事务与老快照"></a>1. 长事务与老快照</h3><figure class="highlight sql"><table><tr><td class="gutter"><pre><span class="line">1</span><br><span class="line">2</span><br><span class="line">3</span><br><span class="line">4</span><br><span class="line">5</span><br><span class="line">6</span><br><span class="line">7</span><br><span class="line">8</span><br><span class="line">9</span><br></pre></td><td class="code"><pre><span class="line"><span class="comment">-- 谁挡着 xmin 水位？</span></span><br><span class="line"><span class="keyword">SELECT</span> pid, state, backend_xmin, xact_start, query</span><br><span class="line"><span class="keyword">FROM</span> pg_stat_activity</span><br><span class="line"><span class="keyword">WHERE</span> backend_xmin <span class="keyword">IS</span> <span class="keyword">NOT NULL</span></span><br><span class="line"><span class="keyword">ORDER</span> <span class="keyword">BY</span> backend_xmin;</span><br><span class="line"></span><br><span class="line"><span class="comment">-- 复制槽也会保留旧版本</span></span><br><span class="line"><span class="keyword">SELECT</span> slot_name, xmin, catalog_xmin, active</span><br><span class="line"><span class="keyword">FROM</span> pg_replication_slots;</span><br></pre></td></tr></table></figure>
+
+<p>一个开了 6 小时没提交的只读事务、一个失活但没删的逻辑复制槽，都会让 VACUUM 无法回收那段时间之后的旧版本，VM 位自然设不上。这跟 <code>mysql-innodb-purge-history-list</code> 篇里说的 History List 被长事务拖住是同一个道理，只是 PostgreSQL 的表现是「Index-Only Scan 失效」，MySQL 的表现是「undo 膨胀」。</p>
+<h3 id="2-autovacuum-阈值不够"><a href="#2-autovacuum-阈值不够" class="headerlink" title="2. autovacuum 阈值不够"></a>2. autovacuum 阈值不够</h3><p>默认 <code>autovacuum_vacuum_scale_factor = 0.2</code>，意思是表有 20% 的行被更新&#x2F;删除才触发。一张 1 亿行的表要改 2000 万行才轮到 vacuum——这期间几乎所有页都不是 all-visible。</p>
+<figure class="highlight sql"><table><tr><td class="gutter"><pre><span class="line">1</span><br><span class="line">2</span><br><span class="line">3</span><br><span class="line">4</span><br><span class="line">5</span><br></pre></td><td class="code"><pre><span class="line"><span class="keyword">ALTER TABLE</span> orders <span class="keyword">SET</span> (</span><br><span class="line">  autovacuum_vacuum_scale_factor <span class="operator">=</span> <span class="number">0.02</span>,</span><br><span class="line">  autovacuum_vacuum_threshold <span class="operator">=</span> <span class="number">5000</span>,</span><br><span class="line">  autovacuum_vacuum_cost_delay <span class="operator">=</span> <span class="number">2</span></span><br><span class="line">);</span><br></pre></td></tr></table></figure>
+
+<p>对<strong>只插入</strong>的表，PG 13+ 还有一个专门的参数：<code>autovacuum_vacuum_insert_threshold</code>（默认 1000）和 <code>autovacuum_vacuum_insert_scale_factor</code>（默认 0.2）。如果不设，纯追加表可能很久都不会被 vacuum，导致 Index-Only Scan 一直回表——这就是很多「日志表、事件表」明明没更新却 <code>Heap Fetches</code> 爆表的原因。</p>
+<h3 id="3-高频更新让-all-visible-无法维持"><a href="#3-高频更新让-all-visible-无法维持" class="headerlink" title="3. 高频更新让 all-visible 无法维持"></a>3. 高频更新让 all-visible 无法维持</h3><p>更新会产生新版本，直到 VACUUM 清理完之前，该页不可能 all-visible。更新越频繁，VM 位的「保鲜期」越短。HOT 更新（更新非索引列）能减少索引膨胀，但同样需要 vacuum 才能重新置位。</p>
+<h3 id="4-索引本身没覆盖"><a href="#4-索引本身没覆盖" class="headerlink" title="4. 索引本身没覆盖"></a>4. 索引本身没覆盖</h3><p><code>SELECT *</code> 永远不会是 Index-Only Scan。<code>SELECT id, amount</code> 而没有把 <code>amount</code> 放进 <code>INCLUDE</code>，也一样。看计划时不要只看节点名，要看 <code>Heap Fetches</code> 和 <code>Buffers</code>。</p>
+<h2 id="五、运维清单与几个反直觉点"><a href="#五、运维清单与几个反直觉点" class="headerlink" title="五、运维清单与几个反直觉点"></a>五、运维清单与几个反直觉点</h2><p><strong>清单一：看比例，不看绝对值。</strong> <code>relallvisible / relpages</code> 低于 90% 就值得查原因；低于 50% 基本可以确定 vacuum 被什么挡住了。</p>
+<p><strong>清单二：<code>VACUUM (VERBOSE)</code> 看页数变化。</strong> 不要在生产高峰期手动 <code>VACUUM FULL</code>（会拿 <code>ACCESS EXCLUSIVE</code> 锁并重写整表），需要回收空间用 <code>pg_repack</code> 或 <code>VACUUM (INDEX_CLEANUP ON)</code>。</p>
+<p><strong>清单三：只读副本同样吃这套。</strong> 物理复制会把 VM 一起复制过去，但 hint bits 不会通过 WAL 传（因为它们不记 WAL），副本第一次读仍可能补写；VM 位本身是 WAL 记录的（VACUUM 的日志会传播），所以主库 vacuum 完，副本的 Index-Only Scan 也会变好。</p>
+<p><strong>清单四：冻结与可见性是两个位。</strong> <code>ALL_FROZEN</code> 是给 anti-wraparound vacuum 加速用的，逻辑上它蕴含 <code>ALL_VISIBLE</code>。如果 <code>pg_check_frozen</code> 报出不一致，通常意味着崩溃恢复或 <code>pg_visibility</code> 层面的异常，需要 <code>VACUUM (FREEZE)</code> 修复后复查。</p>
+<p><strong>反直觉点：hint bits 让 SELECT 产生写。</strong> 在只读报表库上跑大规模 <code>SELECT</code>，可能带来可观的写流量和 WAL（取决于是否开启 checksum 与页面脏化），如果底层是只读介质（比如某些对象存储挂载），甚至会出现「只读查询报错」。排查时用 <code>pg_stat_statements</code> 看不出来，要看 <code>pg_stat_user_tables.n_tup_hot_upd</code> 和实际的 dirty buffer 指标。</p>
+<h2 id="六、面试追问：五个常见问题"><a href="#六、面试追问：五个常见问题" class="headerlink" title="六、面试追问：五个常见问题"></a>六、面试追问：五个常见问题</h2><p><strong>Q1：Index-Only Scan 一定要有 <code>VACUUM</code> 吗？</strong><br>不一定，但如果没有 VM 置位，它退化成「Index Scan + heap fetch」，性能接近普通索引扫描。理论上优化器仍可能选 Index-Only Scan 节点，但 <code>Heap Fetches</code> 会告诉你没省下多少。</p>
+<p><strong>Q2：为什么 <code>SELECT count(*)</code> 比 <code>SELECT count(id)</code> 更容易走 Index-Only Scan？</strong><br>后者需要 <code>id</code> 在索引里（主键索引当然有），前者不需要任何列。两者都依赖 VM，区别只在索引是否覆盖。</p>
+<p><strong>Q3：VM 位是精确的还是保守的？</strong><br>保守的：VACUUM 宁可漏标也不会错标。所以 <code>Heap Fetches</code> 大于 0 只能说明「可能有可见性问题」，不代表一定有死元组。</p>
+<p><strong>Q4：<code>pg_class.relallvisible</code> 为 0，但表是只读的，为什么？</strong><br>只读表如果从未被 VACUUM（比如从备份恢复后没跑过），VM 就是空的；另外如果有复制槽长时间不消费，主库的 xmin 水位被拖住，也置不上位。</p>
+<p><strong>Q5：为什么我的 <code>Heap Fetches</code> 在夜间 vacuum 之后又涨回去了？</strong><br>看是否有大批量更新&#x2F;插入、长事务、或者 <code>autovacuum_vacuum_insert_threshold</code> 没配导致插入表永远等不到 vacuum。</p>
+<h2 id="七、Java-侧怎么观测"><a href="#七、Java-侧怎么观测" class="headerlink" title="七、Java 侧怎么观测"></a>七、Java 侧怎么观测</h2><p>DBA 不会天天盯着 <code>pg_class</code>，把这条指标接进应用的巡检里更现实：</p>
+<figure class="highlight java"><table><tr><td class="gutter"><pre><span class="line">1</span><br><span class="line">2</span><br><span class="line">3</span><br><span class="line">4</span><br><span class="line">5</span><br><span class="line">6</span><br><span class="line">7</span><br><span class="line">8</span><br><span class="line">9</span><br><span class="line">10</span><br><span class="line">11</span><br><span class="line">12</span><br><span class="line">13</span><br><span class="line">14</span><br><span class="line">15</span><br><span class="line">16</span><br><span class="line">17</span><br><span class="line">18</span><br><span class="line">19</span><br><span class="line">20</span><br><span class="line">21</span><br><span class="line">22</span><br></pre></td><td class="code"><pre><span class="line"><span class="keyword">public</span> <span class="keyword">record</span> <span class="title class_">IndexOnlyScanHealth</span><span class="params">(</span></span><br><span class="line"><span class="params">        String relname, <span class="type">long</span> relpages, <span class="type">long</span> relallvisible, <span class="type">double</span> visiblePct)</span> &#123;&#125;</span><br><span class="line"></span><br><span class="line"><span class="keyword">public</span> List&lt;IndexOnlyScanHealth&gt; <span class="title function_">checkVisibility</span><span class="params">(DataSource ds)</span> <span class="keyword">throws</span> SQLException &#123;</span><br><span class="line">    <span class="type">String</span> <span class="variable">sql</span> <span class="operator">=</span> <span class="string">&quot;&quot;&quot;</span></span><br><span class="line"><span class="string">        SELECT relname, relpages, relallvisible,</span></span><br><span class="line"><span class="string">               CASE WHEN relpages = 0 THEN 0</span></span><br><span class="line"><span class="string">                    ELSE round(100.0 * relallvisible / relpages, 2) END AS visible_pct</span></span><br><span class="line"><span class="string">        FROM pg_class</span></span><br><span class="line"><span class="string">        WHERE relkind = &#x27;r&#x27; AND relpages &gt; 10000</span></span><br><span class="line"><span class="string">        ORDER BY relpages DESC</span></span><br><span class="line"><span class="string">        &quot;&quot;&quot;</span>;</span><br><span class="line">    List&lt;IndexOnlyScanHealth&gt; list = <span class="keyword">new</span> <span class="title class_">ArrayList</span>&lt;&gt;();</span><br><span class="line">    <span class="keyword">try</span> (<span class="type">Connection</span> <span class="variable">c</span> <span class="operator">=</span> ds.getConnection(); <span class="type">PreparedStatement</span> <span class="variable">ps</span> <span class="operator">=</span> c.prepareStatement(sql);</span><br><span class="line">         <span class="type">ResultSet</span> <span class="variable">rs</span> <span class="operator">=</span> ps.executeQuery()) &#123;</span><br><span class="line">        <span class="keyword">while</span> (rs.next()) &#123;</span><br><span class="line">            list.add(<span class="keyword">new</span> <span class="title class_">IndexOnlyScanHealth</span>(</span><br><span class="line">                    rs.getString(<span class="number">1</span>), rs.getLong(<span class="number">2</span>), rs.getLong(<span class="number">3</span>), rs.getDouble(<span class="number">4</span>)));</span><br><span class="line">        &#125;</span><br><span class="line">    &#125;</span><br><span class="line">    <span class="keyword">return</span> list;</span><br><span class="line">&#125;</span><br></pre></td></tr></table></figure>
+
+<p>配合 Micrometer 打点，阈值告警（比如低于 80% 且表超过 10 万页），再联动 <code>pg_stat_activity</code> 里 <code>backend_xmin</code> 最老的事务，基本能在十分钟内定位到是「谁挡住了 vacuum」。</p>
+<p>如果是 ShardingSphere 之类的分库分表中间件，注意 <code>pg_class</code> 查询要落到每个物理库，不能只查逻辑库——分片表在每个库上的 vacuum 状态是独立的。</p>
+<h2 id="总结"><a href="#总结" class="headerlink" title="总结"></a>总结</h2><ul>
+<li>Index-Only Scan 的「Only」不是免费的，它靠 <strong>visibility map</strong> 担保堆页全员可见；</li>
+<li>VM 每页 2 bit，一个 8KB 的 VM 页覆盖 32768 个堆页，体积极小；</li>
+<li>VACUUM 才能置位，长事务、复制槽、autovacuum 阈值、纯插入表的 insert 阈值都会让位子失效；</li>
+<li><code>Heap Fetches</code> 是这件事唯一诚实的指标，<code>EXPLAIN (ANALYZE, BUFFERS)</code> 必看；</li>
+<li>hint bits 是可见性判断的缓存，纯 SELECT 也可能弄脏页面，排查冷读抖动时要考虑进去。</li>
+</ul>
+<p>下次看到 <code>Index Only Scan</code> 却慢，先别骂优化器，先问一句：<strong>这张表的 VM 位，上一次是被谁按住的？</strong></p>
+</article><div class="post-copyright"><div class="post-copyright__author"><span class="post-copyright-meta"><i class="fas fa-circle-user fa-fw"></i>文章作者: </span><span class="post-copyright-info"><a href="https://jiweidong.github.io">东哥</a></span></div><div class="post-copyright__type"><span class="post-copyright-meta"><i class="fas fa-square-arrow-up-right fa-fw"></i>文章链接: </span><span class="post-copyright-info"><a href="https://jiweidong.github.io/2026/12/16/postgresql-visibility-map-index-only-scan-deep-dive/">https://jiweidong.github.io/2026/12/16/postgresql-visibility-map-index-only-scan-deep-dive/</a></span></div><div class="post-copyright__notice"><span class="post-copyright-meta"><i class="fas fa-circle-exclamation fa-fw"></i>版权声明: </span><span class="post-copyright-info">本博客所有文章除特别声明外，均采用 <a href="https://creativecommons.org/licenses/by-nc-sa/4.0/" target="_blank">CC BY-NC-SA 4.0</a> 许可协议。转载请注明来源 <a href="https://jiweidong.github.io" target="_blank">东哥的技术博客</a>！</span></div></div><div class="tag_share"><div class="post-meta__tag-list"><a class="post-meta__tags" href="/tags/Java/">Java</a><a class="post-meta__tags" href="/tags/%E6%95%B0%E6%8D%AE%E5%BA%93/">数据库</a><a class="post-meta__tags" href="/tags/%E7%B4%A2%E5%BC%95%E4%BC%98%E5%8C%96/">索引优化</a><a class="post-meta__tags" href="/tags/MVCC/">MVCC</a><a class="post-meta__tags" href="/tags/PostgreSQL/">PostgreSQL</a></div><div class="post-share"><div class="social-share" data-image="/img/butterfly-icon.png" data-sites="facebook,x,wechat,weibo,qq"></div><link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/butterfly-extsrc@1.1.6/sharejs/dist/css/share.min.css" media="print" onload="this.media='all'"><script src="https://cdn.jsdelivr.net/npm/butterfly-extsrc@1.1.6/sharejs/dist/js/social-share.min.js" defer></script></div></div><nav class="pagination-post" id="pagination"><a class="pagination-related full-width" href="/2026/12/16/llm-confidence-calibration-selective-prediction-deep-dive/" title="【AI 体系】LLM 置信度校准与选择性预测：让「不知道」变成可执行的阈值"><div class="cover" style="background: var(--default-bg-color)"></div><div class="info text-right"><div class="info-1"><div class="info-item-1">下一篇</div><div class="info-item-2">【AI 体系】LLM 置信度校准与选择性预测：让「不知道」变成可执行的阈值</div></div><div class="info-2"><div class="info-item-1">【AI 体系】LLM 置信度校准与选择性预测前言「模型说自己有 95% 把握」——这句话值多少钱？ 大多数团队的做法是这样的：先看准确率，觉得「87% 还行」，然后拍一个阈值「置信度低于 0.7 就转人工」。上线两个月后有人发现，模型标 0.9 以上的回答里，实际错误率还有 12%；而标 0.6 的回答，有的比 0.9 的还准。阈值形同虚设。 问题不在于模型「不自信」，而在于：LLM 输出的分数（logprob 或自然语言置信度）不是校准过的概率，而阈值又是按业务代价拍出来的。两者之间缺了一层——校准（calibration），以及建立在校准之上的选择性预测（selective prediction）：什么时候该答、什么时候该拒答、拒答之后走哪条路。 先划清边界：本篇讲的是「概率与阈值」，不涉及「内容对不对」的验证。引用校验、NLI 检查、幻觉检测是上一层的 grounding 问题（见 llm-hallucination-mitigation-grounding-deep-dive），而「反思式」的多轮自我纠错属于 prompt 策略（见 Agent 核心架构篇）。这三件事经常...</div></div></div></a></nav><div class="relatedPosts"><div class="headline"><i class="fas fa-thumbs-up fa-fw"></i><span>相关推荐</span></div><div class="relatedPosts-list"><a class="pagination-related" href="/2026/12/13/postgresql-jsonb-storage-index-query-deep-dive/" title="【PostgreSQL 深挖】JSONB 存储、索引与查询优化深度解析：为什么 GIN 索引没走、为什么 -&gt;&gt; 比 @&gt; 慢 30 倍"><div class="cover" style="background: var(--default-bg-color)"></div><div class="info text-center"><div class="info-1"><div class="info-item-1"><i class="far fa-calendar-alt fa-fw"></i> 2026-12-13</div><div class="info-item-2">【PostgreSQL 深挖】JSONB 存储、索引与查询优化深度解析：为什么 GIN 索引没走、为什么 -&gt;&gt; 比 @&gt; 慢 30 倍</div></div><div class="info-2"><div class="info-item-1">【PostgreSQL 深挖】JSONB 存储、索引与查询优化深度解析前言JSONB 是 PostgreSQL 最容易被误用的类型之一。很多人把它当成「schema -free 的万能列」：用户扩展属性、埋点事件、订单快照、配置项，全塞进一个 jsonb 字段，再建一个 GIN 索引，觉得万事大吉。 上线三个月后，问题集中爆发：  表 800GB，其中 600GB 是 JSONB 和它的 TOAST； GIN 索引 120GB，写入延迟周期性尖刺； 某个 data-&gt;&gt;&#39;status&#39; = &#39;PAID&#39; 的查询死活不走索引，全表扫 40 秒； 更新一个字段，整行重写，WAL 打爆从库延迟。  这些问题不是 PostgreSQL 的锅，而是没有理解 JSONB 的存储格式、操作符语义和索引能力边界。 这篇文章按「存储 → 操作符 → 索引 → Java 落地 → 治理」拆开讲，重点回答三个面试高频问题：  json 和 jsonb 的区别到底是什么（不要只答「一个存文本一个存二进制」）？ 为什么建了 GIN 索引，-&gt;&gt; 查询...</div></div></div></a><a class="pagination-related" href="/2026/11/26/postgresql-mvcc-autovacuum-bloat-deep-dive/" title="【PostgreSQL 深挖】MVCC、VACUUM 与表膨胀治理：从 xmin&#x2F;xmax 到事务 ID 回卷"><div class="cover" style="background: var(--default-bg-color)"></div><div class="info text-center"><div class="info-1"><div class="info-item-1"><i class="far fa-calendar-alt fa-fw"></i> 2026-11-26</div><div class="info-item-2">【PostgreSQL 深挖】MVCC、VACUUM 与表膨胀治理：从 xmin&#x2F;xmax 到事务 ID 回卷</div></div><div class="info-2"><div class="info-item-1">【PostgreSQL 深挖】MVCC、VACUUM 与表膨胀治理前言MySQL 背景的工程师第一次接手 PostgreSQL，最容易产生一种错觉：SQL 差不多、事务差不多、索引也差不多，应该很快就能上手。 然后线上就会出现这些现象：  一张只有 200 万行的表，物理大小 40GB，SELECT count(*) 越来越慢； 磁盘监控天天告警，DELETE 了 80% 的数据，空间一点没释放； 某天凌晨数据库突然只能读不能写，日志里出现 database is not accepting commands to avoid wraparound data loss； pg_stat_activity 里一堆 idle in transaction，autovacuum 明明在跑，死元组却越积越多。  这些问题的根都在同一个地方：PostgreSQL 的 MVCC 是「原地写新版本」，旧版本必须靠 VACUUM 回收。而 MySQL InnoDB 的 MVCC 是「undo 回滚段 + 原地更新」，旧版本由 purge 线程在后台清理。两套机制的运维心智完全不同。 本文从元组结...</div></div></div></a><a class="pagination-related" href="/2026/12/03/postgresql-index-types-gin-gist-brin-deep-dive/" title="【PostgreSQL 深挖】索引类型选型全解析：B-tree、GIN、GiST、BRIN 与部分&#x2F;表达式索引的 Java 落地"><div class="cover" style="background: var(--default-bg-color)"></div><div class="info text-center"><div class="info-1"><div class="info-item-1"><i class="far fa-calendar-alt fa-fw"></i> 2026-12-03</div><div class="info-item-2">【PostgreSQL 深挖】索引类型选型全解析：B-tree、GIN、GiST、BRIN 与部分&#x2F;表达式索引的 Java 落地</div></div><div class="info-2"><div class="info-item-1">【PostgreSQL 深挖】索引类型选型全解析：B-tree、GIN、GiST、BRIN 与部分&#x2F;表达式索引的 Java 落地前言MySQL 的索引世界基本围绕 B+ 树展开，而 PostgreSQL 把索引做成了可插拔的访问方法（Access Method）：B-tree 只是其中一种，此外还有 Hash、GIN、GiST、BRIN、SP-GiST。选错索引类型，轻则慢查询，重则写入放大十倍。 这篇文章解决三个问题：  五种索引各自适合什么数据与什么查询； 部分索引、表达式索引、INCLUDE 覆盖索引怎么用； Java（JPA &#x2F; MyBatis &#x2F; Flyway）落地时有哪些坑。  站内已有 postgresql-mvcc-autovacuum-bloat-deep-dive（MVCC 与膨胀）和 postgresql-performance-ha（高可用），本文专攻索引层，不重复。 一、五种索引访问方法对比   类型 结构 支持操作符 选择性 写入代价 典型场景    B-tree 平衡多路树 = &lt; &gt; BETWEEN IN、...</div></div></div></a><a class="pagination-related" href="/2026/12/14/postgresql-declarative-partitioning-deep-dive/" title="【PostgreSQL 深挖】声明式分区深度解析：分区裁剪、分区数爆炸与 DETACH 的锁真相"><div class="cover" style="background: var(--default-bg-color)"></div><div class="info text-center"><div class="info-1"><div class="info-item-1"><i class="far fa-calendar-alt fa-fw"></i> 2026-12-14</div><div class="info-item-2">【PostgreSQL 深挖】声明式分区深度解析：分区裁剪、分区数爆炸与 DETACH 的锁真相</div></div><div class="info-2"><div class="info-item-1">【PostgreSQL 深挖】声明式分区深度解析：分区裁剪、分区数爆炸与 DETACH 的锁真相前言单表到十亿行之后，问题从来不是「查询慢」这么简单：VACUUM 扫不完、索引深度从 3 层涨到 5 层、按时间归档只能 DELETE 出巨大的 WAL、count(*) 变成灾难。分区是标准解法，但 PostgreSQL 的分区和 MySQL 的分区在实现上几乎是两套东西——MySQL 是「一个表内部的路由」，PostgreSQL 是「父表 + 一堆真实子表的继承式路由」，理解差异才不会踩坑。 这篇文章只讲声明式分区（PARTITION BY），不展开继承式分区的历史包袱，重点回答四个生产中真正会痛的问题：  分区裁剪在什么情况下会失效（尤其是预编译语句）； 分区数量涨到几百上千之后，计划时间为什么会先崩； DETACH PARTITION 到底拿什么锁，为什么「加个分区」会把业务卡住； Java &#x2F; JPA 侧需要注意什么。  一、先看物理结构：父表是空的声明式分区在 PostgreSQL 里是「父表 + 子表」，父表本身不存任何行： 12345678910CREATE...</div></div></div></a><a class="pagination-related" href="/2026/12/11/postgresql-pg-stat-progress-long-task-observability-deep-practice/" title="【PostgreSQL 深挖】长任务进度观测：pg_stat_progress_* 视图族、锁等待归因与 Java 采集"><div class="cover" style="background: var(--default-bg-color)"></div><div class="info text-center"><div class="info-1"><div class="info-item-1"><i class="far fa-calendar-alt fa-fw"></i> 2026-12-11</div><div class="info-item-2">【PostgreSQL 深挖】长任务进度观测：pg_stat_progress_* 视图族、锁等待归因与 Java 采集</div></div><div class="info-2"><div class="info-item-1">【PostgreSQL 深挖】长任务进度观测前言线上有个真实场景：一张 2.4 亿行的订单表加索引，CREATE INDEX CONCURRENTLY 跑了 47 分钟。DBA 问「还要多久」，运维只能看 pg_stat_activity 里那一行 state = active、query = create index concurrently ...，除此之外一无所知。于是有了下面这段对话：  「能不能查进度？」「没有百分比。」「那怎么判断它是不是卡住了？」「看它在等什么 wait_event。」  这不是 PostgreSQL 的缺陷，而是它的设计取向：PG 是进程模型，一个后端进程干一件事，长任务天然没有中间反馈通道。MySQL 早在 performance_schema 里给了阶段表，PG 则是一步步补齐的——从 9.6 的 VACUUM 进度，到 12 的 CREATE INDEX &#x2F; CLUSTER，到 13 的 ANALYZE &#x2F; BASEBACKUP，到 14 的 COPY。 这篇文章把 pg_stat_progress_* 这一族视图讲透：每...</div></div></div></a><a class="pagination-related" href="/2026/12/07/postgresql-pg-stat-statements-query-attribution-deep-practice/" title="【PostgreSQL 深挖】pg_stat_statements 与查询性能归因：queryid 归一化、快照差分与计划漂移"><div class="cover" style="background: var(--default-bg-color)"></div><div class="info text-center"><div class="info-1"><div class="info-item-1"><i class="far fa-calendar-alt fa-fw"></i> 2026-12-07</div><div class="info-item-2">【PostgreSQL 深挖】pg_stat_statements 与查询性能归因：queryid 归一化、快照差分与计划漂移</div></div><div class="info-2"><div class="info-item-1">【PostgreSQL 深挖】pg_stat_statements 与查询性能归因前言PostgreSQL 的性能排查有一个绕不开的扩展：pg_stat_statements。几乎每篇 PG 调优文章都会写一句 CREATE EXTENSION pg_stat_statements; 然后 ORDER BY total_exec_time DESC LIMIT 10。 但真正上线之后你会发现，这个视图有几个非常容易踩的坑：  排第一的永远是 COMMIT，排第二的是 BEGIN； 一个慢查询被拆成了 5 个 queryid，因为 IN 列表长度不同； 明明周末跑批很慢，但 total_exec_time 排名里找不到它，因为它一天只跑一次； 加完索引后 mean_exec_time 降了，但业务变慢，因为 calls 涨了 10 倍； 视图里有个 queryid 突然消失，因为 pg_stat_statements.max 满了被淘汰。  这篇文章讲清楚 pg_stat_statements 的数据模型、归一化规则、差分采集方法与计划漂移识别，并给出 Java 侧的采集实现。  ...</div></div></div></a></div></div></div><div class="aside-content" id="aside-content"><div class="card-widget card-info text-center"><div class="avatar-img"><img src="/img/butterfly-icon.png" onerror="this.onerror=null;this.src='/img/friend_404.gif'" alt="avatar"/></div><div class="author-info-name">东哥</div><div class="author-info-description">Java、SpringBoot、后端技术分享</div><div class="site-data"><a href="/archives/"><div class="headline">文章</div><div class="length-num">1082</div></a><a href="/tags/"><div class="headline">标签</div><div class="length-num">1155</div></a><a href="/categories/"><div class="headline">分类</div><div class="length-num">261</div></a></div><a id="card-info-btn" target="_blank" rel="noopener" href="https://github.com/jiweidong"><i class="fab fa-github"></i><span>关注我</span></a><div class="card-info-social-icons"><a class="social-icon" href="https://github.com/jiweidong" target="_blank" title="GitHub"><i class="fab fa-github" style="color: #24292e;"></i></a></div></div><div class="card-widget card-announcement"><div class="item-headline"><i class="fas fa-bullhorn fa-shake"></i><span>公告</span></div><div class="announcement_content">欢迎来到我的博客！分享技术和生活。</div></div><div class="sticky_layout"><div class="card-widget" id="card-toc"><div class="item-headline"><i class="fas fa-stream"></i><span>目录</span><span class="toc-percentage"></span></div><div class="toc-content"><ol class="toc"><li class="toc-item toc-level-1"><a class="toc-link" href="#%E3%80%90PostgreSQL-%E6%B7%B1%E6%8C%96%E3%80%91%E5%8F%AF%E8%A7%81%E6%80%A7%E6%98%A0%E5%B0%84%E3%80%81hint-bits-%E4%B8%8E-Index-Only-Scan"><span class="toc-number">1.</span> <span class="toc-text">【PostgreSQL 深挖】可见性映射、hint bits 与 Index-Only Scan</span></a><ol class="toc-child"><li class="toc-item toc-level-2"><a class="toc-link" href="#%E5%89%8D%E8%A8%80"><span class="toc-number">1.1.</span> <span class="toc-text">前言</span></a></li><li class="toc-item toc-level-2"><a class="toc-link" href="#%E4%B8%80%E3%80%81%E5%A0%86%E9%A1%B5%E4%B8%8A%E7%9A%84%E5%8F%AF%E8%A7%81%E6%80%A7%EF%BC%9AMVCC-%E7%9A%84%E4%BB%A3%E4%BB%B7"><span class="toc-number">1.2.</span> <span class="toc-text">一、堆页上的可见性：MVCC 的代价</span></a></li><li class="toc-item toc-level-2"><a class="toc-link" href="#%E4%BA%8C%E3%80%81visibility-map-%E6%98%AF%E4%BB%80%E4%B9%88"><span class="toc-number">1.3.</span> <span class="toc-text">二、visibility map 是什么</span></a></li><li class="toc-item toc-level-2"><a class="toc-link" href="#%E4%B8%89%E3%80%81Index-Only-Scan-%E5%88%B0%E5%BA%95%E6%80%8E%E4%B9%88%E5%88%A4%E5%AE%9A"><span class="toc-number">1.4.</span> <span class="toc-text">三、Index-Only Scan 到底怎么判定</span></a></li><li class="toc-item toc-level-2"><a class="toc-link" href="#%E5%9B%9B%E3%80%81%E8%B0%81%E5%9C%A8%E9%98%BB%E6%AD%A2-VM-%E4%BD%8D%E8%A2%AB%E8%AE%BE%E7%BD%AE"><span class="toc-number">1.5.</span> <span class="toc-text">四、谁在阻止 VM 位被设置</span></a><ol class="toc-child"><li class="toc-item toc-level-3"><a class="toc-link" href="#1-%E9%95%BF%E4%BA%8B%E5%8A%A1%E4%B8%8E%E8%80%81%E5%BF%AB%E7%85%A7"><span class="toc-number">1.5.1.</span> <span class="toc-text">1. 长事务与老快照</span></a></li><li class="toc-item toc-level-3"><a class="toc-link" href="#2-autovacuum-%E9%98%88%E5%80%BC%E4%B8%8D%E5%A4%9F"><span class="toc-number">1.5.2.</span> <span class="toc-text">2. autovacuum 阈值不够</span></a></li><li class="toc-item toc-level-3"><a class="toc-link" href="#3-%E9%AB%98%E9%A2%91%E6%9B%B4%E6%96%B0%E8%AE%A9-all-visible-%E6%97%A0%E6%B3%95%E7%BB%B4%E6%8C%81"><span class="toc-number">1.5.3.</span> <span class="toc-text">3. 高频更新让 all-visible 无法维持</span></a></li><li class="toc-item toc-level-3"><a class="toc-link" href="#4-%E7%B4%A2%E5%BC%95%E6%9C%AC%E8%BA%AB%E6%B2%A1%E8%A6%86%E7%9B%96"><span class="toc-number">1.5.4.</span> <span class="toc-text">4. 索引本身没覆盖</span></a></li></ol></li><li class="toc-item toc-level-2"><a class="toc-link" href="#%E4%BA%94%E3%80%81%E8%BF%90%E7%BB%B4%E6%B8%85%E5%8D%95%E4%B8%8E%E5%87%A0%E4%B8%AA%E5%8F%8D%E7%9B%B4%E8%A7%89%E7%82%B9"><span class="toc-number">1.6.</span> <span class="toc-text">五、运维清单与几个反直觉点</span></a></li><li class="toc-item toc-level-2"><a class="toc-link" href="#%E5%85%AD%E3%80%81%E9%9D%A2%E8%AF%95%E8%BF%BD%E9%97%AE%EF%BC%9A%E4%BA%94%E4%B8%AA%E5%B8%B8%E8%A7%81%E9%97%AE%E9%A2%98"><span class="toc-number">1.7.</span> <span class="toc-text">六、面试追问：五个常见问题</span></a></li><li class="toc-item toc-level-2"><a class="toc-link" href="#%E4%B8%83%E3%80%81Java-%E4%BE%A7%E6%80%8E%E4%B9%88%E8%A7%82%E6%B5%8B"><span class="toc-number">1.8.</span> <span class="toc-text">七、Java 侧怎么观测</span></a></li><li class="toc-item toc-level-2"><a class="toc-link" href="#%E6%80%BB%E7%BB%93"><span class="toc-number">1.9.</span> <span class="toc-text">总结</span></a></li></ol></li></ol></div></div><div class="card-widget card-recent-post"><div class="item-headline"><i class="fas fa-history"></i><span>最新文章</span></div><div class="aside-list"><div class="aside-list-item no-cover"><div class="content"><a class="title" href="/2026/12/16/java-llm-request-cancellation-propagation-deep-practice/" title="【Java AI】LLM 流式请求的取消传播与资源回收：客户端断开之后，上游还在生成">【Java AI】LLM 流式请求的取消传播与资源回收：客户端断开之后，上游还在生成</a><time datetime="2026-12-16T00:00:00.000Z" title="发表于 2026-12-16 08:00:00">2026-12-16</time></div></div><div class="aside-list-item no-cover"><div class="content"><a class="title" href="/2026/12/16/kafka-fetch-session-incremental-fetch-deep-dive/" title="【Kafka 底层】FetchSession 与增量拉取深度解析：一个 FetchRequest 里到底省掉了什么">【Kafka 底层】FetchSession 与增量拉取深度解析：一个 FetchRequest 里到底省掉了什么</a><time datetime="2026-12-16T00:00:00.000Z" title="发表于 2026-12-16 08:00:00">2026-12-16</time></div></div><div class="aside-list-item no-cover"><div class="content"><a class="title" href="/2026/12/16/linux-pmu-hardware-counters-java-deep-dive/" title="【性能调优】PMU 硬件性能计数器与 Java：IPC、分支预测失败和 Top-Down 分析">【性能调优】PMU 硬件性能计数器与 Java：IPC、分支预测失败和 Top-Down 分析</a><time datetime="2026-12-16T00:00:00.000Z" title="发表于 2026-12-16 08:00:00">2026-12-16</time></div></div><div class="aside-list-item no-cover"><div class="content"><a class="title" href="/2026/12/16/llm-confidence-calibration-selective-prediction-deep-dive/" title="【AI 体系】LLM 置信度校准与选择性预测：让「不知道」变成可执行的阈值">【AI 体系】LLM 置信度校准与选择性预测：让「不知道」变成可执行的阈值</a><time datetime="2026-12-16T00:00:00.000Z" title="发表于 2026-12-16 08:00:00">2026-12-16</time></div></div><div class="aside-list-item no-cover"><div class="content"><a class="title" href="/2026/12/16/postgresql-visibility-map-index-only-scan-deep-dive/" title="【PostgreSQL 深挖】可见性映射、hint bits 与 Index-Only Scan：一条查询到底少读了几页">【PostgreSQL 深挖】可见性映射、hint bits 与 Index-Only Scan：一条查询到底少读了几页</a><time datetime="2026-12-16T00:00:00.000Z" title="发表于 2026-12-16 08:00:00">2026-12-16</time></div></div></div></div></div></div></main><footer id="footer"><div class="footer-other"><div class="footer-copyright"><span class="copyright">&copy;&nbsp;2025 - 2026 By 东哥</span></div><div class="footer_custom_text"><div style="line-height: 1.8;">
+  <span>❤️ 分享Java、SpringBoot、后端技术</span><br>
+  <span><a href="https://github.com/jiweidong/" target="_blank" rel="noopener">京ICP备2026000001号</a></span><br>
+  <span><a href="https://github.com/jiweidong" target="_blank" rel="noopener">GitHub</a> | 
+  <a href="/sitemap.xml" target="_blank">站点地图</a></span>
+</div>
+</div></div></footer></div><div id="rightside"><div id="rightside-config-hide"><button id="readmode" type="button" title="阅读模式"><i class="fas fa-book-open"></i></button><button id="darkmode" type="button" title="日间和夜间模式切换"><i class="fas fa-adjust"></i></button><button id="hide-aside-btn" type="button" title="单栏和双栏切换"><i class="fas fa-arrows-alt-h"></i></button></div><div id="rightside-config-show"><button id="rightside-config" type="button" title="设置"><i class="fas fa-cog fa-spin"></i></button><button class="close" id="mobile-toc-button" type="button" title="目录"><i class="fas fa-list-ul"></i></button><button id="go-up" type="button" title="回到顶部"><span class="scroll-percent"></span><i class="fas fa-arrow-up"></i></button></div></div><div><script src="/js/utils.js?v=5.6.1"></script><script src="/js/main.js?v=5.6.1"></script><div class="js-pjax"></div><script async data-pjax src="//busuanzi.ibruce.info/busuanzi/2.3/busuanzi.pure.mini.js"></script></div></body></html>
