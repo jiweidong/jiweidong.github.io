@@ -1,0 +1,411 @@
+<!DOCTYPE html><html lang="zh-CN" data-theme="light"><head><meta charset="UTF-8"><meta http-equiv="X-UA-Compatible" content="IE=edge"><meta name="viewport" content="width=device-width, initial-scale=1.0,viewport-fit=cover"><title>【MySQL 治理】undo 表空间截断与临时表空间深度解析：innodb_undo_log_truncate 与 ibtmp1 膨胀 | 东哥的技术博客</title><meta name="author" content="东哥"><meta name="copyright" content="东哥"><meta name="format-detection" content="telephone=no"><meta name="theme-color" content="#ffffff"><meta name="description" content="【MySQL 治理】undo 表空间截断与临时表空间深度解析前言线上磁盘告警，进去一看： 123-rw-r----- 1 mysql mysql  12G  ibtmp1-rw-r----- 1 mysql mysql 1.1G  undo_001-rw-r----- 1 mysql mysql 1.1G  undo_002  ibtmp1 12G——但业务说「我们没建临时表」。undo_001">
+<meta property="og:type" content="article">
+<meta property="og:title" content="【MySQL 治理】undo 表空间截断与临时表空间深度解析：innodb_undo_log_truncate 与 ibtmp1 膨胀">
+<meta property="og:url" content="https://jiweidong.github.io/2026/12/17/mysql-undo-tablespace-truncate-ibtmp-governance-deep-dive/index.html">
+<meta property="og:site_name" content="东哥的技术博客">
+<meta property="og:description" content="【MySQL 治理】undo 表空间截断与临时表空间深度解析前言线上磁盘告警，进去一看： 123-rw-r----- 1 mysql mysql  12G  ibtmp1-rw-r----- 1 mysql mysql 1.1G  undo_001-rw-r----- 1 mysql mysql 1.1G  undo_002  ibtmp1 12G——但业务说「我们没建临时表」。undo_001">
+<meta property="og:locale" content="zh_CN">
+<meta property="og:image" content="https://jiweidong.github.io/img/butterfly-icon.png">
+<meta property="article:published_time" content="2026-12-17T00:00:00.000Z">
+<meta property="article:modified_time" content="2026-12-17T00:02:29.663Z">
+<meta property="article:author" content="东哥">
+<meta property="article:tag" content="InnoDB">
+<meta property="article:tag" content="MySQL">
+<meta property="article:tag" content="undo">
+<meta property="article:tag" content="临时表空间">
+<meta property="article:tag" content="容量治理">
+<meta name="twitter:card" content="summary">
+<meta name="twitter:image" content="https://jiweidong.github.io/img/butterfly-icon.png"><script type="application/ld+json">{
+  "@context": "https://schema.org",
+  "@type": "BlogPosting",
+  "headline": "【MySQL 治理】undo 表空间截断与临时表空间深度解析：innodb_undo_log_truncate 与 ibtmp1 膨胀",
+  "url": "https://jiweidong.github.io/2026/12/17/mysql-undo-tablespace-truncate-ibtmp-governance-deep-dive/",
+  "image": "https://jiweidong.github.io/img/butterfly-icon.png",
+  "datePublished": "2026-12-17T00:00:00.000Z",
+  "dateModified": "2026-12-17T00:02:29.663Z",
+  "author": [
+    {
+      "@type": "Person",
+      "name": "东哥",
+      "url": "https://jiweidong.github.io"
+    }
+  ]
+}</script><link rel="shortcut icon" href="/img/favicon.png"><link rel="canonical" href="https://jiweidong.github.io/2026/12/17/mysql-undo-tablespace-truncate-ibtmp-governance-deep-dive/index.html"><link rel="preconnect" href="//cdn.jsdelivr.net"/><link rel="preconnect" href="//busuanzi.ibruce.info"/><link rel="stylesheet" href="/css/index.css?v=5.6.1"><link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/@fortawesome/fontawesome-free@7.3.1/css/all.min.css"><script>
+    (() => {
+      
+    const saveToLocal = {
+      set: (key, value, ttl) => {
+        const data = { value }
+
+        if (ttl != null) {
+          data.expiry = Date.now() + ttl * 86400000
+        }
+
+        localStorage.setItem(key, JSON.stringify(data))
+      },
+      get: key => {
+        const itemStr = localStorage.getItem(key)
+        if (!itemStr) return
+
+        try {
+          const data = JSON.parse(itemStr)
+
+          if (data.expiry && Date.now() > data.expiry) {
+            localStorage.removeItem(key)
+            return
+          }
+
+          return data.value
+        } catch {
+          localStorage.removeItem(key)
+        }
+      }
+    }
+
+    const scriptCache = new Map()
+    const cssCache = new Map()
+    window.btf = {
+      saveToLocal,
+      getScript: (url, attr = {}) => {
+        if (scriptCache.has(url)) {
+          return scriptCache.get(url)
+        }
+
+        const promise = new Promise((resolve, reject) => {
+          const script = document.createElement('script')
+
+          script.src = url
+          script.async = true
+
+          for (const key in attr) {
+            script.setAttribute(key, attr[key])
+          }
+
+          script.onload = resolve
+          script.onerror = reject
+
+          document.head.appendChild(script)
+        })
+
+        scriptCache.set(url, promise)
+
+        return promise
+      },
+      getCSS: (url, id) => {
+        if (cssCache.has(url)) {
+          return cssCache.get(url)
+        }
+
+        const promise = new Promise((resolve, reject) => {
+          const link = document.createElement('link')
+
+          link.rel = 'stylesheet'
+          link.href = url
+
+          if (id) {
+            link.id = id
+          }
+
+          link.onload = resolve
+          link.onerror = reject
+
+          document.head.appendChild(link)
+        })
+
+        cssCache.set(url, promise)
+
+        return promise
+      },
+      addGlobalFn: (key, fn, name = false, parent = window) => {
+        if (!false && key.startsWith('pjax')) return
+        const globalFn = parent.globalFn || {}
+        globalFn[key] = globalFn[key] || {}
+        globalFn[key][name || Object.keys(globalFn[key]).length] = fn
+        parent.globalFn = globalFn
+      }
+    }
+  
+      
+      const metaThemeColor = document.querySelector('meta[name="theme-color"]')
+      const activateDarkMode = () => {
+        document.documentElement.dataset.theme = 'dark'
+        if (metaThemeColor !== null) {
+          metaThemeColor.setAttribute('content', '#0d0d0d')
+        }
+      }
+      const activateLightMode = () => {
+        document.documentElement.dataset.theme = 'light'
+        if (metaThemeColor !== null) {
+          metaThemeColor.setAttribute('content', '#ffffff')
+        }
+      }
+
+      btf.activateDarkMode = activateDarkMode
+      btf.activateLightMode = activateLightMode
+
+      const theme = saveToLocal.get('theme')
+    
+          theme === 'dark' ? activateDarkMode() : theme === 'light' ? activateLightMode() : null
+        
+      
+      const asideStatus = saveToLocal.get('aside-status')
+      if (asideStatus !== undefined) {
+        document.documentElement.classList.toggle('hide-aside', asideStatus === 'hide')
+      }
+    
+      
+    const detectApple = () => {
+      if (/iPad|iPhone|iPod|Macintosh/.test(navigator.userAgent)) {
+        document.documentElement.classList.add('apple')
+      }
+    }
+    detectApple()
+  
+    })()
+  </script><script>const GLOBAL_CONFIG = {
+  root: '/',
+  algolia: undefined,
+  localSearch: undefined,
+  translate: undefined,
+  highlight: {"plugin":"highlight.js","highlightCopy":true,"highlightLang":true,"highlightHeightLimit":false,"highlightFullpage":false,"highlightMacStyle":false},
+  copy: {
+    success: '复制成功',
+    error: '复制失败',
+    noSupport: '浏览器不支持'
+  },
+  relativeDate: {
+    homepage: false,
+    post: false
+  },
+  runtime: '',
+  dateSuffix: {
+    just: '刚刚',
+    min: '分钟前',
+    hour: '小时前',
+    day: '天前',
+    month: '个月前'
+  },
+  copyright: undefined,
+  lightbox: 'null',
+  Snackbar: undefined,
+  infinitegrid: {
+    js: 'https://cdn.jsdelivr.net/npm/@egjs/infinitegrid@4.13.0/dist/infinitegrid.min.js',
+    buttonText: '加载更多'
+  },
+  isPhotoFigcaption: false,
+  islazyloadPlugin: false,
+  isAnchor: false,
+  percent: {
+    toc: true,
+    rightside: false,
+  },
+  autoDarkmode: false
+}</script><script id="config-diff">var GLOBAL_CONFIG_SITE = {
+  title: '【MySQL 治理】undo 表空间截断与临时表空间深度解析：innodb_undo_log_truncate 与 ibtmp1 膨胀',
+  isHighlightShrink: false,
+  isToc: true,
+  pageType: 'post'
+}</script><link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/font-awesome/6.0.0-beta3/css/all.min.css"><meta name="generator" content="Hexo 8.1.2"></head><body><div id="sidebar"><div id="menu-mask"></div><div id="sidebar-menus"><div class="avatar-img text-center"><img src="/img/butterfly-icon.png" onerror="this.onerror=null;this.src='/img/friend_404.gif'" alt="avatar"/></div><div class="site-data text-center"><a href="/archives/"><div class="headline">文章</div><div class="length-num">1087</div></a><a href="/tags/"><div class="headline">标签</div><div class="length-num">1163</div></a><a href="/categories/"><div class="headline">分类</div><div class="length-num">262</div></a></div><div class="menus_items"><div class="menus_item"><a class="site-page" href="/"><i class="fa-fw fas fa-home"></i><span> 首页</span></a></div><div class="menus_item"><a class="site-page" href="/archives/"><i class="fa-fw fas fa-archive"></i><span> 归档</span></a></div><div class="menus_item"><a class="site-page" href="/categories/"><i class="fa-fw fas fa-folder-open"></i><span> 分类</span></a></div><div class="menus_item"><a class="site-page" href="/tags/"><i class="fa-fw fas fa-tags"></i><span> 标签</span></a></div><div class="menus_item"><a class="site-page" href="/about/"><i class="fa-fw fas fa-heart"></i><span> 关于</span></a></div></div></div></div><div class="post" id="body-wrap"><header class="post-bg" id="page-header"><nav id="nav"><span id="blog-info"><a class="nav-site-title" href="/"><span class="site-name">东哥的技术博客</span></a><a class="nav-page-title" href="/"><span class="site-name">【MySQL 治理】undo 表空间截断与临时表空间深度解析：innodb_undo_log_truncate 与 ibtmp1 膨胀</span><span class="site-name"><i class="fa-solid fa-circle-arrow-left"></i><span>  返回首页</span></span></a></span><div id="menus"><div class="menus_items"><div class="menus_item"><a class="site-page" href="/"><i class="fa-fw fas fa-home"></i><span> 首页</span></a></div><div class="menus_item"><a class="site-page" href="/archives/"><i class="fa-fw fas fa-archive"></i><span> 归档</span></a></div><div class="menus_item"><a class="site-page" href="/categories/"><i class="fa-fw fas fa-folder-open"></i><span> 分类</span></a></div><div class="menus_item"><a class="site-page" href="/tags/"><i class="fa-fw fas fa-tags"></i><span> 标签</span></a></div><div class="menus_item"><a class="site-page" href="/about/"><i class="fa-fw fas fa-heart"></i><span> 关于</span></a></div></div><div id="toggle-menu"><span class="site-page"><i class="fas fa-bars fa-fw"></i></span></div></div></nav><div id="post-info"><h1 class="post-title">【MySQL 治理】undo 表空间截断与临时表空间深度解析：innodb_undo_log_truncate 与 ibtmp1 膨胀</h1><div id="post-meta"><div class="meta-firstline"><span class="post-meta-date"><i class="far fa-calendar-alt fa-fw post-meta-icon"></i><span class="post-meta-label">发表于</span><time class="post-meta-date-created" datetime="2026-12-17T00:00:00.000Z" title="发表于 2026-12-17 08:00:00">2026-12-17</time><span class="post-meta-separator">|</span><i class="fas fa-history fa-fw post-meta-icon"></i><span class="post-meta-label">更新于</span><time class="post-meta-date-updated" datetime="2026-12-17T00:02:29.663Z" title="更新于 2026-12-17 08:02:29">2026-12-17</time></span><span class="post-meta-categories"><span class="post-meta-separator">|</span><i class="fas fa-inbox fa-fw post-meta-icon"></i><a class="post-meta-categories" href="/categories/MySQL/">MySQL</a></span></div><div class="meta-secondline"><span class="post-meta-separator">|</span><span class="post-meta-pv-cv" id="" data-flag-title=""><i class="far fa-eye fa-fw post-meta-icon"></i><span class="post-meta-label">浏览量:</span><span id="busuanzi_value_page_pv"><i class="fa-solid fa-spinner fa-spin"></i></span></span></div></div></div></header><main class="layout" id="content-inner"><div id="post"><article class="container post-content" id="article-container"><h1 id="【MySQL-治理】undo-表空间截断与临时表空间深度解析"><a href="#【MySQL-治理】undo-表空间截断与临时表空间深度解析" class="headerlink" title="【MySQL 治理】undo 表空间截断与临时表空间深度解析"></a>【MySQL 治理】undo 表空间截断与临时表空间深度解析</h1><h2 id="前言"><a href="#前言" class="headerlink" title="前言"></a>前言</h2><p>线上磁盘告警，进去一看：</p>
+<figure class="highlight plaintext"><table><tr><td class="gutter"><pre><span class="line">1</span><br><span class="line">2</span><br><span class="line">3</span><br></pre></td><td class="code"><pre><span class="line">-rw-r----- 1 mysql mysql  12G  ibtmp1</span><br><span class="line">-rw-r----- 1 mysql mysql 1.1G  undo_001</span><br><span class="line">-rw-r----- 1 mysql mysql 1.1G  undo_002</span><br></pre></td></tr></table></figure>
+
+<p><code>ibtmp1</code> 12G——但业务说「我们没建临时表」。<code>undo_001</code> 两个文件刚好卡在 1G 左右——「不是说 8.0 会自动截断吗？」</p>
+<p>这两个问题几乎是 InnoDB 空间治理里最常见的两个误解：</p>
+<ol>
+<li><strong><code>ibtmp1</code> 不自动缩容，只有重启实例才会重建</strong>；而且它撑大的原因往往不是 <code>CREATE TEMPORARY TABLE</code>，而是<strong>内部临时表</strong>（排序、分组、大 JOIN）。</li>
+<li><strong>undo 表空间能截断，但有前提</strong>：purge 必须把它「吃干净」，且需要至少两个 undo 表空间交替。长事务、长查询、复制延迟会把 History List 拖住，截断永远等不到时机。</li>
+</ol>
+<p>这篇把 undo 截断机制、<code>ibtmp1</code> 膨胀链路、以及 Java 侧怎么提前发现讲清楚。</p>
+<h2 id="一、undo-表空间：为什么它不会「自己变小」"><a href="#一、undo-表空间：为什么它不会「自己变小」" class="headerlink" title="一、undo 表空间：为什么它不会「自己变小」"></a>一、undo 表空间：为什么它不会「自己变小」</h2><h3 id="1-1-undo-的生命周期"><a href="#1-1-undo-的生命周期" class="headerlink" title="1.1 undo 的生命周期"></a>1.1 undo 的生命周期</h3><p>InnoDB 的 undo 不是「事务结束就删」，而是「purge 线程确认没有任何读视图还需要它，才能回收」。一条 MVCC 链条：</p>
+<figure class="highlight plaintext"><table><tr><td class="gutter"><pre><span class="line">1</span><br><span class="line">2</span><br><span class="line">3</span><br></pre></td><td class="code"><pre><span class="line">trx1 开始 → 修改行 → 产生 undo 版本 V1 → 提交</span><br><span class="line">trx2（RR 隔离级别）开始读 → 读取快照，需要 V1</span><br><span class="line">trx1 的 undo 不能回收（purge 被 trx2 的 read view 挡住）</span><br></pre></td></tr></table></figure>
+
+<p>所以 undo 表空间文件的大小取决于两件事：<strong>写入峰值</strong>和<strong>最老读视图的位置</strong>。</p>
+<p>8.0 的默认配置：</p>
+<table>
+<thead>
+<tr>
+<th>参数</th>
+<th>默认值</th>
+<th>说明</th>
+</tr>
+</thead>
+<tbody><tr>
+<td><code>innodb_undo_tablespaces</code></td>
+<td>2</td>
+<td>8.0 起已废弃，最小&#x2F;固定 2</td>
+</tr>
+<tr>
+<td><code>innodb_undo_log_truncate</code></td>
+<td>ON</td>
+<td>自动截断开关</td>
+</tr>
+<tr>
+<td><code>innodb_max_undo_log_size</code></td>
+<td>1G（1073741824）</td>
+<td>超过该值才触发截断</td>
+</tr>
+<tr>
+<td><code>innodb_purge_threads</code></td>
+<td>4</td>
+<td>purge 并发度</td>
+</tr>
+<tr>
+<td><code>innodb_rollback_segments</code></td>
+<td>128</td>
+<td>回滚段数量</td>
+</tr>
+</tbody></table>
+<p>注意：8.0 里 undo 表空间的位置由 <code>innodb_undo_directory</code> 控制，默认在数据目录，文件名 <code>undo_001</code>、<code>undo_002</code>。8.0.14 之后还支持 <code>CREATE UNDO TABLESPACE</code> 动态新增。</p>
+<h3 id="1-2-截断是怎么发生的"><a href="#1-2-截断是怎么发生的" class="headerlink" title="1.2 截断是怎么发生的"></a>1.2 截断是怎么发生的</h3><p>触发条件：undo 表空间大小 &gt; <code>innodb_max_undo_log_size</code>，且 <code>innodb_undo_log_truncate=ON</code>。</p>
+<p>流程（简化）：</p>
+<ol>
+<li>InnoDB 选中一个超限的 undo 表空间，将其标记为 <strong>inactive</strong>（不再分配新 undo）。</li>
+<li>等待该表空间上所有 undo 段被 purge 消费完（这里就是「卡住」的地方）。</li>
+<li>把该表空间文件 <strong>truncate</strong> 回初始大小（10MB 左右），重新标记为 active。</li>
+<li>期间其他 undo 表空间承担写入。</li>
+</ol>
+<p><strong>必须至少有两个 undo 表空间</strong>，就是因为它需要「一边下线截断、一边继续写」。只有 1 个的话，截断无处可去。</p>
+<h3 id="1-3-为什么你的-undo-一直不缩"><a href="#1-3-为什么你的-undo-一直不缩" class="headerlink" title="1.3 为什么你的 undo 一直不缩"></a>1.3 为什么你的 undo 一直不缩</h3><p>四种典型原因：</p>
+<p><strong>原因一：长事务 &#x2F; 长读视图</strong></p>
+<figure class="highlight sql"><table><tr><td class="gutter"><pre><span class="line">1</span><br><span class="line">2</span><br><span class="line">3</span><br><span class="line">4</span><br><span class="line">5</span><br><span class="line">6</span><br><span class="line">7</span><br><span class="line">8</span><br><span class="line">9</span><br><span class="line">10</span><br><span class="line">11</span><br></pre></td><td class="code"><pre><span class="line"><span class="comment">-- 看一眼最老的活跃事务</span></span><br><span class="line"><span class="keyword">SELECT</span> trx_id, trx_started, trx_state, trx_rows_modified,</span><br><span class="line">       <span class="keyword">LEFT</span>(trx_query, <span class="number">80</span>) <span class="keyword">AS</span> query</span><br><span class="line"><span class="keyword">FROM</span> information_schema.innodb_trx</span><br><span class="line"><span class="keyword">ORDER</span> <span class="keyword">BY</span> trx_started <span class="keyword">ASC</span></span><br><span class="line">LIMIT <span class="number">5</span>;</span><br><span class="line"></span><br><span class="line"><span class="comment">-- History List 长度（重点指标）</span></span><br><span class="line"><span class="keyword">SHOW</span> <span class="keyword">GLOBAL</span> STATUS <span class="keyword">LIKE</span> <span class="string">&#x27;Innodb_purge%&#x27;</span>;</span><br><span class="line"><span class="keyword">SELECT</span> NAME, COUNT <span class="keyword">FROM</span> information_schema.INNODB_METRICS</span><br><span class="line"><span class="keyword">WHERE</span> NAME <span class="keyword">IN</span> (<span class="string">&#x27;trx_rseg_history_len&#x27;</span>,<span class="string">&#x27;trx_undo_total_pages&#x27;</span>);</span><br></pre></td></tr></table></figure>
+
+<p><code>trx_rseg_history_len</code> 持续增长，说明 purge 追不上。一个开了 <code>REPEATABLE READ</code>、又忘了提交的连接，能让整个库的 undo 无上限增长。</p>
+<p><strong>原因二：从库延迟</strong></p>
+<p>主库的 purge 依赖最老读视图，从库的 <code>Seconds_Behind_Source</code> 大时，主库不一定直接受影响——但如果有「逻辑复制&#x2F;备份&#x2F;CDC」持有长快照，就会。备份工具（<code>mysqldump --single-transaction</code>）跑几个小时，期间 undo 一路涨。</p>
+<p><strong>原因三：<code>innodb_undo_log_truncate</code> 被关掉</strong></p>
+<p>有些旧运维手册建议「关掉截断避免抖动」，这是用空间换稳定，代价是几 GB 起步。除非你真的在压测 IO 抖动，否则保持 ON。</p>
+<p><strong>原因四：undo 表空间数太少 + 单个表空间被长期占用</strong></p>
+<p>两个 undo 表空间时，如果其中一个被一个长事务钉住，另一个独自承担写入并持续增长，也会触发截断失败（因为 inactive 的那个 purge 不完）。</p>
+<h3 id="1-4-怎么「救」一个已经-30G-的-undo"><a href="#1-4-怎么「救」一个已经-30G-的-undo" class="headerlink" title="1.4 怎么「救」一个已经 30G 的 undo"></a>1.4 怎么「救」一个已经 30G 的 undo</h3><p><strong>不要直接 <code>rm</code></strong>。undo 表空间是 InnoDB 的核心文件，删了实例起不来（报 missing undo tablespace）。</p>
+<p>正确路径：</p>
+<ol>
+<li><code>SHOW PROCESSLIST</code> 找出长事务，<code>KILL</code> 掉。</li>
+<li>确认 <code>innodb_undo_log_truncate=ON</code>，把 <code>innodb_max_undo_log_size</code> 调到当前大小以下（比如 8G 的库设 2G），等 purge 消费。</li>
+<li>观察 <code>trx_rseg_history_len</code> 下降到接近 0，然后再看文件大小。</li>
+<li>如果 purge 线程吃不过来，临时调大 <code>innodb_purge_threads</code>（4 → 8，注意 CPU 与 IO）。</li>
+<li>实在不行，<strong>在主从切换窗口重启实例</strong>：重启会把 undo 表空间标记为可回收，代价是恢复时间（undo 越大，崩溃恢复越慢，这是另一个坑）。</li>
+</ol>
+<p>⚠️ 有一个反直觉点：<code>innodb_fast_shutdown=0</code> 才会在关闭时做完整的 purge 与变更缓冲合并；<code>innodb_fast_shutdown=1</code>（默认）快速关闭，不会清理 undo。所以「重启就好」不总是成立，要看 shutdown 模式。</p>
+<h2 id="二、临时表空间：ibtmp1-的膨胀机制"><a href="#二、临时表空间：ibtmp1-的膨胀机制" class="headerlink" title="二、临时表空间：ibtmp1 的膨胀机制"></a>二、临时表空间：<code>ibtmp1</code> 的膨胀机制</h2><h3 id="2-1-两个不同的「临时」"><a href="#2-1-两个不同的「临时」" class="headerlink" title="2.1 两个不同的「临时」"></a>2.1 两个不同的「临时」</h3><p>很多人把这两件事混在一起：</p>
+<table>
+<thead>
+<tr>
+<th>类型</th>
+<th>存储引擎</th>
+<th>落盘位置</th>
+<th>由什么触发</th>
+</tr>
+</thead>
+<tbody><tr>
+<td>用户临时表 <code>CREATE TEMPORARY TABLE</code></td>
+<td>TempTable（8.0 默认）</td>
+<td>内存 → <code>tmpdir</code> 下的 mmap 文件</td>
+<td>业务显式建表</td>
+</tr>
+<tr>
+<td>内部临时表</td>
+<td>TempTable &#x2F; InnoDB</td>
+<td>内存 → <code>tmpdir</code> 或 <code>ibtmp1</code></td>
+<td>排序、分组、去重、物化子查询、<code>ALTER TABLE</code> 重建</td>
+</tr>
+</tbody></table>
+<p>TempTable 引擎用 <code>temptable_max_ram</code>（默认 1G）控制内存上限，超了落盘到 <code>tmpdir</code>（<code>temptable_max_mmap</code>，默认 1G）。<strong>这些文件在会话结束时释放</strong>，所以通常不会看到磁盘长期涨。</p>
+<p>而 <code>ibtmp1</code> 是<strong>InnoDB 内部临时表空间</strong>，它承载的是「需要事务语义&#x2F;大字段&#x2F;溢出」的内部临时表（比如 <code>ALGORITHM=INPLACE</code> 的在线 DDL 排序、failing 的 <code>GROUP BY</code> 溢出、<code>SELECT ... FOR UPDATE</code> 产生的中间结果等）。</p>
+<h3 id="2-2-为什么-ibtmp1-只涨不缩"><a href="#2-2-为什么-ibtmp1-只涨不缩" class="headerlink" title="2.2 为什么 ibtmp1 只涨不缩"></a>2.2 为什么 <code>ibtmp1</code> 只涨不缩</h3><p><code>ibtmp1</code> 的 autoextend 只有「加」没有「减」。MySQL 8.0 里临时表空间在<strong>启动时创建，关闭时删除</strong>——所以它是唯一一个「重启就归零」的表空间。</p>
+<p>这意味着：</p>
+<ul>
+<li><strong>不用重启来治理，就治不了</strong>。</li>
+<li>一旦被某个大 DDL 撑到 12G，之后所有写入复用这 12G 的空间，不会再缩，但也不会再涨（除非又更大的）。</li>
+<li>对磁盘监控来说，这 12G 是「永久占用」，需要单独纳入容量预算。</li>
+</ul>
+<h3 id="2-3-常见撑大场景"><a href="#2-3-常见撑大场景" class="headerlink" title="2.3 常见撑大场景"></a>2.3 常见撑大场景</h3><figure class="highlight sql"><table><tr><td class="gutter"><pre><span class="line">1</span><br><span class="line">2</span><br><span class="line">3</span><br><span class="line">4</span><br><span class="line">5</span><br><span class="line">6</span><br><span class="line">7</span><br><span class="line">8</span><br><span class="line">9</span><br><span class="line">10</span><br><span class="line">11</span><br><span class="line">12</span><br></pre></td><td class="code"><pre><span class="line"><span class="comment">-- 1. 在线 DDL 重建表：需要排序列</span></span><br><span class="line"><span class="keyword">ALTER TABLE</span> t <span class="keyword">ADD</span> <span class="keyword">COLUMN</span> c <span class="type">INT</span>, ALGORITHM<span class="operator">=</span>INPLACE, LOCK<span class="operator">=</span><span class="keyword">NONE</span>;</span><br><span class="line"><span class="comment">-- 如果表 1 亿行、行宽大，排序溢出就会用 ibtmp1</span></span><br><span class="line"></span><br><span class="line"><span class="comment">-- 2. 隐式转换导致的排序</span></span><br><span class="line"><span class="keyword">SELECT</span> <span class="operator">*</span> <span class="keyword">FROM</span> t <span class="keyword">WHERE</span> varchar_col <span class="operator">=</span> <span class="number">12345</span> <span class="keyword">ORDER</span> <span class="keyword">BY</span> text_col;</span><br><span class="line"></span><br><span class="line"><span class="comment">-- 3. 大 GROUP BY / DISTINCT，且无法用索引</span></span><br><span class="line"><span class="keyword">SELECT</span> a, b, <span class="built_in">COUNT</span>(<span class="operator">*</span>) <span class="keyword">FROM</span> big <span class="keyword">GROUP</span> <span class="keyword">BY</span> a, b;</span><br><span class="line"></span><br><span class="line"><span class="comment">-- 4. 物化子查询（8.0 的 derived table 默认物化）</span></span><br><span class="line"><span class="keyword">SELECT</span> <span class="operator">*</span> <span class="keyword">FROM</span> (<span class="keyword">SELECT</span> ... <span class="keyword">FROM</span> huge <span class="keyword">GROUP</span> <span class="keyword">BY</span> ...) x <span class="keyword">JOIN</span> y <span class="keyword">ON</span> x.id <span class="operator">=</span> y.id;</span><br></pre></td></tr></table></figure>
+
+<p><strong>易被忽略的是 <code>ORDER BY</code> 的 <code>max_length_for_sort_data</code></strong>。排序时如果「行宽 &gt; 阈值」会用「双次扫描 + 临时文件」，否则用「单次扫描 + 排序缓冲区」，两者都可能溢出到临时表空间。</p>
+<h3 id="2-4-观测手段"><a href="#2-4-观测手段" class="headerlink" title="2.4 观测手段"></a>2.4 观测手段</h3><figure class="highlight sql"><table><tr><td class="gutter"><pre><span class="line">1</span><br><span class="line">2</span><br><span class="line">3</span><br><span class="line">4</span><br><span class="line">5</span><br><span class="line">6</span><br><span class="line">7</span><br><span class="line">8</span><br><span class="line">9</span><br><span class="line">10</span><br><span class="line">11</span><br><span class="line">12</span><br><span class="line">13</span><br><span class="line">14</span><br><span class="line">15</span><br></pre></td><td class="code"><pre><span class="line"><span class="comment">-- 内部临时表空间文件</span></span><br><span class="line"><span class="keyword">SELECT</span> FILE_NAME, FILE_TYPE, TABLESPACE_NAME,</span><br><span class="line">       TABLE_SCHEMA, TABLE_NAME, ENGINE, STATUS, EXTENT_SIZE</span><br><span class="line"><span class="keyword">FROM</span> information_schema.FILES</span><br><span class="line"><span class="keyword">WHERE</span> TABLESPACE_NAME <span class="operator">=</span> <span class="string">&#x27;innodb_temporary&#x27;</span>;</span><br><span class="line"></span><br><span class="line"><span class="comment">-- 每个会话的临时表空间文件（8.0.13+）</span></span><br><span class="line"><span class="keyword">SELECT</span> <span class="operator">*</span> <span class="keyword">FROM</span> information_schema.INNODB_SESSION_TEMP_TABLESPACES;</span><br><span class="line"></span><br><span class="line"><span class="comment">-- 临时表数量（内存 + 磁盘）</span></span><br><span class="line"><span class="keyword">SHOW</span> <span class="keyword">GLOBAL</span> STATUS <span class="keyword">LIKE</span> <span class="string">&#x27;Created_tmp%&#x27;</span>;</span><br><span class="line"></span><br><span class="line"><span class="comment">-- 排序/临时表溢出的计数</span></span><br><span class="line"><span class="keyword">SHOW</span> <span class="keyword">GLOBAL</span> STATUS <span class="keyword">LIKE</span> <span class="string">&#x27;Sort_merge_passes&#x27;</span>;</span><br><span class="line"><span class="keyword">SHOW</span> <span class="keyword">GLOBAL</span> STATUS <span class="keyword">LIKE</span> <span class="string">&#x27;Created_tmp_disk_tables&#x27;</span>;</span><br></pre></td></tr></table></figure>
+
+<p>判读要点：</p>
+<ul>
+<li><code>Created_tmp_disk_tables / Created_tmp_tables</code> 比例高 → 内部临时表在落盘，需要查 <code>tmp_table_size</code> &#x2F; <code>max_heap_table_size</code>（这两个只影响 MEMORY 引擎的内部临时表）。</li>
+<li><code>Sort_merge_passes</code> 持续增长 → 排序缓冲区不足（<code>sort_buffer_size</code>），或索引缺失。</li>
+<li><code>Innodb_temp_data_file_path</code> 显示的是初始 12M、autoextend，<strong>实际大小只能看文件系统</strong>。</li>
+</ul>
+<h3 id="2-5-治理动作"><a href="#2-5-治理动作" class="headerlink" title="2.5 治理动作"></a>2.5 治理动作</h3><table>
+<thead>
+<tr>
+<th>场景</th>
+<th>动作</th>
+</tr>
+</thead>
+<tbody><tr>
+<td>单个大 DDL 撑爆</td>
+<td>用 <code>pt-online-schema-change</code> &#x2F; <code>gh-ost</code> 分块；避开业务高峰；DDL 前评估行宽</td>
+</tr>
+<tr>
+<td><code>GROUP BY</code> 溢出</td>
+<td>补联合索引；只取需要的列；拆成先聚合再关联</td>
+</tr>
+<tr>
+<td><code>ORDER BY</code> 溢出</td>
+<td>覆盖索引消除排序；<code>LIMIT</code> 下推；调整 <code>sort_buffer_size</code>（谨慎，per-session）</td>
+</tr>
+<tr>
+<td><code>ibtmp1</code> 已巨大</td>
+<td>业务低峰<strong>重启</strong>；或主从切换时轮换主库</td>
+</tr>
+<tr>
+<td>长期容量</td>
+<td>磁盘预算里给 <code>ibtmp1</code> 留 20% 余量；监控 <code>information_schema.FILES</code> 里的 <code>EXTENT_SIZE</code>&#x2F;文件系统大小</td>
+</tr>
+</tbody></table>
+<h2 id="三、Java-侧的巡检与治理"><a href="#三、Java-侧的巡检与治理" class="headerlink" title="三、Java 侧的巡检与治理"></a>三、Java 侧的巡检与治理</h2><h3 id="3-1-用-Micrometer-暴露关键指标"><a href="#3-1-用-Micrometer-暴露关键指标" class="headerlink" title="3.1 用 Micrometer 暴露关键指标"></a>3.1 用 Micrometer 暴露关键指标</h3><figure class="highlight java"><table><tr><td class="gutter"><pre><span class="line">1</span><br><span class="line">2</span><br><span class="line">3</span><br><span class="line">4</span><br><span class="line">5</span><br><span class="line">6</span><br><span class="line">7</span><br><span class="line">8</span><br><span class="line">9</span><br><span class="line">10</span><br><span class="line">11</span><br><span class="line">12</span><br><span class="line">13</span><br><span class="line">14</span><br><span class="line">15</span><br><span class="line">16</span><br><span class="line">17</span><br><span class="line">18</span><br><span class="line">19</span><br><span class="line">20</span><br><span class="line">21</span><br><span class="line">22</span><br><span class="line">23</span><br><span class="line">24</span><br><span class="line">25</span><br><span class="line">26</span><br><span class="line">27</span><br><span class="line">28</span><br><span class="line">29</span><br><span class="line">30</span><br><span class="line">31</span><br><span class="line">32</span><br><span class="line">33</span><br><span class="line">34</span><br><span class="line">35</span><br><span class="line">36</span><br></pre></td><td class="code"><pre><span class="line"><span class="meta">@Component</span></span><br><span class="line"><span class="keyword">public</span> <span class="keyword">class</span> <span class="title class_">InnodbSpaceMetrics</span> &#123;</span><br><span class="line"></span><br><span class="line">    <span class="keyword">private</span> <span class="keyword">final</span> JdbcTemplate jdbc;</span><br><span class="line"></span><br><span class="line">    <span class="keyword">public</span> <span class="title function_">InnodbSpaceMetrics</span><span class="params">(JdbcTemplate jdbc, MeterRegistry registry)</span> &#123;</span><br><span class="line">        <span class="built_in">this</span>.jdbc = jdbc;</span><br><span class="line">        registry.gauge(<span class="string">&quot;mysql.innodb.history_list_len&quot;</span>, <span class="built_in">this</span>, m -&gt; m.historyListLen());</span><br><span class="line">        registry.gauge(<span class="string">&quot;mysql.innodb.tmp_disk_table_ratio&quot;</span>, <span class="built_in">this</span>, m -&gt; m.tmpDiskRatio());</span><br><span class="line">        registry.gauge(<span class="string">&quot;mysql.innodb.session_tmp_bytes&quot;</span>, <span class="built_in">this</span>, m -&gt; m.sessionTempBytes());</span><br><span class="line">    &#125;</span><br><span class="line"></span><br><span class="line">    Long <span class="title function_">historyListLen</span><span class="params">()</span> &#123;</span><br><span class="line">        <span class="keyword">return</span> jdbc.queryForObject(</span><br><span class="line">            <span class="string">&quot;SELECT COUNT FROM information_schema.INNODB_METRICS WHERE NAME=&#x27;trx_rseg_history_len&#x27;&quot;</span>,</span><br><span class="line">            Long.class);</span><br><span class="line">    &#125;</span><br><span class="line"></span><br><span class="line">    <span class="type">double</span> <span class="title function_">tmpDiskRatio</span><span class="params">()</span> &#123;</span><br><span class="line">        Map&lt;String, Object&gt; v = jdbc.queryForMap(</span><br><span class="line">            <span class="string">&quot;SHOW GLOBAL STATUS WHERE Variable_name IN &quot;</span> +</span><br><span class="line">            <span class="string">&quot;(&#x27;Created_tmp_tables&#x27;,&#x27;Created_tmp_disk_tables&#x27;)&quot;</span>);</span><br><span class="line">        <span class="type">double</span> <span class="variable">total</span> <span class="operator">=</span> toLong(v.get(<span class="string">&quot;Created_tmp_tables&quot;</span>));</span><br><span class="line">        <span class="type">double</span> <span class="variable">disk</span> <span class="operator">=</span> toLong(v.get(<span class="string">&quot;Created_tmp_disk_tables&quot;</span>));</span><br><span class="line">        <span class="keyword">return</span> total == <span class="number">0</span> ? <span class="number">0</span> : disk / total;</span><br><span class="line">    &#125;</span><br><span class="line"></span><br><span class="line">    <span class="type">long</span> <span class="title function_">sessionTempBytes</span><span class="params">()</span> &#123;</span><br><span class="line">        <span class="type">Long</span> <span class="variable">bytes</span> <span class="operator">=</span> jdbc.queryForObject(</span><br><span class="line">            <span class="string">&quot;SELECT COALESCE(SUM(FILE_SIZE),0) FROM information_schema.INNODB_SESSION_TEMP_TABLESPACES&quot;</span>,</span><br><span class="line">            Long.class);</span><br><span class="line">        <span class="keyword">return</span> bytes == <span class="literal">null</span> ? <span class="number">0</span> : bytes;</span><br><span class="line">    &#125;</span><br><span class="line"></span><br><span class="line">    <span class="keyword">private</span> <span class="type">long</span> <span class="title function_">toLong</span><span class="params">(Object o)</span> &#123; <span class="keyword">return</span> Long.parseLong(String.valueOf(o)); &#125;</span><br><span class="line">&#125;</span><br></pre></td></tr></table></figure>
+
+<p>三个指标对应三条告警线：</p>
+<ul>
+<li><code>mysql.innodb.history_list_len</code> &gt; 100 万 → 有长事务或 purge 异常，先查 <code>innodb_trx</code>。</li>
+<li><code>tmp_disk_table_ratio</code> &gt; 0.3 → 内部临时表落盘，排查排序&#x2F;分组 SQL。</li>
+<li><code>session_tmp_bytes</code> 突增 → 有大 DDL 或报表查询在跑。</li>
+</ul>
+<h3 id="3-2-别让-Java-制造长事务"><a href="#3-2-别让-Java-制造长事务" class="headerlink" title="3.2 别让 Java 制造长事务"></a>3.2 别让 Java 制造长事务</h3><figure class="highlight java"><table><tr><td class="gutter"><pre><span class="line">1</span><br><span class="line">2</span><br><span class="line">3</span><br><span class="line">4</span><br><span class="line">5</span><br><span class="line">6</span><br></pre></td><td class="code"><pre><span class="line"><span class="meta">@Transactional(rollbackFor = Exception.class)</span></span><br><span class="line"><span class="keyword">public</span> <span class="keyword">void</span> <span class="title function_">report</span><span class="params">()</span> &#123;</span><br><span class="line">    <span class="comment">// ❌ 事务里调用远程接口，一个超时就把 undo 钉住</span></span><br><span class="line">    List&lt;Order&gt; orders = orderRepo.findAll();       <span class="comment">// 千万行</span></span><br><span class="line">    thirdPartyClient.push(orders);                  <span class="comment">// 三分钟</span></span><br><span class="line">&#125;</span><br></pre></td></tr></table></figure>
+
+<p>修法：</p>
+<ul>
+<li>事务内<strong>只做 DB 写操作</strong>，远程调用挪到事务外（事务同步回调或 outbox）。</li>
+<li>报表类查询用 <code>@Transactional(readOnly = true)</code> 仍然会开 read view，<strong>并不豁免 undo</strong>。真要跑大查询，用独立从库 + 只读账号，并限制 <code>max_execution_time</code>。</li>
+<li>分页别用深偏移：</li>
+</ul>
+<figure class="highlight java"><table><tr><td class="gutter"><pre><span class="line">1</span><br><span class="line">2</span><br><span class="line">3</span><br><span class="line">4</span><br></pre></td><td class="code"><pre><span class="line"><span class="comment">// ❌ 越翻越慢，事务越拉越长</span></span><br><span class="line">SELECT * FROM t ORDER BY id LIMIT <span class="number">100000</span>, <span class="number">20</span>;</span><br><span class="line"><span class="comment">// ✅ 游标分页</span></span><br><span class="line">SELECT * FROM t WHERE id &gt; ? ORDER BY id LIMIT <span class="number">20</span>;</span><br></pre></td></tr></table></figure>
+
+<h3 id="3-3-用-SQL-拦截器抓「临时表杀手」"><a href="#3-3-用-SQL-拦截器抓「临时表杀手」" class="headerlink" title="3.3 用 SQL 拦截器抓「临时表杀手」"></a>3.3 用 SQL 拦截器抓「临时表杀手」</h3><figure class="highlight java"><table><tr><td class="gutter"><pre><span class="line">1</span><br><span class="line">2</span><br><span class="line">3</span><br><span class="line">4</span><br><span class="line">5</span><br><span class="line">6</span><br><span class="line">7</span><br><span class="line">8</span><br><span class="line">9</span><br><span class="line">10</span><br><span class="line">11</span><br><span class="line">12</span><br><span class="line">13</span><br><span class="line">14</span><br><span class="line">15</span><br><span class="line">16</span><br><span class="line">17</span><br></pre></td><td class="code"><pre><span class="line"><span class="meta">@Aspect</span></span><br><span class="line"><span class="meta">@Component</span></span><br><span class="line"><span class="keyword">public</span> <span class="keyword">class</span> <span class="title class_">TempSpaceWatchdog</span> &#123;</span><br><span class="line">    <span class="keyword">private</span> <span class="keyword">static</span> <span class="keyword">final</span> <span class="type">Logger</span> <span class="variable">log</span> <span class="operator">=</span> LoggerFactory.getLogger(TempSpaceWatchdog.class);</span><br><span class="line"></span><br><span class="line">    <span class="keyword">private</span> <span class="keyword">final</span> JdbcTemplate jdbc;</span><br><span class="line"></span><br><span class="line">    <span class="meta">@AfterReturning(&quot;@annotation(org.springframework.web.bind.annotation.GetMapping) &quot; +</span></span><br><span class="line"><span class="meta">                    &quot;&amp;&amp; args(..)&quot;)</span></span><br><span class="line">    <span class="keyword">public</span> Object <span class="title function_">afterRequest</span><span class="params">(JoinPoint jp)</span> &#123;</span><br><span class="line">        <span class="type">Long</span> <span class="variable">tmpDisk</span> <span class="operator">=</span> jdbc.queryForObject(</span><br><span class="line">            <span class="string">&quot;SELECT CAST(VARIABLE_VALUE AS UNSIGNED) FROM performance_schema.global_status &quot;</span> +</span><br><span class="line">            <span class="string">&quot;WHERE VARIABLE_NAME=&#x27;Created_tmp_disk_tables&#x27;&quot;</span>, Long.class);</span><br><span class="line">        log.info(<span class="string">&quot;tmp_disk_tables=&#123;&#125; at &#123;&#125;&quot;</span>, tmpDisk, jp.getSignature().toShortString());</span><br><span class="line">        <span class="keyword">return</span> <span class="literal">null</span>;</span><br><span class="line">    &#125;</span><br><span class="line">&#125;</span><br></pre></td></tr></table></figure>
+
+<p>这个例子只是演示思路：<strong>用 <code>performance_schema.global_status</code> 追踪每类接口的临时表增量</strong>，比事后查慢日志更早发现问题。</p>
+<h2 id="四、面试高频追问"><a href="#四、面试高频追问" class="headerlink" title="四、面试高频追问"></a>四、面试高频追问</h2><p><strong>Q1：<code>innodb_undo_log_truncate</code> 打开就一定能截断吗？</strong></p>
+<p>A：不一定。截断有两个硬条件：文件超过 <code>innodb_max_undo_log_size</code>，且被选中的表空间上没有「未 purge 完」的 undo。最老的读视图（长事务、长查询、复制&#x2F;备份持快照）会让 purging 停滞，此时无论怎么挑都截不动。所以生产上要看 <code>trx_rseg_history_len</code> 和 <code>innodb_trx</code>，而不是只看那个开关。</p>
+<p><strong>Q2：为什么需要至少两个 undo 表空间？</strong></p>
+<p>A：因为截断是「下线一个文件，重建它」，下线期间必须有另一个表空间接收新 undo。只有一个的话，要么不能截（空间继续涨），要么得停业务，违背在线可用性目标。</p>
+<p><strong>Q3：<code>ibtmp1</code> 和 <code>tmpdir</code> 下的临时文件怎么区分？</strong></p>
+<p>A：<code>tmpdir</code> 下的是 TempTable 引擎的 mmap 文件，随会话结束释放，由 <code>temptable_max_ram</code> &#x2F; <code>temptable_max_mmap</code> 控制；<code>ibtmp1</code> 是 InnoDB 内部临时表空间，承载需要 InnoDB 语义的内部临时表（DDL 排序、溢出等），只在实例重启时重建。看 <code>information_schema.FILES</code> 能确认 <code>ibtmp1</code> 的当前大小。</p>
+<p><strong>Q4：重启能解决所有 undo 问题吗？</strong></p>
+<p>A：不能。<code>innodb_fast_shutdown=1</code> 时重启不做完整 purge，undo 不会清；<code>=0</code> 时关闭快但恢复慢。而且重启会中断业务。更稳的是「杀掉长事务 → 等 purge → 看 History List 归零」，重启只是最后手段。另外，主从架构下主库重启会引发切换，代价更高。</p>
+<p><strong>Q5：既然 <code>ibtmp1</code> 只涨不缩，怎么设计容量告警？</strong></p>
+<p>A：不看百分比，看「绝对值 + 增长速率」双阈值。比如单实例 <code>ibtmp1</code> &gt; 30G 或 1 小时增长 &gt; 5G 就告警。同时要区分「业务临时表」和「DDL 导致」，前者可以靠索引优化，后者只能排期。</p>
+<h2 id="五、一个真实案例的复盘"><a href="#五、一个真实案例的复盘" class="headerlink" title="五、一个真实案例的复盘"></a>五、一个真实案例的复盘</h2><p>某报表服务在月初跑月结，<code>ibtmp1</code> 从 1G 涨到 28G，磁盘使用率 100%，MySQL 写失败。复盘链路：</p>
+<ol>
+<li>月结 SQL 里有一个 <code>GROUP BY</code> + <code>ORDER BY</code> 的大查询，走不到索引。</li>
+<li><code>tmp_table_size</code> 只有 16M，<code>sort_buffer_size</code> 256K，排序直接落盘。</li>
+<li>InnoDB 内部临时表被撑大，<code>ibtmp1</code> autoextend 到 28G。</li>
+<li>磁盘满 → binlog 写失败 → 主库不可写。</li>
+<li>应急：<code>KILL</code> 查询 + 重启实例（<code>ibtmp1</code> 重建，回到 12M）。</li>
+</ol>
+<p>治理：给该查询加了覆盖索引，拆成两步聚合；<code>sort_buffer_size</code> 调到 2M（仅对该会话）；月结任务改到从库；监控加「临时表落盘比例 + <code>ibtmp1</code> 增速」。之后三个月 <code>ibtmp1</code> 稳定在 200M 以内。</p>
+<h2 id="总结"><a href="#总结" class="headerlink" title="总结"></a>总结</h2><ul>
+<li>undo 表空间的敌人是<strong>最老读视图</strong>，不是开关；看 <code>trx_rseg_history_len</code> 比看文件大小更早。</li>
+<li><code>ibtmp1</code> 的敌人是<strong>内部临时表</strong>（排序&#x2F;分组&#x2F;DDL），且它<strong>不会自动缩</strong>，重启才重建。</li>
+<li>Java 侧能做的不是「事后救」，而是「不让它长大」：事务里不做远程调用、不要深分页、给报表查询加索引、把长查询赶到从库。</li>
+</ul>
+<p>下一阶段会写 Kafka 的 Fetch 会话和 Redis 的空间治理，都是「不看不知道，一看吓一跳」的典型。</p>
+</article><div class="post-copyright"><div class="post-copyright__author"><span class="post-copyright-meta"><i class="fas fa-circle-user fa-fw"></i>文章作者: </span><span class="post-copyright-info"><a href="https://jiweidong.github.io">东哥</a></span></div><div class="post-copyright__type"><span class="post-copyright-meta"><i class="fas fa-square-arrow-up-right fa-fw"></i>文章链接: </span><span class="post-copyright-info"><a href="https://jiweidong.github.io/2026/12/17/mysql-undo-tablespace-truncate-ibtmp-governance-deep-dive/">https://jiweidong.github.io/2026/12/17/mysql-undo-tablespace-truncate-ibtmp-governance-deep-dive/</a></span></div><div class="post-copyright__notice"><span class="post-copyright-meta"><i class="fas fa-circle-exclamation fa-fw"></i>版权声明: </span><span class="post-copyright-info">本博客所有文章除特别声明外，均采用 <a href="https://creativecommons.org/licenses/by-nc-sa/4.0/" target="_blank">CC BY-NC-SA 4.0</a> 许可协议。转载请注明来源 <a href="https://jiweidong.github.io" target="_blank">东哥的技术博客</a>！</span></div></div><div class="tag_share"><div class="post-meta__tag-list"><a class="post-meta__tags" href="/tags/MySQL/">MySQL</a><a class="post-meta__tags" href="/tags/InnoDB/">InnoDB</a><a class="post-meta__tags" href="/tags/undo/">undo</a><a class="post-meta__tags" href="/tags/%E4%B8%B4%E6%97%B6%E8%A1%A8%E7%A9%BA%E9%97%B4/">临时表空间</a><a class="post-meta__tags" href="/tags/%E5%AE%B9%E9%87%8F%E6%B2%BB%E7%90%86/">容量治理</a></div><div class="post-share"><div class="social-share" data-image="/img/butterfly-icon.png" data-sites="facebook,x,wechat,weibo,qq"></div><link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/butterfly-extsrc@1.1.6/sharejs/dist/css/share.min.css" media="print" onload="this.media='all'"><script src="https://cdn.jsdelivr.net/npm/butterfly-extsrc@1.1.6/sharejs/dist/js/social-share.min.js" defer></script></div></div><nav class="pagination-post" id="pagination"><a class="pagination-related full-width" href="/2026/12/17/linux-ftrace-sched-latency-java-deep-dive/" title="【性能调优】ftrace 调度延迟追踪与 Java 线程归因深度实战：sched_switch、wakeup 与 perf sched"><div class="cover" style="background: var(--default-bg-color)"></div><div class="info text-right"><div class="info-1"><div class="info-item-1">下一篇</div><div class="info-item-2">【性能调优】ftrace 调度延迟追踪与 Java 线程归因深度实战：sched_switch、wakeup 与 perf sched</div></div><div class="info-2"><div class="info-item-1">【性能调优】ftrace 调度延迟追踪与 Java 线程归因前言线上接口 P99 从 30ms 涨到 300ms，CPU 只有 40%，GC 日志很干净，下游 RT 也正常。你怀疑是「线程没排上 CPU」，但 top 看不出来，async-profiler 的 CPU 火焰图只看到 park。 这种时候要回答的问题不是「CPU 忙不忙」，而是三个更细的问题：  线程被唤醒后，等了多久才真正上 CPU？（run queue latency &#x2F; scheduling delay） 这段时间里，CPU 是被谁占了？是业务线程、GC 线程，还是别的容器？ 有没有发生跨核迁移、被 cpu.max 限流（throttling），或者中断把核抢走？  硬件计数器（IPM、branch miss、LLC）回答不了这类问题，因为它是「指令级」的；async-profiler 的 CPU 模式回答「谁在跑」，回答不了「谁在等」。要回答「等」，得用软件追踪：ftrace 的 sched_* 事件，以及建立在它之上的 perf sched。 这篇文章讲：ftrace 的最小可用集、sched_...</div></div></div></a></nav><div class="relatedPosts"><div class="headline"><i class="fas fa-thumbs-up fa-fw"></i><span>相关推荐</span></div><div class="relatedPosts-list"><a class="pagination-related" href="/2026/10/09/mysql-innodb-dirty-page-flush-checkpoint-deep-dive/" title="【MySQL 底层】InnoDB 脏页刷盘与 Checkpoint 深度解析：LSN、模糊检查点与 Adaptive Flushing"><div class="cover" style="background: var(--default-bg-color)"></div><div class="info text-center"><div class="info-1"><div class="info-item-1"><i class="far fa-calendar-alt fa-fw"></i> 2026-10-09</div><div class="info-item-2">【MySQL 底层】InnoDB 脏页刷盘与 Checkpoint 深度解析：LSN、模糊检查点与 Adaptive Flushing</div></div><div class="info-2"><div class="info-item-1">【MySQL 底层】InnoDB 脏页刷盘与 Checkpoint 深度解析：LSN、模糊检查点与 Adaptive Flushing面试官：你说 redo log 保证崩溃恢复，那 redo log 是不是可以无限写？不会。如果 redo log 能无限写下去，那崩溃恢复时要重放的日志量就是无止境的，恢复时间不可控。 面试官接着问：那当 redo log 写满的时候会发生什么？脏页是怎么被刷盘的？为什么有时候会突然出现”数据库抖动”，所有更新都卡住？ 答案就落在两个词上：Checkpoint（检查点） 和 脏页刷盘（Flushing）。这篇文章把 LSN、Checkpoint、Adaptive Flushing、刷脏线程、Doublewrite 的关系一次讲清楚。 一、先建立坐标系：LSN 是一切的基础InnoDB 里所有关于”进度”的话题都围绕 LSN（Log Sequence Number），它是一个全局单调递增的 uint64，单位是字节。  每产生一条 redo 记录，log_sys-&gt;lsn 就往前推进 len 字节。 redo 文件是环形的（innodb_lo...</div></div></div></a><a class="pagination-related" href="/2026/11/14/mysql-innodb-tablespace-encryption-tde-deep-dive/" title="【MySQL 安全】InnoDB 表空间加密与 TDE 深度解析：双层密钥、redo&#x2F;binlog 加密边界与密钥轮换"><div class="cover" style="background: var(--default-bg-color)"></div><div class="info text-center"><div class="info-1"><div class="info-item-1"><i class="far fa-calendar-alt fa-fw"></i> 2026-11-14</div><div class="info-item-2">【MySQL 安全】InnoDB 表空间加密与 TDE 深度解析：双层密钥、redo&#x2F;binlog 加密边界与密钥轮换</div></div><div class="info-2"><div class="info-item-1">【MySQL 安全】InnoDB 表空间加密与 TDE 深度解析前言很多团队做「数据加密」时，第一反应是在应用层给手机号、身份证号加个 AES 字段加密。这能解决一部分问题，但它防的是「库被人拖走之后看不懂数据」，防不住运维人员直接用 SELECT 查、也防不住备份文件被人从对象存储里拉走。 真要做数据静态加密（Data at Rest），落点通常在存储层：InnoDB 表空间加密（TDE，Transparent Data Encryption）。它最大的特点是「透明」——SQL 不用改、索引不用改、Java 代码不用改，页写入磁盘时加密、读入 buffer pool 时解密。 但它有非常多「配了以为就安全了」的坑：keyring 组件没在启动时加载、从库没跟着加密、binlog 和 redo 还是明文、备份工具没带密钥导致恢复失败、密钥轮换以为是重加密数据页。 这篇把 InnoDB TDE 从密钥体系、配置、边界、性能、轮换到 Java 侧巡检讲透。  一、威胁模型：TDE 到底防什么、不防什么先把边界说清楚，否则很容易「合规过了，安全没提升」。    场景 TDE 是否有效 ...</div></div></div></a><a class="pagination-related" href="/2026/12/03/mysql-redo-log-write-amplification-flush-method-deep-dive/" title="【MySQL 底层】redo 日志写入放大与 innodb_flush_method 深度解析：从 512B 日志块到云盘 fsync 的真实代价"><div class="cover" style="background: var(--default-bg-color)"></div><div class="info text-center"><div class="info-1"><div class="info-item-1"><i class="far fa-calendar-alt fa-fw"></i> 2026-12-03</div><div class="info-item-2">【MySQL 底层】redo 日志写入放大与 innodb_flush_method 深度解析：从 512B 日志块到云盘 fsync 的真实代价</div></div><div class="info-2"><div class="info-item-1">【MySQL 底层】redo 日志写入放大与 innodb_flush_method 深度解析前言大部分「MySQL 写入慢」的讨论最后都收敛到两个词：刷脏和组提交。但真正落到生产环境，还有一个更底层、更容易被忽略的问题：  一条 200 字节的 UPDATE，最后在块设备上到底写入了多少字节？为什么 TPS 只有 3000，云盘的 write_iops 却打到了 2 万？  这篇文章只讲一件事：redo log 从内存到磁盘的物理写入路径，以及 innodb_flush_method 在这条路径上到底改变了什么。它和已有的三篇内容分工如下：    已有文章 关注点 本文边界    mysql-innodb-redo-undo-binlog-deep-dive 三种日志的逻辑协作与恢复 不重复日志语义，只讲物理写入   mysql-group-commit-redo-binlog-flush-deep-dive 两阶段提交与 fsync 次数合并 本文讲被合并后的那次 fsync 有多贵   mysql-innodb-dirty-page-flush-checkpoint 脏页刷...</div></div></div></a><a class="pagination-related" href="/2026/07/15/mysql-innodb-buffer-pool-change-buffer-deep-dive/" title="【MySQL 优化】InnoDB Buffer Pool 与 Change Buffer 原理深度解析：内存管理核心机制"><div class="cover" style="background: var(--default-bg-color)"></div><div class="info text-center"><div class="info-1"><div class="info-item-1"><i class="far fa-calendar-alt fa-fw"></i> 2026-07-15</div><div class="info-item-2">【MySQL 优化】InnoDB Buffer Pool 与 Change Buffer 原理深度解析：内存管理核心机制</div></div><div class="info-2"><div class="info-item-1">【MySQL 优化】InnoDB Buffer Pool 与 Change Buffer 原理深度解析：内存管理核心机制引言MySQL 的 InnoDB 存储引擎之所以能做到高性能、高并发，离不开其精巧的内存管理机制。在 InnoDB 的架构中，有两个内存组件对性能影响最大——**Buffer Pool（缓冲池）**和 Change Buffer（变更缓冲）。 理解它们的工作原理，是 MySQL 性能调优的必修课。本文将从源码和原理两个角度深度剖析这两个组件。 先看一段面试经典对话：  面试官： 为什么 MyISAM 和 InnoDB 在查询性能上差距这么大？ 候选人： 因为 InnoDB 有 Buffer Pool，它可以把数据页缓存在内存中，避免频繁的磁盘 I&#x2F;O。 面试官： 那 Buffer Pool 是怎么管理这些缓存页的？内存满了怎么办？脏页怎么刷回磁盘？ 候选人： （沉默了…）  如果你不想在面试中沉默，那就继续往下看。  一、Buffer Pool 是什么？1.1 基本概念Buffer Pool 是 InnoDB 在内存中开辟的一块区域，用于缓存数据页和索...</div></div></div></a><a class="pagination-related" href="/2026/06/16/mysql-innodb-storage-engine/" title="MySQL InnoDB 存储引擎与 B+ 树原理全解"><div class="cover" style="background: var(--default-bg-color)"></div><div class="info text-center"><div class="info-1"><div class="info-item-1"><i class="far fa-calendar-alt fa-fw"></i> 2026-06-16</div><div class="info-item-2">MySQL InnoDB 存储引擎与 B+ 树原理全解</div></div><div class="info-2"><div class="info-item-1">MySQL InnoDB 存储引擎与 B+ 树原理全解一、为什么 InnoDB 成了 MySQL 的默认引擎？MySQL 5.5 起，InnoDB 取代 MyISAM 成为默认存储引擎。核心原因：    特性 InnoDB MyISAM    事务 ✅ ACID 支持 ❌ 不支持   行锁 ✅ 行级锁 ❌ 表级锁   外键 ✅ ❌   崩溃恢复 ✅ Redo Log 自动恢复 ❌ 需手动修复   MVCC ✅ ❌   全文索引 ✅ (5.6+) ✅   聚簇索引 ✅ ❌   选型结论：  OLTP（在线事务处理）场景一律选 InnoDB。MyISAM 仅在只读、表量小、不需要事务的场合还能一战。  二、InnoDB 的核心存储结构2.1 表空间（Tablespace）1234567891011InnoDB 表空间 ├── 系统表空间 (ibdata1) │    ├── Double Write Buffer │    ├── Insert Buffer (Change Buffer) │    ├── Undo Log │    └── 数据字典 ├── 独立表空间 (xxx....</div></div></div></a><a class="pagination-related" href="/2026/09/07/mysql-table-fragmentation-optimize-rebuild/" title="【MySQL 运维】MySQL 表碎片化深度解析：页分裂与空洞的产生、检测与 OPTIMIZE TABLE 重建优化"><div class="cover" style="background: var(--default-bg-color)"></div><div class="info text-center"><div class="info-1"><div class="info-item-1"><i class="far fa-calendar-alt fa-fw"></i> 2026-09-07</div><div class="info-item-2">【MySQL 运维】MySQL 表碎片化深度解析：页分裂与空洞的产生、检测与 OPTIMIZE TABLE 重建优化</div></div><div class="info-2"><div class="info-item-1">【MySQL 运维】MySQL 表碎片化深度解析：页分裂与空洞的产生、检测与 OPTIMIZE TABLE 重建优化一个线上事故：删除一半数据，表反而更慢了？某订单归档系统上线半年后，运维定期把 3 个月前的订单从 order 表 DELETE 掉。某天 DBA 发现：这张表明明只剩 2000 万行（高峰期 6000 万），但查询却越来越慢，磁盘占用还有 30GB 不降。 问题出在哪？答案就是表碎片（fragmentation）。DELETE 掉的行并没有真正释放空间，InnoDB 只是把它们标记为”可复用”，数据页里留下大量空洞；而频繁的随机更新又让索引页不断分裂，物理存储的连续性被破坏——InnoDB 不得不扫描大量”半空”的页来找到数据。 一、碎片是怎么产生的？三种来源1. DELETE 留下的空洞InnoDB 以 页（Page，默认 16KB） 为单位管理数据。DELETE 一行并不会立即把页里的空间归还给文件系统，而是在行记录上打删除标记，页内留下空洞。这些空洞只能被后续插入的、大小相近的行复用： 12-- 大量删除后，页内空间分布变成这样（示意）-- | 行1 | 空...</div></div></div></a></div></div></div><div class="aside-content" id="aside-content"><div class="card-widget card-info text-center"><div class="avatar-img"><img src="/img/butterfly-icon.png" onerror="this.onerror=null;this.src='/img/friend_404.gif'" alt="avatar"/></div><div class="author-info-name">东哥</div><div class="author-info-description">Java、SpringBoot、后端技术分享</div><div class="site-data"><a href="/archives/"><div class="headline">文章</div><div class="length-num">1087</div></a><a href="/tags/"><div class="headline">标签</div><div class="length-num">1163</div></a><a href="/categories/"><div class="headline">分类</div><div class="length-num">262</div></a></div><a id="card-info-btn" target="_blank" rel="noopener" href="https://github.com/jiweidong"><i class="fab fa-github"></i><span>关注我</span></a><div class="card-info-social-icons"><a class="social-icon" href="https://github.com/jiweidong" target="_blank" title="GitHub"><i class="fab fa-github" style="color: #24292e;"></i></a></div></div><div class="card-widget card-announcement"><div class="item-headline"><i class="fas fa-bullhorn fa-shake"></i><span>公告</span></div><div class="announcement_content">欢迎来到我的博客！分享技术和生活。</div></div><div class="sticky_layout"><div class="card-widget" id="card-toc"><div class="item-headline"><i class="fas fa-stream"></i><span>目录</span><span class="toc-percentage"></span></div><div class="toc-content"><ol class="toc"><li class="toc-item toc-level-1"><a class="toc-link" href="#%E3%80%90MySQL-%E6%B2%BB%E7%90%86%E3%80%91undo-%E8%A1%A8%E7%A9%BA%E9%97%B4%E6%88%AA%E6%96%AD%E4%B8%8E%E4%B8%B4%E6%97%B6%E8%A1%A8%E7%A9%BA%E9%97%B4%E6%B7%B1%E5%BA%A6%E8%A7%A3%E6%9E%90"><span class="toc-number">1.</span> <span class="toc-text">【MySQL 治理】undo 表空间截断与临时表空间深度解析</span></a><ol class="toc-child"><li class="toc-item toc-level-2"><a class="toc-link" href="#%E5%89%8D%E8%A8%80"><span class="toc-number">1.1.</span> <span class="toc-text">前言</span></a></li><li class="toc-item toc-level-2"><a class="toc-link" href="#%E4%B8%80%E3%80%81undo-%E8%A1%A8%E7%A9%BA%E9%97%B4%EF%BC%9A%E4%B8%BA%E4%BB%80%E4%B9%88%E5%AE%83%E4%B8%8D%E4%BC%9A%E3%80%8C%E8%87%AA%E5%B7%B1%E5%8F%98%E5%B0%8F%E3%80%8D"><span class="toc-number">1.2.</span> <span class="toc-text">一、undo 表空间：为什么它不会「自己变小」</span></a><ol class="toc-child"><li class="toc-item toc-level-3"><a class="toc-link" href="#1-1-undo-%E7%9A%84%E7%94%9F%E5%91%BD%E5%91%A8%E6%9C%9F"><span class="toc-number">1.2.1.</span> <span class="toc-text">1.1 undo 的生命周期</span></a></li><li class="toc-item toc-level-3"><a class="toc-link" href="#1-2-%E6%88%AA%E6%96%AD%E6%98%AF%E6%80%8E%E4%B9%88%E5%8F%91%E7%94%9F%E7%9A%84"><span class="toc-number">1.2.2.</span> <span class="toc-text">1.2 截断是怎么发生的</span></a></li><li class="toc-item toc-level-3"><a class="toc-link" href="#1-3-%E4%B8%BA%E4%BB%80%E4%B9%88%E4%BD%A0%E7%9A%84-undo-%E4%B8%80%E7%9B%B4%E4%B8%8D%E7%BC%A9"><span class="toc-number">1.2.3.</span> <span class="toc-text">1.3 为什么你的 undo 一直不缩</span></a></li><li class="toc-item toc-level-3"><a class="toc-link" href="#1-4-%E6%80%8E%E4%B9%88%E3%80%8C%E6%95%91%E3%80%8D%E4%B8%80%E4%B8%AA%E5%B7%B2%E7%BB%8F-30G-%E7%9A%84-undo"><span class="toc-number">1.2.4.</span> <span class="toc-text">1.4 怎么「救」一个已经 30G 的 undo</span></a></li></ol></li><li class="toc-item toc-level-2"><a class="toc-link" href="#%E4%BA%8C%E3%80%81%E4%B8%B4%E6%97%B6%E8%A1%A8%E7%A9%BA%E9%97%B4%EF%BC%9Aibtmp1-%E7%9A%84%E8%86%A8%E8%83%80%E6%9C%BA%E5%88%B6"><span class="toc-number">1.3.</span> <span class="toc-text">二、临时表空间：ibtmp1 的膨胀机制</span></a><ol class="toc-child"><li class="toc-item toc-level-3"><a class="toc-link" href="#2-1-%E4%B8%A4%E4%B8%AA%E4%B8%8D%E5%90%8C%E7%9A%84%E3%80%8C%E4%B8%B4%E6%97%B6%E3%80%8D"><span class="toc-number">1.3.1.</span> <span class="toc-text">2.1 两个不同的「临时」</span></a></li><li class="toc-item toc-level-3"><a class="toc-link" href="#2-2-%E4%B8%BA%E4%BB%80%E4%B9%88-ibtmp1-%E5%8F%AA%E6%B6%A8%E4%B8%8D%E7%BC%A9"><span class="toc-number">1.3.2.</span> <span class="toc-text">2.2 为什么 ibtmp1 只涨不缩</span></a></li><li class="toc-item toc-level-3"><a class="toc-link" href="#2-3-%E5%B8%B8%E8%A7%81%E6%92%91%E5%A4%A7%E5%9C%BA%E6%99%AF"><span class="toc-number">1.3.3.</span> <span class="toc-text">2.3 常见撑大场景</span></a></li><li class="toc-item toc-level-3"><a class="toc-link" href="#2-4-%E8%A7%82%E6%B5%8B%E6%89%8B%E6%AE%B5"><span class="toc-number">1.3.4.</span> <span class="toc-text">2.4 观测手段</span></a></li><li class="toc-item toc-level-3"><a class="toc-link" href="#2-5-%E6%B2%BB%E7%90%86%E5%8A%A8%E4%BD%9C"><span class="toc-number">1.3.5.</span> <span class="toc-text">2.5 治理动作</span></a></li></ol></li><li class="toc-item toc-level-2"><a class="toc-link" href="#%E4%B8%89%E3%80%81Java-%E4%BE%A7%E7%9A%84%E5%B7%A1%E6%A3%80%E4%B8%8E%E6%B2%BB%E7%90%86"><span class="toc-number">1.4.</span> <span class="toc-text">三、Java 侧的巡检与治理</span></a><ol class="toc-child"><li class="toc-item toc-level-3"><a class="toc-link" href="#3-1-%E7%94%A8-Micrometer-%E6%9A%B4%E9%9C%B2%E5%85%B3%E9%94%AE%E6%8C%87%E6%A0%87"><span class="toc-number">1.4.1.</span> <span class="toc-text">3.1 用 Micrometer 暴露关键指标</span></a></li><li class="toc-item toc-level-3"><a class="toc-link" href="#3-2-%E5%88%AB%E8%AE%A9-Java-%E5%88%B6%E9%80%A0%E9%95%BF%E4%BA%8B%E5%8A%A1"><span class="toc-number">1.4.2.</span> <span class="toc-text">3.2 别让 Java 制造长事务</span></a></li><li class="toc-item toc-level-3"><a class="toc-link" href="#3-3-%E7%94%A8-SQL-%E6%8B%A6%E6%88%AA%E5%99%A8%E6%8A%93%E3%80%8C%E4%B8%B4%E6%97%B6%E8%A1%A8%E6%9D%80%E6%89%8B%E3%80%8D"><span class="toc-number">1.4.3.</span> <span class="toc-text">3.3 用 SQL 拦截器抓「临时表杀手」</span></a></li></ol></li><li class="toc-item toc-level-2"><a class="toc-link" href="#%E5%9B%9B%E3%80%81%E9%9D%A2%E8%AF%95%E9%AB%98%E9%A2%91%E8%BF%BD%E9%97%AE"><span class="toc-number">1.5.</span> <span class="toc-text">四、面试高频追问</span></a></li><li class="toc-item toc-level-2"><a class="toc-link" href="#%E4%BA%94%E3%80%81%E4%B8%80%E4%B8%AA%E7%9C%9F%E5%AE%9E%E6%A1%88%E4%BE%8B%E7%9A%84%E5%A4%8D%E7%9B%98"><span class="toc-number">1.6.</span> <span class="toc-text">五、一个真实案例的复盘</span></a></li><li class="toc-item toc-level-2"><a class="toc-link" href="#%E6%80%BB%E7%BB%93"><span class="toc-number">1.7.</span> <span class="toc-text">总结</span></a></li></ol></li></ol></div></div><div class="card-widget card-recent-post"><div class="item-headline"><i class="fas fa-history"></i><span>最新文章</span></div><div class="aside-list"><div class="aside-list-item no-cover"><div class="content"><a class="title" href="/2026/12/17/agent-plan-validation-replanning-deep-dive/" title="【AI Agent】Agent 计划校验与重规划深度解析：Planner 输出 DAG、预算约束与失败恢复">【AI Agent】Agent 计划校验与重规划深度解析：Planner 输出 DAG、预算约束与失败恢复</a><time datetime="2026-12-17T00:00:00.000Z" title="发表于 2026-12-17 08:00:00">2026-12-17</time></div></div><div class="aside-list-item no-cover"><div class="content"><a class="title" href="/2026/12/17/jackson-3-migration-spring-boot-4-deep-guide/" title="【Java 前沿】Jackson 3 迁移深度实战：包名迁移、JsonMapper 不可变与 Spring Boot 4 适配">【Java 前沿】Jackson 3 迁移深度实战：包名迁移、JsonMapper 不可变与 Spring Boot 4 适配</a><time datetime="2026-12-17T00:00:00.000Z" title="发表于 2026-12-17 08:00:00">2026-12-17</time></div></div><div class="aside-list-item no-cover"><div class="content"><a class="title" href="/2026/12/17/java-rag-incremental-index-cdc-delete-consistency-deep-practice/" title="【Java AI】RAG 增量索引与删除一致性深度实战：CDC 到向量库、墓碑传播与最终一致对账">【Java AI】RAG 增量索引与删除一致性深度实战：CDC 到向量库、墓碑传播与最终一致对账</a><time datetime="2026-12-17T00:00:00.000Z" title="发表于 2026-12-17 08:00:00">2026-12-17</time></div></div><div class="aside-list-item no-cover"><div class="content"><a class="title" href="/2026/12/17/linux-ftrace-sched-latency-java-deep-dive/" title="【性能调优】ftrace 调度延迟追踪与 Java 线程归因深度实战：sched_switch、wakeup 与 perf sched">【性能调优】ftrace 调度延迟追踪与 Java 线程归因深度实战：sched_switch、wakeup 与 perf sched</a><time datetime="2026-12-17T00:00:00.000Z" title="发表于 2026-12-17 08:00:00">2026-12-17</time></div></div><div class="aside-list-item no-cover"><div class="content"><a class="title" href="/2026/12/17/mysql-undo-tablespace-truncate-ibtmp-governance-deep-dive/" title="【MySQL 治理】undo 表空间截断与临时表空间深度解析：innodb_undo_log_truncate 与 ibtmp1 膨胀">【MySQL 治理】undo 表空间截断与临时表空间深度解析：innodb_undo_log_truncate 与 ibtmp1 膨胀</a><time datetime="2026-12-17T00:00:00.000Z" title="发表于 2026-12-17 08:00:00">2026-12-17</time></div></div></div></div></div></div></main><footer id="footer"><div class="footer-other"><div class="footer-copyright"><span class="copyright">&copy;&nbsp;2025 - 2026 By 东哥</span></div><div class="footer_custom_text"><div style="line-height: 1.8;">
+  <span>❤️ 分享Java、SpringBoot、后端技术</span><br>
+  <span><a href="https://github.com/jiweidong/" target="_blank" rel="noopener">京ICP备2026000001号</a></span><br>
+  <span><a href="https://github.com/jiweidong" target="_blank" rel="noopener">GitHub</a> | 
+  <a href="/sitemap.xml" target="_blank">站点地图</a></span>
+</div>
+</div></div></footer></div><div id="rightside"><div id="rightside-config-hide"><button id="readmode" type="button" title="阅读模式"><i class="fas fa-book-open"></i></button><button id="darkmode" type="button" title="日间和夜间模式切换"><i class="fas fa-adjust"></i></button><button id="hide-aside-btn" type="button" title="单栏和双栏切换"><i class="fas fa-arrows-alt-h"></i></button></div><div id="rightside-config-show"><button id="rightside-config" type="button" title="设置"><i class="fas fa-cog fa-spin"></i></button><button class="close" id="mobile-toc-button" type="button" title="目录"><i class="fas fa-list-ul"></i></button><button id="go-up" type="button" title="回到顶部"><span class="scroll-percent"></span><i class="fas fa-arrow-up"></i></button></div></div><div><script src="/js/utils.js?v=5.6.1"></script><script src="/js/main.js?v=5.6.1"></script><div class="js-pjax"></div><script async data-pjax src="//busuanzi.ibruce.info/busuanzi/2.3/busuanzi.pure.mini.js"></script></div></body></html>
