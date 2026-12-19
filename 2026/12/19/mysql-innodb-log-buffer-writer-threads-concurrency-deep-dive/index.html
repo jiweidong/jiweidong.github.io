@@ -1,0 +1,423 @@
+<!DOCTYPE html><html lang="zh-CN" data-theme="light"><head><meta charset="UTF-8"><meta http-equiv="X-UA-Compatible" content="IE=edge"><meta name="viewport" content="width=device-width, initial-scale=1.0,viewport-fit=cover"><title>【MySQL 底层】redo log buffer 并发写入深度解析：环形缓冲、无锁登记与 innodb_log_writer_threads | 东哥的技术博客</title><meta name="author" content="东哥"><meta name="copyright" content="东哥"><meta name="format-detection" content="telephone=no"><meta name="theme-color" content="#ffffff"><meta name="description" content="【MySQL 底层】redo log buffer 并发写入深度解析面试官：log buffer 默认才 64MB，几千个并发事务同时写，为什么不是瓶颈？很多人对 redo log 的印象停留在三句话：WAL、顺序写、提交时 fsync。再往下问一层就卡住了：  redo 是先写内存里的 log buffer，再落到磁盘上的 redo 文件。那多个事务同时写 log buffer，要不要加锁？ 如">
+<meta property="og:type" content="article">
+<meta property="og:title" content="【MySQL 底层】redo log buffer 并发写入深度解析：环形缓冲、无锁登记与 innodb_log_writer_threads">
+<meta property="og:url" content="https://jiweidong.github.io/2026/12/19/mysql-innodb-log-buffer-writer-threads-concurrency-deep-dive/index.html">
+<meta property="og:site_name" content="东哥的技术博客">
+<meta property="og:description" content="【MySQL 底层】redo log buffer 并发写入深度解析面试官：log buffer 默认才 64MB，几千个并发事务同时写，为什么不是瓶颈？很多人对 redo log 的印象停留在三句话：WAL、顺序写、提交时 fsync。再往下问一层就卡住了：  redo 是先写内存里的 log buffer，再落到磁盘上的 redo 文件。那多个事务同时写 log buffer，要不要加锁？ 如">
+<meta property="og:locale" content="zh_CN">
+<meta property="og:image" content="https://jiweidong.github.io/img/butterfly-icon.png">
+<meta property="article:published_time" content="2026-12-19T00:00:00.000Z">
+<meta property="article:modified_time" content="2026-12-19T00:04:42.682Z">
+<meta property="article:author" content="东哥">
+<meta property="article:tag" content="InnoDB">
+<meta property="article:tag" content="MySQL">
+<meta property="article:tag" content="redo log">
+<meta property="article:tag" content="并发">
+<meta property="article:tag" content="性能优化">
+<meta property="article:tag" content="面试">
+<meta name="twitter:card" content="summary">
+<meta name="twitter:image" content="https://jiweidong.github.io/img/butterfly-icon.png"><script type="application/ld+json">{
+  "@context": "https://schema.org",
+  "@type": "BlogPosting",
+  "headline": "【MySQL 底层】redo log buffer 并发写入深度解析：环形缓冲、无锁登记与 innodb_log_writer_threads",
+  "url": "https://jiweidong.github.io/2026/12/19/mysql-innodb-log-buffer-writer-threads-concurrency-deep-dive/",
+  "image": "https://jiweidong.github.io/img/butterfly-icon.png",
+  "datePublished": "2026-12-19T00:00:00.000Z",
+  "dateModified": "2026-12-19T00:04:42.682Z",
+  "author": [
+    {
+      "@type": "Person",
+      "name": "东哥",
+      "url": "https://jiweidong.github.io"
+    }
+  ]
+}</script><link rel="shortcut icon" href="/img/favicon.png"><link rel="canonical" href="https://jiweidong.github.io/2026/12/19/mysql-innodb-log-buffer-writer-threads-concurrency-deep-dive/index.html"><link rel="preconnect" href="//cdn.jsdelivr.net"/><link rel="preconnect" href="//busuanzi.ibruce.info"/><link rel="stylesheet" href="/css/index.css?v=5.6.1"><link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/@fortawesome/fontawesome-free@7.3.1/css/all.min.css"><script>
+    (() => {
+      
+    const saveToLocal = {
+      set: (key, value, ttl) => {
+        const data = { value }
+
+        if (ttl != null) {
+          data.expiry = Date.now() + ttl * 86400000
+        }
+
+        localStorage.setItem(key, JSON.stringify(data))
+      },
+      get: key => {
+        const itemStr = localStorage.getItem(key)
+        if (!itemStr) return
+
+        try {
+          const data = JSON.parse(itemStr)
+
+          if (data.expiry && Date.now() > data.expiry) {
+            localStorage.removeItem(key)
+            return
+          }
+
+          return data.value
+        } catch {
+          localStorage.removeItem(key)
+        }
+      }
+    }
+
+    const scriptCache = new Map()
+    const cssCache = new Map()
+    window.btf = {
+      saveToLocal,
+      getScript: (url, attr = {}) => {
+        if (scriptCache.has(url)) {
+          return scriptCache.get(url)
+        }
+
+        const promise = new Promise((resolve, reject) => {
+          const script = document.createElement('script')
+
+          script.src = url
+          script.async = true
+
+          for (const key in attr) {
+            script.setAttribute(key, attr[key])
+          }
+
+          script.onload = resolve
+          script.onerror = reject
+
+          document.head.appendChild(script)
+        })
+
+        scriptCache.set(url, promise)
+
+        return promise
+      },
+      getCSS: (url, id) => {
+        if (cssCache.has(url)) {
+          return cssCache.get(url)
+        }
+
+        const promise = new Promise((resolve, reject) => {
+          const link = document.createElement('link')
+
+          link.rel = 'stylesheet'
+          link.href = url
+
+          if (id) {
+            link.id = id
+          }
+
+          link.onload = resolve
+          link.onerror = reject
+
+          document.head.appendChild(link)
+        })
+
+        cssCache.set(url, promise)
+
+        return promise
+      },
+      addGlobalFn: (key, fn, name = false, parent = window) => {
+        if (!false && key.startsWith('pjax')) return
+        const globalFn = parent.globalFn || {}
+        globalFn[key] = globalFn[key] || {}
+        globalFn[key][name || Object.keys(globalFn[key]).length] = fn
+        parent.globalFn = globalFn
+      }
+    }
+  
+      
+      const metaThemeColor = document.querySelector('meta[name="theme-color"]')
+      const activateDarkMode = () => {
+        document.documentElement.dataset.theme = 'dark'
+        if (metaThemeColor !== null) {
+          metaThemeColor.setAttribute('content', '#0d0d0d')
+        }
+      }
+      const activateLightMode = () => {
+        document.documentElement.dataset.theme = 'light'
+        if (metaThemeColor !== null) {
+          metaThemeColor.setAttribute('content', '#ffffff')
+        }
+      }
+
+      btf.activateDarkMode = activateDarkMode
+      btf.activateLightMode = activateLightMode
+
+      const theme = saveToLocal.get('theme')
+    
+          theme === 'dark' ? activateDarkMode() : theme === 'light' ? activateLightMode() : null
+        
+      
+      const asideStatus = saveToLocal.get('aside-status')
+      if (asideStatus !== undefined) {
+        document.documentElement.classList.toggle('hide-aside', asideStatus === 'hide')
+      }
+    
+      
+    const detectApple = () => {
+      if (/iPad|iPhone|iPod|Macintosh/.test(navigator.userAgent)) {
+        document.documentElement.classList.add('apple')
+      }
+    }
+    detectApple()
+  
+    })()
+  </script><script>const GLOBAL_CONFIG = {
+  root: '/',
+  algolia: undefined,
+  localSearch: undefined,
+  translate: undefined,
+  highlight: {"plugin":"highlight.js","highlightCopy":true,"highlightLang":true,"highlightHeightLimit":false,"highlightFullpage":false,"highlightMacStyle":false},
+  copy: {
+    success: '复制成功',
+    error: '复制失败',
+    noSupport: '浏览器不支持'
+  },
+  relativeDate: {
+    homepage: false,
+    post: false
+  },
+  runtime: '',
+  dateSuffix: {
+    just: '刚刚',
+    min: '分钟前',
+    hour: '小时前',
+    day: '天前',
+    month: '个月前'
+  },
+  copyright: undefined,
+  lightbox: 'null',
+  Snackbar: undefined,
+  infinitegrid: {
+    js: 'https://cdn.jsdelivr.net/npm/@egjs/infinitegrid@4.13.0/dist/infinitegrid.min.js',
+    buttonText: '加载更多'
+  },
+  isPhotoFigcaption: false,
+  islazyloadPlugin: false,
+  isAnchor: false,
+  percent: {
+    toc: true,
+    rightside: false,
+  },
+  autoDarkmode: false
+}</script><script id="config-diff">var GLOBAL_CONFIG_SITE = {
+  title: '【MySQL 底层】redo log buffer 并发写入深度解析：环形缓冲、无锁登记与 innodb_log_writer_threads',
+  isHighlightShrink: false,
+  isToc: true,
+  pageType: 'post'
+}</script><link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/font-awesome/6.0.0-beta3/css/all.min.css"><meta name="generator" content="Hexo 8.1.2"></head><body><div id="sidebar"><div id="menu-mask"></div><div id="sidebar-menus"><div class="avatar-img text-center"><img src="/img/butterfly-icon.png" onerror="this.onerror=null;this.src='/img/friend_404.gif'" alt="avatar"/></div><div class="site-data text-center"><a href="/archives/"><div class="headline">文章</div><div class="length-num">1097</div></a><a href="/tags/"><div class="headline">标签</div><div class="length-num">1174</div></a><a href="/categories/"><div class="headline">分类</div><div class="length-num">264</div></a></div><div class="menus_items"><div class="menus_item"><a class="site-page" href="/"><i class="fa-fw fas fa-home"></i><span> 首页</span></a></div><div class="menus_item"><a class="site-page" href="/archives/"><i class="fa-fw fas fa-archive"></i><span> 归档</span></a></div><div class="menus_item"><a class="site-page" href="/categories/"><i class="fa-fw fas fa-folder-open"></i><span> 分类</span></a></div><div class="menus_item"><a class="site-page" href="/tags/"><i class="fa-fw fas fa-tags"></i><span> 标签</span></a></div><div class="menus_item"><a class="site-page" href="/about/"><i class="fa-fw fas fa-heart"></i><span> 关于</span></a></div></div></div></div><div class="post" id="body-wrap"><header class="post-bg" id="page-header"><nav id="nav"><span id="blog-info"><a class="nav-site-title" href="/"><span class="site-name">东哥的技术博客</span></a><a class="nav-page-title" href="/"><span class="site-name">【MySQL 底层】redo log buffer 并发写入深度解析：环形缓冲、无锁登记与 innodb_log_writer_threads</span><span class="site-name"><i class="fa-solid fa-circle-arrow-left"></i><span>  返回首页</span></span></a></span><div id="menus"><div class="menus_items"><div class="menus_item"><a class="site-page" href="/"><i class="fa-fw fas fa-home"></i><span> 首页</span></a></div><div class="menus_item"><a class="site-page" href="/archives/"><i class="fa-fw fas fa-archive"></i><span> 归档</span></a></div><div class="menus_item"><a class="site-page" href="/categories/"><i class="fa-fw fas fa-folder-open"></i><span> 分类</span></a></div><div class="menus_item"><a class="site-page" href="/tags/"><i class="fa-fw fas fa-tags"></i><span> 标签</span></a></div><div class="menus_item"><a class="site-page" href="/about/"><i class="fa-fw fas fa-heart"></i><span> 关于</span></a></div></div><div id="toggle-menu"><span class="site-page"><i class="fas fa-bars fa-fw"></i></span></div></div></nav><div id="post-info"><h1 class="post-title">【MySQL 底层】redo log buffer 并发写入深度解析：环形缓冲、无锁登记与 innodb_log_writer_threads</h1><div id="post-meta"><div class="meta-firstline"><span class="post-meta-date"><i class="far fa-calendar-alt fa-fw post-meta-icon"></i><span class="post-meta-label">发表于</span><time class="post-meta-date-created" datetime="2026-12-19T00:00:00.000Z" title="发表于 2026-12-19 08:00:00">2026-12-19</time><span class="post-meta-separator">|</span><i class="fas fa-history fa-fw post-meta-icon"></i><span class="post-meta-label">更新于</span><time class="post-meta-date-updated" datetime="2026-12-19T00:04:42.682Z" title="更新于 2026-12-19 08:04:42">2026-12-19</time></span><span class="post-meta-categories"><span class="post-meta-separator">|</span><i class="fas fa-inbox fa-fw post-meta-icon"></i><a class="post-meta-categories" href="/categories/MySQL/">MySQL</a><i class="fas fa-angle-right post-meta-separator"></i><i class="fas fa-inbox fa-fw post-meta-icon"></i><a class="post-meta-categories" href="/categories/MySQL/%E6%95%B0%E6%8D%AE%E5%BA%93%E5%BA%95%E5%B1%82/">数据库底层</a></span></div><div class="meta-secondline"><span class="post-meta-separator">|</span><span class="post-meta-pv-cv" id="" data-flag-title=""><i class="far fa-eye fa-fw post-meta-icon"></i><span class="post-meta-label">浏览量:</span><span id="busuanzi_value_page_pv"><i class="fa-solid fa-spinner fa-spin"></i></span></span></div></div></div></header><main class="layout" id="content-inner"><div id="post"><article class="container post-content" id="article-container"><h1 id="【MySQL-底层】redo-log-buffer-并发写入深度解析"><a href="#【MySQL-底层】redo-log-buffer-并发写入深度解析" class="headerlink" title="【MySQL 底层】redo log buffer 并发写入深度解析"></a>【MySQL 底层】redo log buffer 并发写入深度解析</h1><h2 id="面试官：log-buffer-默认才-64MB，几千个并发事务同时写，为什么不是瓶颈？"><a href="#面试官：log-buffer-默认才-64MB，几千个并发事务同时写，为什么不是瓶颈？" class="headerlink" title="面试官：log buffer 默认才 64MB，几千个并发事务同时写，为什么不是瓶颈？"></a>面试官：log buffer 默认才 64MB，几千个并发事务同时写，为什么不是瓶颈？</h2><p>很多人对 redo log 的印象停留在三句话：WAL、顺序写、提交时 fsync。再往下问一层就卡住了：</p>
+<ol>
+<li>redo 是先写内存里的 log buffer，再落到磁盘上的 redo 文件。<strong>那多个事务同时写 log buffer，要不要加锁？</strong></li>
+<li>如果 log buffer 满了，事务会怎么样？等待的指标叫什么？</li>
+<li><code>innodb_log_writer_threads</code> 是干什么的？为什么官方说高并发开着好、低并发关了反而好？</li>
+<li><code>innodb_log_buffer_size</code> 调大，提交是不是就快了？</li>
+</ol>
+<p>这四个问题串起来，就是 InnoDB redo 写入路径的核心。先说结论：<strong>log buffer 解决的是”攒”的问题，不解决”刷”的问题</strong>。提交延迟的大头通常是 fsync 和 checkpoint 推进，而不是把日志拷进内存。把这两件事混在一起，参数就会调反。</p>
+<blockquote>
+<p>边界说明：redo 文件的磁盘布局、32 个文件、<code>innodb_redo_log_capacity</code> 的扩缩容，在另一篇 redo 空间治理里已经拆过；组提交与两阶段提交在组提交那篇里也讲过。本篇只盯住<strong>内存里的 log buffer 如何被并发写入、如何被写出、以及卡住时该看什么</strong>。</p>
+</blockquote>
+<hr>
+<h2 id="一、先把三个”名字很像”的东西分开"><a href="#一、先把三个”名字很像”的东西分开" class="headerlink" title="一、先把三个”名字很像”的东西分开"></a>一、先把三个”名字很像”的东西分开</h2><table>
+<thead>
+<tr>
+<th>名称</th>
+<th>在哪里</th>
+<th>作用</th>
+<th>典型参数&#x2F;指标</th>
+</tr>
+</thead>
+<tbody><tr>
+<td>log buffer</td>
+<td>内存（mysqld 进程堆）</td>
+<td>暂存还没写进 redo 文件的日志</td>
+<td><code>innodb_log_buffer_size</code>、<code>Innodb_log_waits</code></td>
+</tr>
+<tr>
+<td>redo log files</td>
+<td>磁盘（<code>#innodb_redo</code>）</td>
+<td>持久化 redo，崩溃恢复的依据</td>
+<td><code>innodb_redo_log_capacity</code>、<code>Innodb_os_log_written</code></td>
+</tr>
+<tr>
+<td>OS page cache</td>
+<td>操作系统</td>
+<td>承接 write，再由 fsync 落盘</td>
+<td><code>Innodb_os_log_fsyncs</code>、<code>Innodb_os_log_pending_fsyncs</code></td>
+</tr>
+</tbody></table>
+<p>一次提交的路径大致是：</p>
+<figure class="highlight plaintext"><table><tr><td class="gutter"><pre><span class="line">1</span><br><span class="line">2</span><br><span class="line">3</span><br><span class="line">4</span><br><span class="line">5</span><br><span class="line">6</span><br></pre></td><td class="code"><pre><span class="line">事务修改数据</span><br><span class="line">  → 生成 redo 记录（mtr）</span><br><span class="line">  → 拷进 log buffer（内存，快）</span><br><span class="line">  → 由用户线程或专用 writer 线程 write 到 redo 文件（进 OS cache）</span><br><span class="line">  → 按 innodb_flush_log_at_trx_commit 的语义 fsync（慢）</span><br><span class="line">  → 返回客户端</span><br></pre></td></tr></table></figure>
+
+<p>关键点：<strong>log buffer 不是 redo 文件的缓存副本，它只是”还没写出”的那一段</strong>。一旦写到文件，这块 buffer 空间就可以复用。所以 log buffer 的容量决定的是”多大规模的事务&#x2F;多高的写入速率，能攒多久不被迫写出”，而不是”提交要不要落盘”。</p>
+<hr>
+<h2 id="二、log-buffer-长什么样：512-字节的块，加一条-LSN-流水线"><a href="#二、log-buffer-长什么样：512-字节的块，加一条-LSN-流水线" class="headerlink" title="二、log buffer 长什么样：512 字节的块，加一条 LSN 流水线"></a>二、log buffer 长什么样：512 字节的块，加一条 LSN 流水线</h2><p>InnoDB 的 redo 日志按 <strong>512 字节的 log block</strong> 组织。每个 block 有一个 12 字节的块头和 4 字节的块尾，真正的日志记录被切成片段填进去。为什么要按块切？因为 redo 是流式的，一条记录可能跨多个块，块头里要记录这条记录在本块内的起始偏移、以及这个块的编号、epoch 等信息，crash recovery 才能从任意一个块边界重新对齐。</p>
+<p>逻辑上，log buffer 是一个<strong>环形缓冲</strong>，LSN（Log Sequence Number）就是”日志流里的字节偏移”。所有写入者都在一条单调递增的 LSN 上排队：</p>
+<ul>
+<li>线程要写 redo，先根据自己的记录长度，<strong>在环形缓冲里申请一段 LSN 区间</strong>；</li>
+<li>申请成功后有了一块属于自己的位置，把日志拷贝进去；</li>
+<li>拷贝完成后，把”我已经写到哪个 LSN”登记下来；</li>
+<li>负责写盘的线程根据登记信息，把连续完成的区间 write 到文件；</li>
+<li>写出去之后，这段 buffer 空间才能被后续写入复用。</li>
+</ul>
+<p>8.0 之后这条路径的一个重要变化是：<strong>不再由一把大锁把”申请空间 + 拷贝 + 推进进度”全部串行化</strong>，而是用 LSN 区间登记来解耦。源码里能看到两个关键的 link_buf（一种用数组记录区间完成情况的锁无关结构）：</p>
+<ul>
+<li><code>recent_written</code>：记录哪些 LSN 区间已经<strong>拷进 buffer</strong>，写盘线程据此判断”连续可写”的边界；</li>
+<li><code>recent_closed</code>：记录哪些区间已经<strong>写出到文件</strong>，申请空间的线程据此判断”这块 buffer 能不能复用”。</li>
+</ul>
+<p>这样多个事务可以并行往不同区间拷贝，只有推进全局 LSN、判断连续区间时才需要做原子操作。高并发下，这比”所有线程抢同一把 log_sys 大锁”扩展性好得多。</p>
+<blockquote>
+<p>面试里如果被追问”无锁是不是完全不用同步”，答案是：<strong>不是无锁队列，而是区间登记 + 原子推进</strong>。写入者之间大部分工作并行，但在”申请区间”和”推进连续完成位点”上仍然有原子操作和等待；这不等于无锁编程里的 lock-free 语义。</p>
+</blockquote>
+<hr>
+<h2 id="三、什么时候会等？两种等待要分清楚"><a href="#三、什么时候会等？两种等待要分清楚" class="headerlink" title="三、什么时候会等？两种等待要分清楚"></a>三、什么时候会等？两种等待要分清楚</h2><p>log buffer 相关的等待至少有两种，指标和处置完全不同。</p>
+<h3 id="1-buffer-满了：Innodb-log-waits"><a href="#1-buffer-满了：Innodb-log-waits" class="headerlink" title="1. buffer 满了：Innodb_log_waits"></a>1. buffer 满了：<code>Innodb_log_waits</code></h3><p><code>Innodb_log_waits</code> 的官方定义很直接：<strong>log buffer 太小，写入前必须等它被刷出去</strong>。环形缓冲不能覆盖还没写出的区间；如果申请空间时发现剩余空间不够，线程就必须等 <code>recent_closed</code> 往前推进。</p>
+<p>典型场景：</p>
+<ul>
+<li>一个大事务（一次更新几十万行）在提交前产生了大量 redo，buffer 很快填满；</li>
+<li>写入速率太高，writer 线程&#x2F;磁盘写出的速度跟不上产生速度；</li>
+<li><code>innodb_log_writer_threads=OFF</code> 且并发很高，写出的推进本身就不够快。</li>
+</ul>
+<p>注意：<strong>大事务填满 buffer 是正常的</strong>。一个事务的 redo 不可能被”提交”分批，事务没提交之前它的日志也得先落到某个地方；buffer 满了就只能先写文件（此时写的是 OS cache，不等于已经 fsync）。所以 <code>Innodb_log_waits</code> 高，第一反应不该是”把 buffer 加到 1GB”，而是先看是不是有大事务、以及写出链路是不是被 fsync 拖住了。</p>
+<h3 id="2-等-fsync：不叫-log-wait"><a href="#2-等-fsync：不叫-log-wait" class="headerlink" title="2. 等 fsync：不叫 log wait"></a>2. 等 fsync：不叫 log wait</h3><p>当 <code>innodb_flush_log_at_trx_commit=1</code> 时，提交线程要等到自己的 LSN 已经 <strong>fsync 到磁盘</strong> 才能返回。这个等待发生在”等 flush”而不是”等 buffer 空间”，不会记到 <code>Innodb_log_waits</code> 里。它体现在：</p>
+<ul>
+<li><code>SHOW ENGINE INNODB STATUS</code> 里的 <code>Log flushed up to</code> 与 <code>Log sequence number</code> 的差距；</li>
+<li>提交延迟 P99、<code>Innodb_os_log_fsyncs</code> 的增量、<code>Innodb_os_log_pending_fsyncs</code>；</li>
+<li>组提交的合并效果（同一批 fsync 合并多个事务）。</li>
+</ul>
+<p>很多”提交慢”的故障，log buffer 根本没满，<code>Innodb_log_waits</code> 是 0，但磁盘 fsync 延迟高或者 checkpoint age 逼着频繁刷脏，提交照样慢。把这两种等待混为一谈，就会得出”加 buffer”这种无效结论。</p>
+<hr>
+<h2 id="四、innodb-log-writer-threads：把写盘从用户线程手里接过去"><a href="#四、innodb-log-writer-threads：把写盘从用户线程手里接过去" class="headerlink" title="四、innodb_log_writer_threads：把写盘从用户线程手里接过去"></a>四、<code>innodb_log_writer_threads</code>：把写盘从用户线程手里接过去</h2><h3 id="它解决什么问题"><a href="#它解决什么问题" class="headerlink" title="它解决什么问题"></a>它解决什么问题</h3><p>在关闭专用写线程时，提交线程除了拷贝日志，还要参与”把 buffer 写到文件””触发 flush”这些工作。高并发下，很多用户线程会同时去争抢写盘推进的职责，CPU 上下文切换和同步开销都不小。</p>
+<p><code>innodb_log_writer_threads=ON</code>（8.0.22 起默认 ON）时，InnoDB 使用<strong>专用线程</strong>负责：</p>
+<ul>
+<li>把 log buffer 里的日志 write 到 redo 文件（进入 OS page cache）；</li>
+<li>按照提交&#x2F;刷盘请求，把 OS cache 里的数据 fsync 到磁盘。</li>
+</ul>
+<p>用户线程主要做”申请区间 → 拷贝 → 登记 → 等自己的 LSN 被刷到”。工作被拆成”生产者（事务线程）”和”消费者（writer 线程）”，在高并发下减少了用户线程之间的争抢。</p>
+<h3 id="为什么低并发反而更慢"><a href="#为什么低并发反而更慢" class="headerlink" title="为什么低并发反而更慢"></a>为什么低并发反而更慢</h3><p>低并发时，专用线程带来的收益很小，但多了一次线程唤醒和上下文切换：事务线程把活交给 writer 线程，再等它做完，延迟反而比”自己顺手写了”更长。所以官方文档明确写了：<strong>高并发开启，低并发关闭</strong>。</p>
+<p>实际判断可以看两个信号：</p>
+<table>
+<thead>
+<tr>
+<th>信号</th>
+<th>倾向</th>
+</tr>
+</thead>
+<tbody><tr>
+<td>并发写事务多、<code>Innodb_log_write_requests</code> 增长快、CPU 上下文切换高</td>
+<td>保持 ON</td>
+</tr>
+<tr>
+<td>写入 TPS 不高（几十~几百）、延迟敏感、writer 线程经常空闲</td>
+<td>可以试 OFF，观察 P99</td>
+</tr>
+<tr>
+<td>buffer 经常满、<code>Innodb_log_waits</code> 增长</td>
+<td>先查大事务和磁盘，不要只盯着这个开关</td>
+</tr>
+</tbody></table>
+<p>这个参数是<strong>全局动态</strong>的，可以在线改，改完观察一段时间的提交延迟和 <code>Innodb_log_waits</code> 再决定。</p>
+<h3 id="和组提交的关系"><a href="#和组提交的关系" class="headerlink" title="和组提交的关系"></a>和组提交的关系</h3><p>组提交解决的是”多个事务的 fsync 合并成一次”，writer 线程解决的是”谁来推进 write&#x2F;flush”。两者是上下游关系：writer 线程把待刷的 LSN 推进，组提交的 leader 线程决定这一批能合并多少事务。<strong>writer 线程不是组提交的替代品</strong>，它也不会改变 <code>innodb_flush_log_at_trx_commit</code> 的持久性语义。</p>
+<hr>
+<h2 id="五、自旋等待：等-flush-时，线程在干什么？"><a href="#五、自旋等待：等-flush-时，线程在干什么？" class="headerlink" title="五、自旋等待：等 flush 时，线程在干什么？"></a>五、自旋等待：等 flush 时，线程在干什么？</h2><p>提交线程等自己的 LSN 被刷到，不一定要立刻睡眠。InnoDB 会让用户线程<strong>自旋一小段时间</strong>，因为 fsync 经常很快，睡眠再唤醒的成本可能比等几十微秒还高。但自旋不能无限持续，否则高并发下会把 CPU 烧光。</p>
+<p>三个相关参数：</p>
+<table>
+<thead>
+<tr>
+<th>参数</th>
+<th>默认</th>
+<th>含义</th>
+</tr>
+</thead>
+<tbody><tr>
+<td><code>innodb_log_wait_for_flush_spin_hwm</code></td>
+<td>400 微秒</td>
+<td>平均 flush 时间超过这个值，用户线程就不再自旋</td>
+</tr>
+<tr>
+<td><code>innodb_log_spin_cpu_abs_lwm</code></td>
+<td>80（单核百分比）</td>
+<td>进程 CPU 使用低于该值，不再自旋</td>
+</tr>
+<tr>
+<td><code>innodb_log_spin_cpu_pct_hwm</code></td>
+<td>50（总核数百分比）</td>
+<td>进程 CPU 使用高于该值，不再自旋</td>
+</tr>
+</tbody></table>
+<p>这几个值的意义是”<strong>只在 flush 快且 CPU 有余量时自旋</strong>“。在容器里要注意：<code>innodb_log_spin_cpu_pct_hwm</code> 的百分比是按进程可用的 CPU 亲和性计算的，容器 CPU quota 和宿主机核数的差异会让这个判断失真。CPU 已经被限流（cgroup throttling）时，自旋只会让事情更糟，此时应适当降低 hwm 或关闭自旋。</p>
+<hr>
+<h2 id="六、innodb-log-buffer-size-到底该设多大"><a href="#六、innodb-log-buffer-size-到底该设多大" class="headerlink" title="六、innodb_log_buffer_size 到底该设多大"></a>六、<code>innodb_log_buffer_size</code> 到底该设多大</h2><p>较新版本默认 64MB（更早的版本是 16MB），动态可调，最小 1MB。</p>
+<h3 id="调大的收益"><a href="#调大的收益" class="headerlink" title="调大的收益"></a>调大的收益</h3><ul>
+<li>大事务在提交前不需要因为 buffer 满而提前写出，减少中间 write；</li>
+<li>高写入速率下，写出可以按更长的批次推进，减少 <code>Innodb_log_waits</code>；</li>
+<li>减少”buffer 满 → 等写出 → 事务线程被挂起”的抖动。</li>
+</ul>
+<h3 id="调大的代价和误区"><a href="#调大的代价和误区" class="headerlink" title="调大的代价和误区"></a>调大的代价和误区</h3><ol>
+<li><strong>不减少 fsync 次数</strong>。<code>innodb_flush_log_at_trx_commit=1</code> 时每个提交仍然要等一次持久化（组提交只合并同一时间窗口的提交）。buffer 变大不会让提交变成”每秒一次 fsync”。</li>
+<li><strong>不解决 checkpoint 压力</strong>。脏页刷不动、checkpoint age 逼近 redo 容量时，InnoDB 会主动推进 flush 和刷脏，这时瓶颈在 buffer pool 和磁盘，不在 log buffer。</li>
+<li><strong>内存是全局一份</strong>。它不是 per-connection，64MB 加到 256MB 对现代机器通常不是问题，但也不是”越大越好”——超大的 buffer 只会让掉电时（<code>innodb_flush_log_at_trx_commit=0/2</code>）丢失的未刷日志更多。</li>
+<li><strong>大事务本身要治</strong>。如果一个大事务产生几 GB redo，buffer 调到 1GB 也只是把”提前写出”推迟一点，事务仍然会长时间持锁、撑大 undo、拖慢复制。正确做法是拆批提交。</li>
+</ol>
+<p>一个经验判断：<strong>先看 <code>Innodb_log_waits</code> 的增量和事务大小分布，再看磁盘 fsync 延迟</strong>。如果 waits 为 0，加 buffer 没有意义；如果 waits 高且伴随大事务，先拆事务；如果 waits 高、磁盘 fsync 也很慢，加 buffer 只能缓解症状，根因在 IO。</p>
+<hr>
+<h2 id="七、两个容易被忽略的写放大点"><a href="#七、两个容易被忽略的写放大点" class="headerlink" title="七、两个容易被忽略的写放大点"></a>七、两个容易被忽略的写放大点</h2><h3 id="1-innodb-log-write-ahead-size-与-read-on-write"><a href="#1-innodb-log-write-ahead-size-与-read-on-write" class="headerlink" title="1. innodb_log_write_ahead_size 与 read-on-write"></a>1. <code>innodb_log_write_ahead_size</code> 与 read-on-write</h3><p>redo 是按 512 字节块写的，但操作系统&#x2F;文件系统的 cache block 往往是 4KB。如果一次 write 只覆盖了某个 4KB 页的一部分，文件系统需要先把整页读进来、改一部分、再写回去，这就是 <strong>read-on-write</strong>。</p>
+<p><code>innodb_log_write_ahead_size</code> 的默认值是 8192 字节，目的就是让写入按更大的对齐块进行，避免半页写。它必须是 512 的倍数，最大不超过 <code>innodb_page_size</code>。如果底层文件系统块是 4KB，而这个值被改成了 512，就可能出现明显的写放大；反过来设得太大，也会让每次 fsync 刷更多块。</p>
+<h3 id="2-innodb-flush-method-与-redo-的交互"><a href="#2-innodb-flush-method-与-redo-的交互" class="headerlink" title="2. innodb_flush_method 与 redo 的交互"></a>2. <code>innodb_flush_method</code> 与 redo 的交互</h3><p><code>innodb_flush_method</code> 影响的是<strong>数据文件</strong>的打开&#x2F;刷盘方式（例如 <code>O_DIRECT</code> 绕过 page cache）。redo 日志的写入路径有自己的一套逻辑，不要想当然地认为”数据文件用了 O_DIRECT，redo 就一定也绕过 cache”。判断有没有 read-on-write，要看 redo 写入是否按 <code>innodb_log_write_ahead_size</code> 对齐，以及 <code>Innodb_os_log_written</code> 与 <code>Innodb_os_log_fsyncs</code> 的比例是否符合预期。</p>
+<hr>
+<h2 id="八、线上怎么观测：三条命令-一段-Java"><a href="#八、线上怎么观测：三条命令-一段-Java" class="headerlink" title="八、线上怎么观测：三条命令 + 一段 Java"></a>八、线上怎么观测：三条命令 + 一段 Java</h2><h3 id="1-状态变量"><a href="#1-状态变量" class="headerlink" title="1. 状态变量"></a>1. 状态变量</h3><figure class="highlight sql"><table><tr><td class="gutter"><pre><span class="line">1</span><br><span class="line">2</span><br></pre></td><td class="code"><pre><span class="line"><span class="keyword">SHOW</span> <span class="keyword">GLOBAL</span> STATUS <span class="keyword">LIKE</span> <span class="string">&#x27;Innodb_log%&#x27;</span>;</span><br><span class="line"><span class="keyword">SHOW</span> <span class="keyword">GLOBAL</span> STATUS <span class="keyword">LIKE</span> <span class="string">&#x27;Innodb_os_log%&#x27;</span>;</span><br></pre></td></tr></table></figure>
+
+<p>重点看：</p>
+<ul>
+<li><code>Innodb_log_waits</code>：buffer 满等待次数（重点看<strong>每秒增量</strong>，不是总量）；</li>
+<li><code>Innodb_log_write_requests</code>：写请求数；</li>
+<li><code>Innodb_log_writes</code>：物理写次数；</li>
+<li><code>Innodb_os_log_fsyncs</code>：fsync 次数；</li>
+<li><code>Innodb_os_log_pending_fsyncs</code>：挂起的 fsync 数；</li>
+<li><code>Innodb_os_log_written</code>：写入字节数。</li>
+</ul>
+<h3 id="2-SHOW-ENGINE-INNODB-STATUS-的-LOG-段"><a href="#2-SHOW-ENGINE-INNODB-STATUS-的-LOG-段" class="headerlink" title="2. SHOW ENGINE INNODB STATUS 的 LOG 段"></a>2. <code>SHOW ENGINE INNODB STATUS</code> 的 LOG 段</h3><figure class="highlight text"><table><tr><td class="gutter"><pre><span class="line">1</span><br><span class="line">2</span><br><span class="line">3</span><br><span class="line">4</span><br><span class="line">5</span><br><span class="line">6</span><br><span class="line">7</span><br><span class="line">8</span><br></pre></td><td class="code"><pre><span class="line">Log sequence number          123456789</span><br><span class="line">Log buffer assigned up to    123456789</span><br><span class="line">Log buffer completed up to   123456789</span><br><span class="line">Log written up to            123456789</span><br><span class="line">Log flushed up to            123456789</span><br><span class="line">Added dirty pages up to      ...</span><br><span class="line">Pages flushed up to          ...</span><br><span class="line">Last checkpoint at           120000000</span><br></pre></td></tr></table></figure>
+
+<p>这里最有价值的是 <strong><code>Log sequence number - Last checkpoint at</code></strong>，也就是 checkpoint age（单位是字节）。它接近 <code>innodb_redo_log_capacity</code> 时，InnoDB 会被迫更积极地刷脏和推进 checkpoint，表现为提交抖动、写入变慢。这是”log buffer 看起来没满，但写入就是慢”的常见原因。</p>
+<h3 id="3-Java-侧采集"><a href="#3-Java-侧采集" class="headerlink" title="3. Java 侧采集"></a>3. Java 侧采集</h3><p>用 JDBC 定期抓状态变量，算增量，而不是直接把累计值丢给监控：</p>
+<figure class="highlight java"><table><tr><td class="gutter"><pre><span class="line">1</span><br><span class="line">2</span><br><span class="line">3</span><br><span class="line">4</span><br><span class="line">5</span><br><span class="line">6</span><br><span class="line">7</span><br><span class="line">8</span><br><span class="line">9</span><br><span class="line">10</span><br><span class="line">11</span><br><span class="line">12</span><br><span class="line">13</span><br><span class="line">14</span><br><span class="line">15</span><br><span class="line">16</span><br><span class="line">17</span><br><span class="line">18</span><br><span class="line">19</span><br><span class="line">20</span><br><span class="line">21</span><br><span class="line">22</span><br><span class="line">23</span><br><span class="line">24</span><br><span class="line">25</span><br><span class="line">26</span><br><span class="line">27</span><br><span class="line">28</span><br><span class="line">29</span><br><span class="line">30</span><br><span class="line">31</span><br><span class="line">32</span><br><span class="line">33</span><br><span class="line">34</span><br><span class="line">35</span><br><span class="line">36</span><br><span class="line">37</span><br><span class="line">38</span><br><span class="line">39</span><br><span class="line">40</span><br><span class="line">41</span><br><span class="line">42</span><br><span class="line">43</span><br></pre></td><td class="code"><pre><span class="line"><span class="meta">@Component</span></span><br><span class="line"><span class="keyword">public</span> <span class="keyword">class</span> <span class="title class_">RedoLogMetrics</span> &#123;</span><br><span class="line">    <span class="keyword">private</span> <span class="keyword">final</span> DataSource dataSource;</span><br><span class="line">    <span class="keyword">private</span> <span class="keyword">final</span> MeterRegistry meterRegistry;</span><br><span class="line">    <span class="keyword">private</span> <span class="keyword">final</span> AtomicReference&lt;Map&lt;String, Long&gt;&gt; last = <span class="keyword">new</span> <span class="title class_">AtomicReference</span>&lt;&gt;(Map.of());</span><br><span class="line"></span><br><span class="line">    <span class="keyword">public</span> <span class="title function_">RedoLogMetrics</span><span class="params">(DataSource dataSource, MeterRegistry meterRegistry)</span> &#123;</span><br><span class="line">        <span class="built_in">this</span>.dataSource = dataSource;</span><br><span class="line">        <span class="built_in">this</span>.meterRegistry = meterRegistry;</span><br><span class="line">    &#125;</span><br><span class="line"></span><br><span class="line">    <span class="meta">@Scheduled(fixedDelay = 15_000)</span></span><br><span class="line">    <span class="keyword">public</span> <span class="keyword">void</span> <span class="title function_">collect</span><span class="params">()</span> &#123;</span><br><span class="line">        Map&lt;String, Long&gt; now = <span class="keyword">new</span> <span class="title class_">HashMap</span>&lt;&gt;();</span><br><span class="line">        <span class="type">String</span> <span class="variable">sql</span> <span class="operator">=</span> <span class="string">&quot;SHOW GLOBAL STATUS WHERE Variable_name IN &quot;</span></span><br><span class="line">                + <span class="string">&quot;(&#x27;Innodb_log_waits&#x27;,&#x27;Innodb_log_write_requests&#x27;,&#x27;Innodb_log_writes&#x27;,&quot;</span></span><br><span class="line">                + <span class="string">&quot;&#x27;Innodb_os_log_fsyncs&#x27;,&#x27;Innodb_os_log_written&#x27;)&quot;</span>;</span><br><span class="line">        <span class="keyword">try</span> (<span class="type">Connection</span> <span class="variable">c</span> <span class="operator">=</span> dataSource.getConnection();</span><br><span class="line">             <span class="type">Statement</span> <span class="variable">st</span> <span class="operator">=</span> c.createStatement();</span><br><span class="line">             <span class="type">ResultSet</span> <span class="variable">rs</span> <span class="operator">=</span> st.executeQuery(sql)) &#123;</span><br><span class="line">            <span class="keyword">while</span> (rs.next()) &#123;</span><br><span class="line">                now.put(rs.getString(<span class="number">1</span>), Long.parseLong(rs.getString(<span class="number">2</span>)));</span><br><span class="line">            &#125;</span><br><span class="line">        &#125; <span class="keyword">catch</span> (SQLException e) &#123;</span><br><span class="line">            <span class="comment">// 采集失败不要影响业务，打点即可</span></span><br><span class="line">            <span class="keyword">return</span>;</span><br><span class="line">        &#125;</span><br><span class="line"></span><br><span class="line">        Map&lt;String, Long&gt; prev = last.getAndSet(now);</span><br><span class="line">        <span class="keyword">if</span> (prev.isEmpty()) <span class="keyword">return</span>;</span><br><span class="line"></span><br><span class="line">        <span class="type">long</span> <span class="variable">waitsDelta</span> <span class="operator">=</span> now.getOrDefault(<span class="string">&quot;Innodb_log_waits&quot;</span>, <span class="number">0L</span>)</span><br><span class="line">                        - prev.getOrDefault(<span class="string">&quot;Innodb_log_waits&quot;</span>, <span class="number">0L</span>);</span><br><span class="line">        <span class="type">long</span> <span class="variable">writeDelta</span> <span class="operator">=</span> now.getOrDefault(<span class="string">&quot;Innodb_log_writes&quot;</span>, <span class="number">0L</span>)</span><br><span class="line">                        - prev.getOrDefault(<span class="string">&quot;Innodb_log_writes&quot;</span>, <span class="number">0L</span>);</span><br><span class="line">        <span class="type">long</span> <span class="variable">fsyncDelta</span> <span class="operator">=</span> now.getOrDefault(<span class="string">&quot;Innodb_os_log_fsyncs&quot;</span>, <span class="number">0L</span>)</span><br><span class="line">                        - prev.getOrDefault(<span class="string">&quot;Innodb_os_log_fsyncs&quot;</span>, <span class="number">0L</span>);</span><br><span class="line"></span><br><span class="line">        meterRegistry.gauge(<span class="string">&quot;mysql.innodb.log_waits_per_sec&quot;</span>, waitsDelta / <span class="number">15.0</span>);</span><br><span class="line">        meterRegistry.gauge(<span class="string">&quot;mysql.innodb.log_writes_per_sec&quot;</span>, writeDelta / <span class="number">15.0</span>);</span><br><span class="line">        meterRegistry.gauge(<span class="string">&quot;mysql.innodb.log_fsyncs_per_sec&quot;</span>, fsyncDelta / <span class="number">15.0</span>);</span><br><span class="line">    &#125;</span><br><span class="line">&#125;</span><br></pre></td></tr></table></figure>
+
+<p>采集的注意点：</p>
+<ul>
+<li><code>SHOW GLOBAL STATUS</code> 的字符串值在某些驱动里是 <code>String</code>，要显式解析；</li>
+<li>采集频率不要太高（15s~30s 足够），否则高频 <code>SHOW STATUS</code> 本身会制造噪声；</li>
+<li>只对<strong>增量</strong>告警，累计值在重启后会归零；</li>
+<li><code>Innodb_log_waits</code> 的告警阈值要结合业务写入量，不能定一个绝对值。</li>
+</ul>
+<h3 id="4-一个可执行的排查顺序"><a href="#4-一个可执行的排查顺序" class="headerlink" title="4. 一个可执行的排查顺序"></a>4. 一个可执行的排查顺序</h3><figure class="highlight text"><table><tr><td class="gutter"><pre><span class="line">1</span><br><span class="line">2</span><br><span class="line">3</span><br><span class="line">4</span><br><span class="line">5</span><br><span class="line">6</span><br><span class="line">7</span><br><span class="line">8</span><br><span class="line">9</span><br><span class="line">10</span><br><span class="line">11</span><br></pre></td><td class="code"><pre><span class="line">提交变慢 / TPS 下降</span><br><span class="line">  ├─ Innodb_log_waits 每秒增量高？</span><br><span class="line">  │    ├─ 是：看大事务（binlog/redo 体积）、看 writer 线程与磁盘写出</span><br><span class="line">  │    └─ 否：进入下一步</span><br><span class="line">  ├─ Log sequence number - Last checkpoint at 是否接近 redo capacity？</span><br><span class="line">  │    ├─ 是：刷脏/checkpoint 压力，查 innodb_io_capacity、脏页比例、慢查询</span><br><span class="line">  │    └─ 否：进入下一步</span><br><span class="line">  ├─ fsync 延迟高？（Innodb_os_log_pending_fsyncs、磁盘指标、云盘 IOPS）</span><br><span class="line">  │    ├─ 是：看组提交是否合并、磁盘是否被其他 IO 抢占</span><br><span class="line">  │    └─ 否：看锁等待、MDL、行锁，不要继续在 redo 上找原因</span><br><span class="line">  └─ 最后才考虑 log_buffer_size / writer_threads 的调参</span><br></pre></td></tr></table></figure>
+
+<hr>
+<h2 id="九、几个常见误区"><a href="#九、几个常见误区" class="headerlink" title="九、几个常见误区"></a>九、几个常见误区</h2><h3 id="误区一：innodb-log-buffer-size-越大，提交越快"><a href="#误区一：innodb-log-buffer-size-越大，提交越快" class="headerlink" title="误区一：innodb_log_buffer_size 越大，提交越快"></a>误区一：<code>innodb_log_buffer_size</code> 越大，提交越快</h3><p>不成立。提交快慢取决于 fsync 延迟、组提交合并程度、checkpoint 推进和锁。buffer 只影响”写日志时要不要因为空间不足而等”。</p>
+<h3 id="误区二：Innodb-log-waits-高就是-buffer-太小"><a href="#误区二：Innodb-log-waits-高就是-buffer-太小" class="headerlink" title="误区二：Innodb_log_waits 高就是 buffer 太小"></a>误区二：<code>Innodb_log_waits</code> 高就是 buffer 太小</h3><p>它只说明”申请空间时等过”。可能是大事务、可能是写出太慢、可能是 writer 线程被 fsync 卡住。先看事务大小和磁盘，再决定是否加 buffer。</p>
+<h3 id="误区三：innodb-log-writer-threads-ON-一定更好"><a href="#误区三：innodb-log-writer-threads-ON-一定更好" class="headerlink" title="误区三：innodb_log_writer_threads=ON 一定更好"></a>误区三：<code>innodb_log_writer_threads=ON</code> 一定更好</h3><p>低并发时专用线程的唤醒成本大于收益，官方也建议低并发关闭。要不要开，用提交延迟 P99 和 CPU 上下文切换来验证。</p>
+<h3 id="误区四：redo-文件都-O-DIRECT-了，所以-redo-写入没有-page-cache"><a href="#误区四：redo-文件都-O-DIRECT-了，所以-redo-写入没有-page-cache" class="headerlink" title="误区四：redo 文件都 O_DIRECT 了，所以 redo 写入没有 page cache"></a>误区四：redo 文件都 O_DIRECT 了，所以 redo 写入没有 page cache</h3><p><code>innodb_flush_method</code> 主要影响数据文件；redo 的写路径、<code>innodb_log_write_ahead_size</code>、OS cache 的行为要单独看。不要用数据文件的配置推断 redo。</p>
+<hr>
+<h2 id="十、面试常见追问"><a href="#十、面试常见追问" class="headerlink" title="十、面试常见追问"></a>十、面试常见追问</h2><p><strong>问：redo log buffer 和 binlog cache 有什么区别？</strong></p>
+<p>redo log buffer 是 InnoDB 层的，用于崩溃恢复，环形、按 LSN 推进、全局共享；binlog cache 是 Server 层的，每个事务&#x2F;会话在事务执行期间暂存 binlog 事件，提交时写 binlog 文件，超过 <code>binlog_cache_size</code> 会落临时文件。两者是不同层的内存缓冲，不能互相替代。binlog cache 的事务级语义和 <code>binlog_cache_use</code>&#x2F;<code>binlog_cache_disk_use</code> 指标可以单独写一篇，这里不展开。</p>
+<p><strong>问：为什么 log buffer 满了不直接丢掉旧日志？</strong></p>
+<p>因为 redo 是 WAL 的基础：日志必须先于数据页落盘，崩溃恢复才能重放。环形缓冲覆盖的是”已经写出到文件”的区间，没写出的区间不能被覆盖，否则就丢日志了。</p>
+<p><strong>问：<code>innodb_flush_log_at_trx_commit=2</code> 是不是就不需要 log buffer 了？</strong></p>
+<p>不是。它只是把 fsync 的频率从”每次提交”降到”每秒”，写文件仍然要经过 log buffer。它牺牲的是掉电时最近约 1 秒的持久性，不是把内存缓冲取消。</p>
+<p><strong>问：8.0 的无锁写入是不是意味着没有竞争了？</strong></p>
+<p>不是。申请区间、推进连续完成位点仍然有原子操作和等待；只是把”整段拷贝”从全局锁里拿出来了。高并发下依然要关注 <code>Innodb_log_waits</code>、writer 线程和 fsync。</p>
+<hr>
+<h2 id="总结"><a href="#总结" class="headerlink" title="总结"></a>总结</h2><ul>
+<li>log buffer 是<strong>环形内存缓冲</strong>，按 512 字节 log block 组织，LSN 是字节偏移；</li>
+<li>8.0 用 LSN 区间登记（<code>recent_written</code> &#x2F; <code>recent_closed</code>）把并发写入和写出解耦，不是”一把大锁”；</li>
+<li><code>Innodb_log_waits</code> 是 <strong>buffer 满等待</strong>，等 fsync 是另一回事；</li>
+<li><code>innodb_log_writer_threads</code>：高并发开、低并发关，动态可调；</li>
+<li><code>innodb_log_buffer_size</code> 解决的是”攒不下”的问题，不解决 fsync 和 checkpoint；</li>
+<li>线上排查顺序：log waits → checkpoint age → fsync 延迟 → 锁等待，最后才调 buffer。</li>
+</ul>
+</article><div class="post-copyright"><div class="post-copyright__author"><span class="post-copyright-meta"><i class="fas fa-circle-user fa-fw"></i>文章作者: </span><span class="post-copyright-info"><a href="https://jiweidong.github.io">东哥</a></span></div><div class="post-copyright__type"><span class="post-copyright-meta"><i class="fas fa-square-arrow-up-right fa-fw"></i>文章链接: </span><span class="post-copyright-info"><a href="https://jiweidong.github.io/2026/12/19/mysql-innodb-log-buffer-writer-threads-concurrency-deep-dive/">https://jiweidong.github.io/2026/12/19/mysql-innodb-log-buffer-writer-threads-concurrency-deep-dive/</a></span></div><div class="post-copyright__notice"><span class="post-copyright-meta"><i class="fas fa-circle-exclamation fa-fw"></i>版权声明: </span><span class="post-copyright-info">本博客所有文章除特别声明外，均采用 <a href="https://creativecommons.org/licenses/by-nc-sa/4.0/" target="_blank">CC BY-NC-SA 4.0</a> 许可协议。转载请注明来源 <a href="https://jiweidong.github.io" target="_blank">东哥的技术博客</a>！</span></div></div><div class="tag_share"><div class="post-meta__tag-list"><a class="post-meta__tags" href="/tags/%E9%9D%A2%E8%AF%95/">面试</a><a class="post-meta__tags" href="/tags/%E6%80%A7%E8%83%BD%E4%BC%98%E5%8C%96/">性能优化</a><a class="post-meta__tags" href="/tags/MySQL/">MySQL</a><a class="post-meta__tags" href="/tags/%E5%B9%B6%E5%8F%91/">并发</a><a class="post-meta__tags" href="/tags/InnoDB/">InnoDB</a><a class="post-meta__tags" href="/tags/redo-log/">redo log</a></div><div class="post-share"><div class="social-share" data-image="/img/butterfly-icon.png" data-sites="facebook,x,wechat,weibo,qq"></div><link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/butterfly-extsrc@1.1.6/sharejs/dist/css/share.min.css" media="print" onload="this.media='all'"><script src="https://cdn.jsdelivr.net/npm/butterfly-extsrc@1.1.6/sharejs/dist/js/social-share.min.js" defer></script></div></div><nav class="pagination-post" id="pagination"><a class="pagination-related" href="/2026/12/19/spring-framework-7-api-versioning-deep-practice/" title="【Spring 7 实战】API 版本化深度实战：@RequestMapping version、SemanticApiVersionParser 与 Sunset 治理"><div class="cover" style="background: var(--default-bg-color)"></div><div class="info"><div class="info-1"><div class="info-item-1">上一篇</div><div class="info-item-2">【Spring 7 实战】API 版本化深度实战：@RequestMapping version、SemanticApiVersionParser 与 Sunset 治理</div></div><div class="info-2"><div class="info-item-1">【Spring 7 实战】API 版本化深度实战面试官：Spring Boot 4 都出了，多版本 API 还要自己写 Header 拦截器吗？以前做 API 多版本，常见做法是三种：  路径里带 /v1/orders、/v2/orders； 自定义 HandlerInterceptor 读 X-API-Version，再在 Controller 里 if/else； 每个版本复制一个 Controller 类，靠类名&#x2F;包名区分。  这些方案都能跑，但有几个通病：版本匹配规则散落在业务代码里、版本不存在时返回什么全靠手写、版本弃用没有统一信号、测试要自己造上下文。 Spring Framework 7.0（Spring Boot 4 的底层）把 API 版本化做成了框架的一等能力：声明式 @RequestMapping(version = ...)、可插拔的版本解析器、内建的校验与弃用响应头、客户端与 MockMvc 的支持。  说明：2026 年 7 月已经有一篇《RESTful API 版本控制策略深度解析》讲四种策略的选型；本篇不重复选型，专注 Spring 7 ...</div></div></div></a><a class="pagination-related" href="/2026/12/19/llm-sampling-parameters-decoding-deep-dive/" title="【AI 基础】LLM 采样参数深度解析：temperature、top-p、min-p 与 Agent 场景的确定性治理"><div class="cover" style="background: var(--default-bg-color)"></div><div class="info text-right"><div class="info-1"><div class="info-item-1">下一篇</div><div class="info-item-2">【AI 基础】LLM 采样参数深度解析：temperature、top-p、min-p 与 Agent 场景的确定性治理</div></div><div class="info-2"><div class="info-item-1">【AI 基础】LLM 采样参数深度解析面试官：temperature=0 就一定能复现吗？这是 LLM 应用里最容易被”想当然”的一个问题。 很多团队上线 Agent 时会把 temperature 设成 0，理由很朴素：”要稳定、要可复现”。但你会发现：  同样的 prompt，今天和明天跑出来不一样； 同样的请求，单条跑和批量跑结果不同； 开了 seed 也不一定稳定； 换了模型版本&#x2F;推理框架&#x2F;GPU 数量，结果又变了。  要回答”为什么”，得从采样（sampling）本身讲起：模型输出的不是一个确定的 token，而是一个概率分布；temperature、top_p、top_k、min_p 这些参数，是在”从这个分布里挑哪个 token”上做文章。它们和”模型能力”是两件事，但会显著影响 Agent 的稳定性、多样性和成本。  一、从 logits 到 token：采样到底在采什么大模型每一步的输出是一个 vocab_size 维的 logits 向量 z，经过 softmax 变成概率： 1p_i = exp(z_i / T) / Σ_j exp(z_...</div></div></div></a></nav><div class="relatedPosts"><div class="headline"><i class="fas fa-thumbs-up fa-fw"></i><span>相关推荐</span></div><div class="relatedPosts-list"><a class="pagination-related" href="/2026/08/08/mysql-innodb-redo-undo-binlog-deep-dive/" title="【MySQL 底层】InnoDB 三大日志深度解析：redo log、undo log 与 binlog 的协作与恢复"><div class="cover" style="background: var(--default-bg-color)"></div><div class="info text-center"><div class="info-1"><div class="info-item-1"><i class="far fa-calendar-alt fa-fw"></i> 2026-08-08</div><div class="info-item-2">【MySQL 底层】InnoDB 三大日志深度解析：redo log、undo log 与 binlog 的协作与恢复</div></div><div class="info-2"><div class="info-item-1">【MySQL 底层】InnoDB 三大日志深度解析：redo log、undo log 与 binlog 的协作与恢复面试官：一条 UPDATE 语句在 InnoDB 里是怎么执行的？宕机了数据怎么不丢？这是 MySQL 面试的”必考压轴题”。要答好它，必须吃透 InnoDB 的三大日志：redo log（重做日志）、undo log（回滚日志）和 binlog（归档日志）。它们分别解决了崩溃恢复、事务回滚、主从复制三个核心问题。 本文从一条 UPDATE 的执行链路讲起，深入源码与磁盘结构，最后用”两阶段提交”串起整个故事。   一、先看全局：一条 UPDATE 的执行链路1UPDATE user SET age = 30 WHERE id = 1;  这条语句在 InnoDB 中的完整执行流程： 1234567891011121. 连接器：校验权限2. 分析器：词法/语法解析3. 优化器：选择索引，生成执行计划4. 执行器：调用 InnoDB 引擎接口   │   ├─ ① 从 Buffer Pool 读取 id=1 的页（若不在则从磁盘加载）   ├─ ② 在 undo l...</div></div></div></a><a class="pagination-related" href="/2026/09/21/mysql-auto-increment-lock-exhaustion-deep-dive/" title="【MySQL 底层】AUTO_INCREMENT 深度解析：自增锁模式、批量插入空洞与主键耗尽治理"><div class="cover" style="background: var(--default-bg-color)"></div><div class="info text-center"><div class="info-1"><div class="info-item-1"><i class="far fa-calendar-alt fa-fw"></i> 2026-09-21</div><div class="info-item-2">【MySQL 底层】AUTO_INCREMENT 深度解析：自增锁模式、批量插入空洞与主键耗尽治理</div></div><div class="info-2"><div class="info-item-1">【MySQL 底层】AUTO_INCREMENT 深度解析：自增锁模式、批量插入空洞与主键耗尽治理面试官：自增主键为什么会有空洞？这算不算问题？这是 MySQL 面试里一个「看起来简单，深挖很深」的问题。绝大多数人答「因为回滚了」，然后就没了。但面试官想听的是：  自增值是在什么时候分配的？ 分配之后回滚会不会还回去？ 并发插入时自增值怎么保证不重复？ innodb_autoinc_lock_mode 的三种模式到底差在哪？ 主键快用完了怎么办？  这四个问题串起来，才是完整的正确答案。这篇我们从源码行为讲到线上治理。  一、第一性原理：自增值的分配时机1.1 核心结论InnoDB 的自增值是在「插入尝试」阶段分配的，且分配后立即持久化到内存计数器，不参与事务回滚。 1234567-- 当前 AUTO_INCREMENT = 100BEGIN;INSERT INTO t (name) VALUES (&#x27;a&#x27;);   -- 分配 100，计数器变成 101ROLLBACK;                            -- 回滚了数据，但 100 不会...</div></div></div></a><a class="pagination-related" href="/2026/09/22/mysql-adaptive-hash-index-ahi-deep-dive/" title="【MySQL 底层】自适应哈希索引（AHI）深度解析：哈希结构、命中条件与实战调优"><div class="cover" style="background: var(--default-bg-color)"></div><div class="info text-center"><div class="info-1"><div class="info-item-1"><i class="far fa-calendar-alt fa-fw"></i> 2026-09-22</div><div class="info-item-2">【MySQL 底层】自适应哈希索引（AHI）深度解析：哈希结构、命中条件与实战调优</div></div><div class="info-2"><div class="info-item-1">【MySQL 底层】自适应哈希索引（AHI）深度解析：哈希结构、命中条件与实战调优面试官：InnoDB 的索引是 B+ 树，为什么点查还是接近 O(1)？这个问题乍一听有点”反常识”。B+ 树查找的复杂度是树高，一张千万级表通常是 34 层，也就是 34 次页访问。既然每次都要走这么多层，为什么线上很多等值查询能快到微秒级？ 官方答案里藏着一个很多人只知道名字、不清楚细节的机制：自适应哈希索引（Adaptive Hash Index，AHI）。 SHOW ENGINE INNODB STATUS 里那几行 Hash table size、hash searches/s、non-hash searches/s，说的就是它。这篇文章把它讲透：它长什么样、什么时候建、什么时候失效、什么时候该关掉，以及为什么”凭感觉关掉它”可能是错的。  一、AHI 是什么一句话定义：  AHI 是 InnoDB 在内存中为”被频繁访问的 B+ 树页”自动建立的一组哈希索引，用来把某些等值查询的直接定位加速到接近 O(1)。  几个关键定语：  内存中：只存在于 buffer pool 的内存结构里，不...</div></div></div></a><a class="pagination-related" href="/2026/09/22/mysql-group-commit-redo-binlog-flush-deep-dive/" title="【MySQL 底层】组提交（Group Commit）深度解析：redo&#x2F;binlog 刷盘与两阶段提交的性能取舍"><div class="cover" style="background: var(--default-bg-color)"></div><div class="info text-center"><div class="info-1"><div class="info-item-1"><i class="far fa-calendar-alt fa-fw"></i> 2026-09-22</div><div class="info-item-2">【MySQL 底层】组提交（Group Commit）深度解析：redo&#x2F;binlog 刷盘与两阶段提交的性能取舍</div></div><div class="info-2"><div class="info-item-1">【MySQL 底层】组提交（Group Commit）深度解析：redo&#x2F;binlog 刷盘与两阶段提交的性能取舍面试官：每次事务提交都要 fsync 两次，MySQL 为什么还能跑到几万 TPS？这个问题几乎是我面试 MySQL 方向必问的一道。候选人一般能答出”有 WAL，先写日志再写数据”，但当我追问下面三个问题时，能答清楚的就不多了：  一次提交到底要落几次盘？分别落的是什么？ 如果是”每提交一次就 fsync 一次”，那 QPS 上限就是磁盘 IOPS 上限，几千都到不了，为什么实际能到几万？ redo log 和 binlog 是两份日志，怎么保证它们的一致性？  答案的核心是 两阶段提交（2PC） 加 组提交（Group Commit）。前者解决”两份日志不能写一半”，后者解决”每次提交都 fsync 太慢”。这两件事经常被混在一起讲，其实它们解决的问题完全不同，下面拆开说。  一、先看清楚一次提交要落几次盘假设 innodb_flush_log_at_trx_commit=1、sync_binlog=1（双 1 配置，最常用也最安全的配置），一次普通的事...</div></div></div></a><a class="pagination-related" href="/2026/09/27/mysql-innodb-read-ahead-prefetch-deep-dive/" title="【MySQL 底层】InnoDB 预读（Read-Ahead）深度解析：线性预读、随机预读与缓冲池污染治理"><div class="cover" style="background: var(--default-bg-color)"></div><div class="info text-center"><div class="info-1"><div class="info-item-1"><i class="far fa-calendar-alt fa-fw"></i> 2026-09-27</div><div class="info-item-2">【MySQL 底层】InnoDB 预读（Read-Ahead）深度解析：线性预读、随机预读与缓冲池污染治理</div></div><div class="info-2"><div class="info-item-1">【MySQL 底层】InnoDB 预读（Read-Ahead）深度解析：线性预读、随机预读与缓冲池污染治理面试官：全表扫描为什么比走索引还快？这个问题看起来是个悖论——索引不就是为了避免全表扫描吗？ 但如果你在线上跑过这两种 SQL： 12345-- 走二级索引 + 回表SELECT * FROM t_order WHERE user_id = 1001;   -- 命中 800 万行-- 直接全表扫描SELECT * FROM t_order;                          -- 3000 万行  你会发现有时候全表扫描反而更快。原因就是：顺序 IO 有预读，随机 IO 没有。 InnoDB 的预读（Read-Ahead）机制，是一个非常容易被忽略、但在 IO 密集型场景下影响巨大的设计。这篇文章把它从原理、参数、源码到调优完整讲一遍。  一、为什么需要预读1.1 磁盘的物理特性机械硬盘（HDD）的寻道时间是毫秒级（典型 8~10ms），而连续读取 1MB 数据可能只需要几毫秒。也就是说： 12随机读：1 次 IO ≈ 1 次寻道 ≈ 10ms顺序读：1 次...</div></div></div></a><a class="pagination-related" href="/2026/12/18/mysql-innodb-redo-log-capacity-32-files-resize-deep-dive/" title="【MySQL 治理】redo 日志空间治理深度实战：innodb_redo_log_capacity、32 个文件与在线扩缩容"><div class="cover" style="background: var(--default-bg-color)"></div><div class="info text-center"><div class="info-1"><div class="info-item-1"><i class="far fa-calendar-alt fa-fw"></i> 2026-12-18</div><div class="info-item-2">【MySQL 治理】redo 日志空间治理深度实战：innodb_redo_log_capacity、32 个文件与在线扩缩容</div></div><div class="info-2"><div class="info-item-1">【MySQL 治理】redo 日志空间治理深度实战前言MySQL 8.0.30 做了一个不太起眼但很实用的改动：用 innodb_redo_log_capacity 一个参数，取代了 innodb_log_file_size + innodb_log_files_in_group 两个参数。 如果你去 8.0.30+ 的实例上看数据目录，会看到： 123456/data/mysql/#innodb_redo/├── #ib_redo0├── #ib_redo1├── ...├── #ib_redo31└── #ib_redo32_tmp  32 个文件，不用手动配数量；改容量只要 SET GLOBAL innodb_redo_log_capacity = ...，不需要重启、不需要停库。而老版本改 innodb_log_file_size 要干净停库、备份、重启让 InnoDB 重建 redo 文件，线上很痛苦。 但「可以动态改」不等于「可以随便改」。很多人以为 redo 越大越好，结果磁盘被吃满；也有人缩容发现 status 一直卡在 Resizing down 动不了。这篇把...</div></div></div></a></div></div></div><div class="aside-content" id="aside-content"><div class="card-widget card-info text-center"><div class="avatar-img"><img src="/img/butterfly-icon.png" onerror="this.onerror=null;this.src='/img/friend_404.gif'" alt="avatar"/></div><div class="author-info-name">东哥</div><div class="author-info-description">Java、SpringBoot、后端技术分享</div><div class="site-data"><a href="/archives/"><div class="headline">文章</div><div class="length-num">1097</div></a><a href="/tags/"><div class="headline">标签</div><div class="length-num">1174</div></a><a href="/categories/"><div class="headline">分类</div><div class="length-num">264</div></a></div><a id="card-info-btn" target="_blank" rel="noopener" href="https://github.com/jiweidong"><i class="fab fa-github"></i><span>关注我</span></a><div class="card-info-social-icons"><a class="social-icon" href="https://github.com/jiweidong" target="_blank" title="GitHub"><i class="fab fa-github" style="color: #24292e;"></i></a></div></div><div class="card-widget card-announcement"><div class="item-headline"><i class="fas fa-bullhorn fa-shake"></i><span>公告</span></div><div class="announcement_content">欢迎来到我的博客！分享技术和生活。</div></div><div class="sticky_layout"><div class="card-widget" id="card-toc"><div class="item-headline"><i class="fas fa-stream"></i><span>目录</span><span class="toc-percentage"></span></div><div class="toc-content"><ol class="toc"><li class="toc-item toc-level-1"><a class="toc-link" href="#%E3%80%90MySQL-%E5%BA%95%E5%B1%82%E3%80%91redo-log-buffer-%E5%B9%B6%E5%8F%91%E5%86%99%E5%85%A5%E6%B7%B1%E5%BA%A6%E8%A7%A3%E6%9E%90"><span class="toc-number">1.</span> <span class="toc-text">【MySQL 底层】redo log buffer 并发写入深度解析</span></a><ol class="toc-child"><li class="toc-item toc-level-2"><a class="toc-link" href="#%E9%9D%A2%E8%AF%95%E5%AE%98%EF%BC%9Alog-buffer-%E9%BB%98%E8%AE%A4%E6%89%8D-64MB%EF%BC%8C%E5%87%A0%E5%8D%83%E4%B8%AA%E5%B9%B6%E5%8F%91%E4%BA%8B%E5%8A%A1%E5%90%8C%E6%97%B6%E5%86%99%EF%BC%8C%E4%B8%BA%E4%BB%80%E4%B9%88%E4%B8%8D%E6%98%AF%E7%93%B6%E9%A2%88%EF%BC%9F"><span class="toc-number">1.1.</span> <span class="toc-text">面试官：log buffer 默认才 64MB，几千个并发事务同时写，为什么不是瓶颈？</span></a></li><li class="toc-item toc-level-2"><a class="toc-link" href="#%E4%B8%80%E3%80%81%E5%85%88%E6%8A%8A%E4%B8%89%E4%B8%AA%E2%80%9D%E5%90%8D%E5%AD%97%E5%BE%88%E5%83%8F%E2%80%9D%E7%9A%84%E4%B8%9C%E8%A5%BF%E5%88%86%E5%BC%80"><span class="toc-number">1.2.</span> <span class="toc-text">一、先把三个”名字很像”的东西分开</span></a></li><li class="toc-item toc-level-2"><a class="toc-link" href="#%E4%BA%8C%E3%80%81log-buffer-%E9%95%BF%E4%BB%80%E4%B9%88%E6%A0%B7%EF%BC%9A512-%E5%AD%97%E8%8A%82%E7%9A%84%E5%9D%97%EF%BC%8C%E5%8A%A0%E4%B8%80%E6%9D%A1-LSN-%E6%B5%81%E6%B0%B4%E7%BA%BF"><span class="toc-number">1.3.</span> <span class="toc-text">二、log buffer 长什么样：512 字节的块，加一条 LSN 流水线</span></a></li><li class="toc-item toc-level-2"><a class="toc-link" href="#%E4%B8%89%E3%80%81%E4%BB%80%E4%B9%88%E6%97%B6%E5%80%99%E4%BC%9A%E7%AD%89%EF%BC%9F%E4%B8%A4%E7%A7%8D%E7%AD%89%E5%BE%85%E8%A6%81%E5%88%86%E6%B8%85%E6%A5%9A"><span class="toc-number">1.4.</span> <span class="toc-text">三、什么时候会等？两种等待要分清楚</span></a><ol class="toc-child"><li class="toc-item toc-level-3"><a class="toc-link" href="#1-buffer-%E6%BB%A1%E4%BA%86%EF%BC%9AInnodb-log-waits"><span class="toc-number">1.4.1.</span> <span class="toc-text">1. buffer 满了：Innodb_log_waits</span></a></li><li class="toc-item toc-level-3"><a class="toc-link" href="#2-%E7%AD%89-fsync%EF%BC%9A%E4%B8%8D%E5%8F%AB-log-wait"><span class="toc-number">1.4.2.</span> <span class="toc-text">2. 等 fsync：不叫 log wait</span></a></li></ol></li><li class="toc-item toc-level-2"><a class="toc-link" href="#%E5%9B%9B%E3%80%81innodb-log-writer-threads%EF%BC%9A%E6%8A%8A%E5%86%99%E7%9B%98%E4%BB%8E%E7%94%A8%E6%88%B7%E7%BA%BF%E7%A8%8B%E6%89%8B%E9%87%8C%E6%8E%A5%E8%BF%87%E5%8E%BB"><span class="toc-number">1.5.</span> <span class="toc-text">四、innodb_log_writer_threads：把写盘从用户线程手里接过去</span></a><ol class="toc-child"><li class="toc-item toc-level-3"><a class="toc-link" href="#%E5%AE%83%E8%A7%A3%E5%86%B3%E4%BB%80%E4%B9%88%E9%97%AE%E9%A2%98"><span class="toc-number">1.5.1.</span> <span class="toc-text">它解决什么问题</span></a></li><li class="toc-item toc-level-3"><a class="toc-link" href="#%E4%B8%BA%E4%BB%80%E4%B9%88%E4%BD%8E%E5%B9%B6%E5%8F%91%E5%8F%8D%E8%80%8C%E6%9B%B4%E6%85%A2"><span class="toc-number">1.5.2.</span> <span class="toc-text">为什么低并发反而更慢</span></a></li><li class="toc-item toc-level-3"><a class="toc-link" href="#%E5%92%8C%E7%BB%84%E6%8F%90%E4%BA%A4%E7%9A%84%E5%85%B3%E7%B3%BB"><span class="toc-number">1.5.3.</span> <span class="toc-text">和组提交的关系</span></a></li></ol></li><li class="toc-item toc-level-2"><a class="toc-link" href="#%E4%BA%94%E3%80%81%E8%87%AA%E6%97%8B%E7%AD%89%E5%BE%85%EF%BC%9A%E7%AD%89-flush-%E6%97%B6%EF%BC%8C%E7%BA%BF%E7%A8%8B%E5%9C%A8%E5%B9%B2%E4%BB%80%E4%B9%88%EF%BC%9F"><span class="toc-number">1.6.</span> <span class="toc-text">五、自旋等待：等 flush 时，线程在干什么？</span></a></li><li class="toc-item toc-level-2"><a class="toc-link" href="#%E5%85%AD%E3%80%81innodb-log-buffer-size-%E5%88%B0%E5%BA%95%E8%AF%A5%E8%AE%BE%E5%A4%9A%E5%A4%A7"><span class="toc-number">1.7.</span> <span class="toc-text">六、innodb_log_buffer_size 到底该设多大</span></a><ol class="toc-child"><li class="toc-item toc-level-3"><a class="toc-link" href="#%E8%B0%83%E5%A4%A7%E7%9A%84%E6%94%B6%E7%9B%8A"><span class="toc-number">1.7.1.</span> <span class="toc-text">调大的收益</span></a></li><li class="toc-item toc-level-3"><a class="toc-link" href="#%E8%B0%83%E5%A4%A7%E7%9A%84%E4%BB%A3%E4%BB%B7%E5%92%8C%E8%AF%AF%E5%8C%BA"><span class="toc-number">1.7.2.</span> <span class="toc-text">调大的代价和误区</span></a></li></ol></li><li class="toc-item toc-level-2"><a class="toc-link" href="#%E4%B8%83%E3%80%81%E4%B8%A4%E4%B8%AA%E5%AE%B9%E6%98%93%E8%A2%AB%E5%BF%BD%E7%95%A5%E7%9A%84%E5%86%99%E6%94%BE%E5%A4%A7%E7%82%B9"><span class="toc-number">1.8.</span> <span class="toc-text">七、两个容易被忽略的写放大点</span></a><ol class="toc-child"><li class="toc-item toc-level-3"><a class="toc-link" href="#1-innodb-log-write-ahead-size-%E4%B8%8E-read-on-write"><span class="toc-number">1.8.1.</span> <span class="toc-text">1. innodb_log_write_ahead_size 与 read-on-write</span></a></li><li class="toc-item toc-level-3"><a class="toc-link" href="#2-innodb-flush-method-%E4%B8%8E-redo-%E7%9A%84%E4%BA%A4%E4%BA%92"><span class="toc-number">1.8.2.</span> <span class="toc-text">2. innodb_flush_method 与 redo 的交互</span></a></li></ol></li><li class="toc-item toc-level-2"><a class="toc-link" href="#%E5%85%AB%E3%80%81%E7%BA%BF%E4%B8%8A%E6%80%8E%E4%B9%88%E8%A7%82%E6%B5%8B%EF%BC%9A%E4%B8%89%E6%9D%A1%E5%91%BD%E4%BB%A4-%E4%B8%80%E6%AE%B5-Java"><span class="toc-number">1.9.</span> <span class="toc-text">八、线上怎么观测：三条命令 + 一段 Java</span></a><ol class="toc-child"><li class="toc-item toc-level-3"><a class="toc-link" href="#1-%E7%8A%B6%E6%80%81%E5%8F%98%E9%87%8F"><span class="toc-number">1.9.1.</span> <span class="toc-text">1. 状态变量</span></a></li><li class="toc-item toc-level-3"><a class="toc-link" href="#2-SHOW-ENGINE-INNODB-STATUS-%E7%9A%84-LOG-%E6%AE%B5"><span class="toc-number">1.9.2.</span> <span class="toc-text">2. SHOW ENGINE INNODB STATUS 的 LOG 段</span></a></li><li class="toc-item toc-level-3"><a class="toc-link" href="#3-Java-%E4%BE%A7%E9%87%87%E9%9B%86"><span class="toc-number">1.9.3.</span> <span class="toc-text">3. Java 侧采集</span></a></li><li class="toc-item toc-level-3"><a class="toc-link" href="#4-%E4%B8%80%E4%B8%AA%E5%8F%AF%E6%89%A7%E8%A1%8C%E7%9A%84%E6%8E%92%E6%9F%A5%E9%A1%BA%E5%BA%8F"><span class="toc-number">1.9.4.</span> <span class="toc-text">4. 一个可执行的排查顺序</span></a></li></ol></li><li class="toc-item toc-level-2"><a class="toc-link" href="#%E4%B9%9D%E3%80%81%E5%87%A0%E4%B8%AA%E5%B8%B8%E8%A7%81%E8%AF%AF%E5%8C%BA"><span class="toc-number">1.10.</span> <span class="toc-text">九、几个常见误区</span></a><ol class="toc-child"><li class="toc-item toc-level-3"><a class="toc-link" href="#%E8%AF%AF%E5%8C%BA%E4%B8%80%EF%BC%9Ainnodb-log-buffer-size-%E8%B6%8A%E5%A4%A7%EF%BC%8C%E6%8F%90%E4%BA%A4%E8%B6%8A%E5%BF%AB"><span class="toc-number">1.10.1.</span> <span class="toc-text">误区一：innodb_log_buffer_size 越大，提交越快</span></a></li><li class="toc-item toc-level-3"><a class="toc-link" href="#%E8%AF%AF%E5%8C%BA%E4%BA%8C%EF%BC%9AInnodb-log-waits-%E9%AB%98%E5%B0%B1%E6%98%AF-buffer-%E5%A4%AA%E5%B0%8F"><span class="toc-number">1.10.2.</span> <span class="toc-text">误区二：Innodb_log_waits 高就是 buffer 太小</span></a></li><li class="toc-item toc-level-3"><a class="toc-link" href="#%E8%AF%AF%E5%8C%BA%E4%B8%89%EF%BC%9Ainnodb-log-writer-threads-ON-%E4%B8%80%E5%AE%9A%E6%9B%B4%E5%A5%BD"><span class="toc-number">1.10.3.</span> <span class="toc-text">误区三：innodb_log_writer_threads&#x3D;ON 一定更好</span></a></li><li class="toc-item toc-level-3"><a class="toc-link" href="#%E8%AF%AF%E5%8C%BA%E5%9B%9B%EF%BC%9Aredo-%E6%96%87%E4%BB%B6%E9%83%BD-O-DIRECT-%E4%BA%86%EF%BC%8C%E6%89%80%E4%BB%A5-redo-%E5%86%99%E5%85%A5%E6%B2%A1%E6%9C%89-page-cache"><span class="toc-number">1.10.4.</span> <span class="toc-text">误区四：redo 文件都 O_DIRECT 了，所以 redo 写入没有 page cache</span></a></li></ol></li><li class="toc-item toc-level-2"><a class="toc-link" href="#%E5%8D%81%E3%80%81%E9%9D%A2%E8%AF%95%E5%B8%B8%E8%A7%81%E8%BF%BD%E9%97%AE"><span class="toc-number">1.11.</span> <span class="toc-text">十、面试常见追问</span></a></li><li class="toc-item toc-level-2"><a class="toc-link" href="#%E6%80%BB%E7%BB%93"><span class="toc-number">1.12.</span> <span class="toc-text">总结</span></a></li></ol></li></ol></div></div><div class="card-widget card-recent-post"><div class="item-headline"><i class="fas fa-history"></i><span>最新文章</span></div><div class="aside-list"><div class="aside-list-item no-cover"><div class="content"><a class="title" href="/2026/12/19/java-multimodal-clip-image-retrieval-rag-deep-practice/" title="【Java AI】以图搜图与多模态检索深度实战：CLIP 双塔、ONNX Runtime 与混合召回">【Java AI】以图搜图与多模态检索深度实战：CLIP 双塔、ONNX Runtime 与混合召回</a><time datetime="2026-12-19T00:00:00.000Z" title="发表于 2026-12-19 08:00:00">2026-12-19</time></div></div><div class="aside-list-item no-cover"><div class="content"><a class="title" href="/2026/12/19/jvm-hidden-classes-jep371-deep-dive/" title="【JVM 底层】Hidden Classes 深度解析：JEP 371、弱引用可卸载类与框架动态生成的暗面">【JVM 底层】Hidden Classes 深度解析：JEP 371、弱引用可卸载类与框架动态生成的暗面</a><time datetime="2026-12-19T00:00:00.000Z" title="发表于 2026-12-19 08:00:00">2026-12-19</time></div></div><div class="aside-list-item no-cover"><div class="content"><a class="title" href="/2026/12/19/llm-sampling-parameters-decoding-deep-dive/" title="【AI 基础】LLM 采样参数深度解析：temperature、top-p、min-p 与 Agent 场景的确定性治理">【AI 基础】LLM 采样参数深度解析：temperature、top-p、min-p 与 Agent 场景的确定性治理</a><time datetime="2026-12-19T00:00:00.000Z" title="发表于 2026-12-19 08:00:00">2026-12-19</time></div></div><div class="aside-list-item no-cover"><div class="content"><a class="title" href="/2026/12/19/mysql-innodb-log-buffer-writer-threads-concurrency-deep-dive/" title="【MySQL 底层】redo log buffer 并发写入深度解析：环形缓冲、无锁登记与 innodb_log_writer_threads">【MySQL 底层】redo log buffer 并发写入深度解析：环形缓冲、无锁登记与 innodb_log_writer_threads</a><time datetime="2026-12-19T00:00:00.000Z" title="发表于 2026-12-19 08:00:00">2026-12-19</time></div></div><div class="aside-list-item no-cover"><div class="content"><a class="title" href="/2026/12/19/spring-framework-7-api-versioning-deep-practice/" title="【Spring 7 实战】API 版本化深度实战：@RequestMapping version、SemanticApiVersionParser 与 Sunset 治理">【Spring 7 实战】API 版本化深度实战：@RequestMapping version、SemanticApiVersionParser 与 Sunset 治理</a><time datetime="2026-12-19T00:00:00.000Z" title="发表于 2026-12-19 08:00:00">2026-12-19</time></div></div></div></div></div></div></main><footer id="footer"><div class="footer-other"><div class="footer-copyright"><span class="copyright">&copy;&nbsp;2025 - 2026 By 东哥</span></div><div class="footer_custom_text"><div style="line-height: 1.8;">
+  <span>❤️ 分享Java、SpringBoot、后端技术</span><br>
+  <span><a href="https://github.com/jiweidong/" target="_blank" rel="noopener">京ICP备2026000001号</a></span><br>
+  <span><a href="https://github.com/jiweidong" target="_blank" rel="noopener">GitHub</a> | 
+  <a href="/sitemap.xml" target="_blank">站点地图</a></span>
+</div>
+</div></div></footer></div><div id="rightside"><div id="rightside-config-hide"><button id="readmode" type="button" title="阅读模式"><i class="fas fa-book-open"></i></button><button id="darkmode" type="button" title="日间和夜间模式切换"><i class="fas fa-adjust"></i></button><button id="hide-aside-btn" type="button" title="单栏和双栏切换"><i class="fas fa-arrows-alt-h"></i></button></div><div id="rightside-config-show"><button id="rightside-config" type="button" title="设置"><i class="fas fa-cog fa-spin"></i></button><button class="close" id="mobile-toc-button" type="button" title="目录"><i class="fas fa-list-ul"></i></button><button id="go-up" type="button" title="回到顶部"><span class="scroll-percent"></span><i class="fas fa-arrow-up"></i></button></div></div><div><script src="/js/utils.js?v=5.6.1"></script><script src="/js/main.js?v=5.6.1"></script><div class="js-pjax"></div><script async data-pjax src="//busuanzi.ibruce.info/busuanzi/2.3/busuanzi.pure.mini.js"></script></div></body></html>
