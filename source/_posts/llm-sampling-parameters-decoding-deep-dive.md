@@ -137,7 +137,7 @@ p_i = exp(z_i / T) / Σ_j exp(z_j / T)
 | `frequency/presence_penalty` | 支持 | 未暴露 | 未暴露 | 支持 |
 | `repetition_penalty` | 未暴露 | 未暴露 | 未暴露 | 支持 |
 | `seed` | 支持（best effort） | 未暴露 | 支持 | 支持 |
-| `logprobs` | 支持 | 有限 | 支持 | 支持 |
+| `logprobs` | 支持 | 未暴露 | 支持 | 支持 |
 
 这张表的重点是：**同一套 Spring AI `ChatOptions` 传给不同 provider，不代表每个参数都会被真正执行**。有的 provider 会忽略不支持的参数，有的会直接报错。接入多模型网关时，必须做"参数能力适配"：按 provider 过滤掉不支持的字段，或者在启动时做一次最小请求探测，别等到线上才发现 `top_k` 被静默丢弃。
 
@@ -201,6 +201,8 @@ Agent 不是一个模型调用，而是一条链：规划、选工具、填参�
 工程上建议把参数做成**可配置的 profile**，而不是散落在各个调用点：
 
 ```java
+import org.springframework.ai.chat.prompt.ChatOptions;
+
 public enum SamplingProfile {
     EXTRACTION(0.0, 1.0, null, 0.0, 0.0, 42),
     TOOL_SELECTION(0.1, 0.95, 40, 0.0, 0.0, 42),
