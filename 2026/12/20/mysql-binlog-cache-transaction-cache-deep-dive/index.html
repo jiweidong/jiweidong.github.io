@@ -1,0 +1,452 @@
+<!DOCTYPE html><html lang="zh-CN" data-theme="light"><head><meta charset="UTF-8"><meta http-equiv="X-UA-Compatible" content="IE=edge"><meta name="viewport" content="width=device-width, initial-scale=1.0,viewport-fit=cover"><title>【MySQL 底层】binlog 事务缓存深度解析：binlog_cache_size、临时文件落盘与 binlog_cache_disk_use 治理 | 东哥的技术博客</title><meta name="author" content="东哥"><meta name="copyright" content="东哥"><meta name="format-detection" content="telephone=no"><meta name="theme-color" content="#ffffff"><meta name="description" content="【MySQL 底层】binlog 事务缓存深度解析面试官：一个事务的 binlog 是怎么进到 binlog 文件里的？是边执行边写吗？很多人答「提交的时候写 binlog」。这句话没错，但漏掉了中间那一层——binlog cache。漏掉这一层，就解释不了下面这些线上现象：  Binlog_cache_disk_use 一直在涨，&#x2F;tmp 莫名其妙被写满； 一批 5 万行的 INSERT ...">
+<meta property="og:type" content="article">
+<meta property="og:title" content="【MySQL 底层】binlog 事务缓存深度解析：binlog_cache_size、临时文件落盘与 binlog_cache_disk_use 治理">
+<meta property="og:url" content="https://jiweidong.github.io/2026/12/20/mysql-binlog-cache-transaction-cache-deep-dive/index.html">
+<meta property="og:site_name" content="东哥的技术博客">
+<meta property="og:description" content="【MySQL 底层】binlog 事务缓存深度解析面试官：一个事务的 binlog 是怎么进到 binlog 文件里的？是边执行边写吗？很多人答「提交的时候写 binlog」。这句话没错，但漏掉了中间那一层——binlog cache。漏掉这一层，就解释不了下面这些线上现象：  Binlog_cache_disk_use 一直在涨，&#x2F;tmp 莫名其妙被写满； 一批 5 万行的 INSERT ...">
+<meta property="og:locale" content="zh_CN">
+<meta property="og:image" content="https://jiweidong.github.io/img/butterfly-icon.png">
+<meta property="article:published_time" content="2026-12-20T00:00:00.000Z">
+<meta property="article:modified_time" content="2026-12-20T00:03:23.108Z">
+<meta property="article:author" content="东哥">
+<meta property="article:tag" content="MySQL">
+<meta property="article:tag" content="binlog">
+<meta property="article:tag" content="事务">
+<meta property="article:tag" content="性能优化">
+<meta property="article:tag" content="面试">
+<meta name="twitter:card" content="summary">
+<meta name="twitter:image" content="https://jiweidong.github.io/img/butterfly-icon.png"><script type="application/ld+json">{
+  "@context": "https://schema.org",
+  "@type": "BlogPosting",
+  "headline": "【MySQL 底层】binlog 事务缓存深度解析：binlog_cache_size、临时文件落盘与 binlog_cache_disk_use 治理",
+  "url": "https://jiweidong.github.io/2026/12/20/mysql-binlog-cache-transaction-cache-deep-dive/",
+  "image": "https://jiweidong.github.io/img/butterfly-icon.png",
+  "datePublished": "2026-12-20T00:00:00.000Z",
+  "dateModified": "2026-12-20T00:03:23.108Z",
+  "author": [
+    {
+      "@type": "Person",
+      "name": "东哥",
+      "url": "https://jiweidong.github.io"
+    }
+  ]
+}</script><link rel="shortcut icon" href="/img/favicon.png"><link rel="canonical" href="https://jiweidong.github.io/2026/12/20/mysql-binlog-cache-transaction-cache-deep-dive/index.html"><link rel="preconnect" href="//cdn.jsdelivr.net"/><link rel="preconnect" href="//busuanzi.ibruce.info"/><link rel="stylesheet" href="/css/index.css?v=5.6.1"><link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/@fortawesome/fontawesome-free@7.3.1/css/all.min.css"><script>
+    (() => {
+      
+    const saveToLocal = {
+      set: (key, value, ttl) => {
+        const data = { value }
+
+        if (ttl != null) {
+          data.expiry = Date.now() + ttl * 86400000
+        }
+
+        localStorage.setItem(key, JSON.stringify(data))
+      },
+      get: key => {
+        const itemStr = localStorage.getItem(key)
+        if (!itemStr) return
+
+        try {
+          const data = JSON.parse(itemStr)
+
+          if (data.expiry && Date.now() > data.expiry) {
+            localStorage.removeItem(key)
+            return
+          }
+
+          return data.value
+        } catch {
+          localStorage.removeItem(key)
+        }
+      }
+    }
+
+    const scriptCache = new Map()
+    const cssCache = new Map()
+    window.btf = {
+      saveToLocal,
+      getScript: (url, attr = {}) => {
+        if (scriptCache.has(url)) {
+          return scriptCache.get(url)
+        }
+
+        const promise = new Promise((resolve, reject) => {
+          const script = document.createElement('script')
+
+          script.src = url
+          script.async = true
+
+          for (const key in attr) {
+            script.setAttribute(key, attr[key])
+          }
+
+          script.onload = resolve
+          script.onerror = reject
+
+          document.head.appendChild(script)
+        })
+
+        scriptCache.set(url, promise)
+
+        return promise
+      },
+      getCSS: (url, id) => {
+        if (cssCache.has(url)) {
+          return cssCache.get(url)
+        }
+
+        const promise = new Promise((resolve, reject) => {
+          const link = document.createElement('link')
+
+          link.rel = 'stylesheet'
+          link.href = url
+
+          if (id) {
+            link.id = id
+          }
+
+          link.onload = resolve
+          link.onerror = reject
+
+          document.head.appendChild(link)
+        })
+
+        cssCache.set(url, promise)
+
+        return promise
+      },
+      addGlobalFn: (key, fn, name = false, parent = window) => {
+        if (!false && key.startsWith('pjax')) return
+        const globalFn = parent.globalFn || {}
+        globalFn[key] = globalFn[key] || {}
+        globalFn[key][name || Object.keys(globalFn[key]).length] = fn
+        parent.globalFn = globalFn
+      }
+    }
+  
+      
+      const metaThemeColor = document.querySelector('meta[name="theme-color"]')
+      const activateDarkMode = () => {
+        document.documentElement.dataset.theme = 'dark'
+        if (metaThemeColor !== null) {
+          metaThemeColor.setAttribute('content', '#0d0d0d')
+        }
+      }
+      const activateLightMode = () => {
+        document.documentElement.dataset.theme = 'light'
+        if (metaThemeColor !== null) {
+          metaThemeColor.setAttribute('content', '#ffffff')
+        }
+      }
+
+      btf.activateDarkMode = activateDarkMode
+      btf.activateLightMode = activateLightMode
+
+      const theme = saveToLocal.get('theme')
+    
+          theme === 'dark' ? activateDarkMode() : theme === 'light' ? activateLightMode() : null
+        
+      
+      const asideStatus = saveToLocal.get('aside-status')
+      if (asideStatus !== undefined) {
+        document.documentElement.classList.toggle('hide-aside', asideStatus === 'hide')
+      }
+    
+      
+    const detectApple = () => {
+      if (/iPad|iPhone|iPod|Macintosh/.test(navigator.userAgent)) {
+        document.documentElement.classList.add('apple')
+      }
+    }
+    detectApple()
+  
+    })()
+  </script><script>const GLOBAL_CONFIG = {
+  root: '/',
+  algolia: undefined,
+  localSearch: undefined,
+  translate: undefined,
+  highlight: {"plugin":"highlight.js","highlightCopy":true,"highlightLang":true,"highlightHeightLimit":false,"highlightFullpage":false,"highlightMacStyle":false},
+  copy: {
+    success: '复制成功',
+    error: '复制失败',
+    noSupport: '浏览器不支持'
+  },
+  relativeDate: {
+    homepage: false,
+    post: false
+  },
+  runtime: '',
+  dateSuffix: {
+    just: '刚刚',
+    min: '分钟前',
+    hour: '小时前',
+    day: '天前',
+    month: '个月前'
+  },
+  copyright: undefined,
+  lightbox: 'null',
+  Snackbar: undefined,
+  infinitegrid: {
+    js: 'https://cdn.jsdelivr.net/npm/@egjs/infinitegrid@4.13.0/dist/infinitegrid.min.js',
+    buttonText: '加载更多'
+  },
+  isPhotoFigcaption: false,
+  islazyloadPlugin: false,
+  isAnchor: false,
+  percent: {
+    toc: true,
+    rightside: false,
+  },
+  autoDarkmode: false
+}</script><script id="config-diff">var GLOBAL_CONFIG_SITE = {
+  title: '【MySQL 底层】binlog 事务缓存深度解析：binlog_cache_size、临时文件落盘与 binlog_cache_disk_use 治理',
+  isHighlightShrink: false,
+  isToc: true,
+  pageType: 'post'
+}</script><link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/font-awesome/6.0.0-beta3/css/all.min.css"><meta name="generator" content="Hexo 8.1.2"></head><body><div id="sidebar"><div id="menu-mask"></div><div id="sidebar-menus"><div class="avatar-img text-center"><img src="/img/butterfly-icon.png" onerror="this.onerror=null;this.src='/img/friend_404.gif'" alt="avatar"/></div><div class="site-data text-center"><a href="/archives/"><div class="headline">文章</div><div class="length-num">1102</div></a><a href="/tags/"><div class="headline">标签</div><div class="length-num">1177</div></a><a href="/categories/"><div class="headline">分类</div><div class="length-num">264</div></a></div><div class="menus_items"><div class="menus_item"><a class="site-page" href="/"><i class="fa-fw fas fa-home"></i><span> 首页</span></a></div><div class="menus_item"><a class="site-page" href="/archives/"><i class="fa-fw fas fa-archive"></i><span> 归档</span></a></div><div class="menus_item"><a class="site-page" href="/categories/"><i class="fa-fw fas fa-folder-open"></i><span> 分类</span></a></div><div class="menus_item"><a class="site-page" href="/tags/"><i class="fa-fw fas fa-tags"></i><span> 标签</span></a></div><div class="menus_item"><a class="site-page" href="/about/"><i class="fa-fw fas fa-heart"></i><span> 关于</span></a></div></div></div></div><div class="post" id="body-wrap"><header class="post-bg" id="page-header"><nav id="nav"><span id="blog-info"><a class="nav-site-title" href="/"><span class="site-name">东哥的技术博客</span></a><a class="nav-page-title" href="/"><span class="site-name">【MySQL 底层】binlog 事务缓存深度解析：binlog_cache_size、临时文件落盘与 binlog_cache_disk_use 治理</span><span class="site-name"><i class="fa-solid fa-circle-arrow-left"></i><span>  返回首页</span></span></a></span><div id="menus"><div class="menus_items"><div class="menus_item"><a class="site-page" href="/"><i class="fa-fw fas fa-home"></i><span> 首页</span></a></div><div class="menus_item"><a class="site-page" href="/archives/"><i class="fa-fw fas fa-archive"></i><span> 归档</span></a></div><div class="menus_item"><a class="site-page" href="/categories/"><i class="fa-fw fas fa-folder-open"></i><span> 分类</span></a></div><div class="menus_item"><a class="site-page" href="/tags/"><i class="fa-fw fas fa-tags"></i><span> 标签</span></a></div><div class="menus_item"><a class="site-page" href="/about/"><i class="fa-fw fas fa-heart"></i><span> 关于</span></a></div></div><div id="toggle-menu"><span class="site-page"><i class="fas fa-bars fa-fw"></i></span></div></div></nav><div id="post-info"><h1 class="post-title">【MySQL 底层】binlog 事务缓存深度解析：binlog_cache_size、临时文件落盘与 binlog_cache_disk_use 治理</h1><div id="post-meta"><div class="meta-firstline"><span class="post-meta-date"><i class="far fa-calendar-alt fa-fw post-meta-icon"></i><span class="post-meta-label">发表于</span><time class="post-meta-date-created" datetime="2026-12-20T00:00:00.000Z" title="发表于 2026-12-20 08:00:00">2026-12-20</time><span class="post-meta-separator">|</span><i class="fas fa-history fa-fw post-meta-icon"></i><span class="post-meta-label">更新于</span><time class="post-meta-date-updated" datetime="2026-12-20T00:03:23.108Z" title="更新于 2026-12-20 08:03:23">2026-12-20</time></span><span class="post-meta-categories"><span class="post-meta-separator">|</span><i class="fas fa-inbox fa-fw post-meta-icon"></i><a class="post-meta-categories" href="/categories/MySQL/">MySQL</a><i class="fas fa-angle-right post-meta-separator"></i><i class="fas fa-inbox fa-fw post-meta-icon"></i><a class="post-meta-categories" href="/categories/MySQL/%E6%95%B0%E6%8D%AE%E5%BA%93%E5%BA%95%E5%B1%82/">数据库底层</a></span></div><div class="meta-secondline"><span class="post-meta-separator">|</span><span class="post-meta-pv-cv" id="" data-flag-title=""><i class="far fa-eye fa-fw post-meta-icon"></i><span class="post-meta-label">浏览量:</span><span id="busuanzi_value_page_pv"><i class="fa-solid fa-spinner fa-spin"></i></span></span></div></div></div></header><main class="layout" id="content-inner"><div id="post"><article class="container post-content" id="article-container"><h1 id="【MySQL-底层】binlog-事务缓存深度解析"><a href="#【MySQL-底层】binlog-事务缓存深度解析" class="headerlink" title="【MySQL 底层】binlog 事务缓存深度解析"></a>【MySQL 底层】binlog 事务缓存深度解析</h1><h2 id="面试官：一个事务的-binlog-是怎么进到-binlog-文件里的？是边执行边写吗？"><a href="#面试官：一个事务的-binlog-是怎么进到-binlog-文件里的？是边执行边写吗？" class="headerlink" title="面试官：一个事务的 binlog 是怎么进到 binlog 文件里的？是边执行边写吗？"></a>面试官：一个事务的 binlog 是怎么进到 binlog 文件里的？是边执行边写吗？</h2><p>很多人答「提交的时候写 binlog」。这句话没错，但漏掉了中间那一层——<strong>binlog cache</strong>。漏掉这一层，就解释不了下面这些线上现象：</p>
+<ul>
+<li><code>Binlog_cache_disk_use</code> 一直在涨，<code>/tmp</code> 莫名其妙被写满；</li>
+<li>一批 5 万行的 <code>INSERT ... SELECT</code> 提交特别慢，但 CPU 和磁盘 util 都不高；</li>
+<li>有人把 <code>binlog_cache_size</code> 从 32K 调到 512M，结果内存先炸了；</li>
+<li>同样的批量任务，在开发环境很快，在从库上更慢。</li>
+</ul>
+<p>这篇把 binlog 缓存这条链路拆开：两个缓存、三级存储、一组状态变量、一个真实的大事务治理方案。</p>
+<hr>
+<h2 id="一、binlog-写入路径：cache-是必经的一站"><a href="#一、binlog-写入路径：cache-是必经的一站" class="headerlink" title="一、binlog 写入路径：cache 是必经的一站"></a>一、binlog 写入路径：cache 是必经的一站</h2><p>一个事务在 InnoDB 里执行时，redo 是边做边写的（log buffer → redo 文件），但 <strong>binlog 不是</strong>。binlog 是逻辑日志，必须保证「一个事务的 binlog 是一个完整整体」——要么全部写进 binlog 文件，要么一点都不写。所以 MySQL 的做法是：</p>
+<ol>
+<li>事务执行期间，产生的 binlog event（Table_map、Write_rows、Update_rows、Xid……）先追加到<strong>当前连接的私有 binlog cache</strong>；</li>
+<li>事务提交时，在 binlog 提交路径（ordered commit）里把 cache 内容 flush 到 binlog 文件；</li>
+<li>按 <code>sync_binlog</code> 的配置决定是否 fsync。</li>
+</ol>
+<figure class="highlight plaintext"><table><tr><td class="gutter"><pre><span class="line">1</span><br><span class="line">2</span><br><span class="line">3</span><br><span class="line">4</span><br><span class="line">5</span><br><span class="line">6</span><br><span class="line">7</span><br><span class="line">8</span><br><span class="line">9</span><br><span class="line">10</span><br><span class="line">11</span><br><span class="line">12</span><br><span class="line">13</span><br></pre></td><td class="code"><pre><span class="line">事务执行</span><br><span class="line">   │  event 追加</span><br><span class="line">   ▼</span><br><span class="line">[ 连接私有 binlog cache ]  ← binlog_cache_size 控制内存部分</span><br><span class="line">   │  超过阈值就写临时文件</span><br><span class="line">   ▼</span><br><span class="line">[ tmpdir 临时文件 ]        ← binlog_cache_disk_use 计数</span><br><span class="line">   │  commit 时 flush</span><br><span class="line">   ▼</span><br><span class="line">[ binlog 文件 ]  ──sync_binlog──▶ 磁盘</span><br><span class="line">   │  binlog_order_commits=ON 时按提交顺序落盘</span><br><span class="line">   ▼</span><br><span class="line">[ 从库 IO 线程 / CDC / binlog 订阅 ]</span><br></pre></td></tr></table></figure>
+
+<p>关键点：<strong>cache 是 per-connection 的</strong>（准确说是 per-THD）。这样做的目的是避免所有事务抢同一块缓冲，但代价是内存按连接数放大，这一点后面会算账。</p>
+<hr>
+<h2 id="二、两个-cache：transaction-cache-与-statement-cache"><a href="#二、两个-cache：transaction-cache-与-statement-cache" class="headerlink" title="二、两个 cache：transaction cache 与 statement cache"></a>二、两个 cache：transaction cache 与 statement cache</h2><p><code>binlog_cache_mngr</code> 里其实挂着两个 IO_CACHE：</p>
+<table>
+<thead>
+<tr>
+<th>缓存</th>
+<th>控制参数</th>
+<th>装什么</th>
+<th>对应状态变量</th>
+</tr>
+</thead>
+<tbody><tr>
+<td>transaction cache</td>
+<td><code>binlog_cache_size</code></td>
+<td>事务块内修改<strong>事务型表</strong>（InnoDB）产生的 event</td>
+<td><code>Binlog_cache_use</code> &#x2F; <code>Binlog_cache_disk_use</code></td>
+</tr>
+<tr>
+<td>statement cache</td>
+<td><code>binlog_stmt_cache_size</code></td>
+<td>非事务型语句（MyISAM 等非事务表）产生的 event</td>
+<td><code>Binlog_stmt_cache_use</code> &#x2F; <code>Binlog_stmt_cache_disk_use</code></td>
+</tr>
+</tbody></table>
+<p>几个容易混淆的点：</p>
+<ul>
+<li><strong>ROW 格式下，行变更事件进的是 transaction cache</strong>。所以 <code>binlog_format=ROW</code> 并不等于”不用 binlog cache”，恰恰相反，大事务产生的行事件体积往往是语句格式的数倍。</li>
+<li><strong>一个事务里混用 InnoDB 和 MyISAM</strong>，两类事件分别进两个 cache，两边都可能溢出。</li>
+<li><strong>DDL 走 statement cache</strong>。<code>ALTER TABLE</code> 这类隐式提交的语句本身不进事务 cache，但如果它很大（比如带 <code>INSERT ... SELECT</code> 的 <code>CREATE TABLE</code>），你会在 stmt cache 的计数器里看到它。</li>
+<li>两个 cache 的默认值都是 <strong>32768（32KB）</strong>，最小值 4096。</li>
+</ul>
+<hr>
+<h2 id="三、溢出：内存装不下就落临时文件"><a href="#三、溢出：内存装不下就落临时文件" class="headerlink" title="三、溢出：内存装不下就落临时文件"></a>三、溢出：内存装不下就落临时文件</h2><p>当事务 cache 的字节数超过 <code>binlog_cache_size</code>，MySQL 不会报错，而是悄悄做一件事：<strong>把 cache 的存储介质从内存切换成 tmpdir 下的临时文件</strong>。</p>
+<p>后续事件继续追加到临时文件；提交时从临时文件读出来，再 flush 到 binlog 文件。也就是说，一个超大事务在提交路径上多了一次「写临时文件 + 读临时文件」的完整 IO 往返。</p>
+<figure class="highlight bash"><table><tr><td class="gutter"><pre><span class="line">1</span><br><span class="line">2</span><br><span class="line">3</span><br><span class="line">4</span><br><span class="line">5</span><br></pre></td><td class="code"><pre><span class="line"><span class="comment"># 现象确认：大事务执行期间能看到 8.0 里以 ML 前缀命名的 binlog cache 临时文件</span></span><br><span class="line">$ <span class="built_in">ls</span> -l /tmp | grep -i <span class="string">&quot; ML&quot;</span> </span><br><span class="line">-rw-r----- 1 mysql mysql  1073741824 Dec 20 03:11 ML12ab34</span><br><span class="line"><span class="comment"># 同时确认 tmpdir 指向</span></span><br><span class="line">mysql&gt; SELECT @@tmpdir;</span><br></pre></td></tr></table></figure>
+
+<p>监控上，靠的是四个只增不减的全局计数器：</p>
+<figure class="highlight sql"><table><tr><td class="gutter"><pre><span class="line">1</span><br></pre></td><td class="code"><pre><span class="line"><span class="keyword">SHOW</span> <span class="keyword">GLOBAL</span> STATUS <span class="keyword">LIKE</span> <span class="string">&#x27;Binlog%cache%&#x27;</span>;</span><br></pre></td></tr></table></figure>
+
+<table>
+<thead>
+<tr>
+<th>变量</th>
+<th>含义</th>
+</tr>
+</thead>
+<tbody><tr>
+<td><code>Binlog_cache_use</code></td>
+<td>使用过 transaction cache 的事务数</td>
+</tr>
+<tr>
+<td><code>Binlog_cache_disk_use</code></td>
+<td>其中<strong>溢出到临时文件</strong>的事务数</td>
+</tr>
+<tr>
+<td><code>Binlog_stmt_cache_use</code></td>
+<td>使用过 statement cache 的语句数</td>
+</tr>
+<tr>
+<td><code>Binlog_stmt_cache_disk_use</code></td>
+<td>其中溢出到临时文件的语句数</td>
+</tr>
+</tbody></table>
+<p><code>Binlog_cache_disk_use / Binlog_cache_use</code> 就是<strong>事务缓存溢出率</strong>。这个指标是累计值，看<strong>每分钟增量</strong>才有意义：</p>
+<figure class="highlight sql"><table><tr><td class="gutter"><pre><span class="line">1</span><br><span class="line">2</span><br><span class="line">3</span><br><span class="line">4</span><br></pre></td><td class="code"><pre><span class="line"><span class="comment">-- 两次采样相减，得到统计窗口内的溢出率</span></span><br><span class="line"><span class="keyword">SELECT</span></span><br><span class="line">  (<span class="keyword">SELECT</span> VARIABLE_VALUE <span class="keyword">FROM</span> performance_schema.global_status <span class="keyword">WHERE</span> VARIABLE_NAME<span class="operator">=</span><span class="string">&#x27;Binlog_cache_disk_use&#x27;</span>) <span class="keyword">AS</span> disk_use,</span><br><span class="line">  (<span class="keyword">SELECT</span> VARIABLE_VALUE <span class="keyword">FROM</span> performance_schema.global_status <span class="keyword">WHERE</span> VARIABLE_NAME<span class="operator">=</span><span class="string">&#x27;Binlog_cache_use&#x27;</span>)      <span class="keyword">AS</span> cache_use;</span><br></pre></td></tr></table></figure>
+
+<p>经验阈值（不是标准，是排障时的粗略判断）：</p>
+<ul>
+<li><strong>溢出率 &lt; 0.1%</strong>：正常，偶发大事务，不用管；</li>
+<li><strong>0.1% ~ 5%</strong>：有批量任务或大事务，建议定位具体 SQL；</li>
+<li><strong>&gt; 5% 且持续</strong>：缓存明显偏小或业务在跑「单事务几十万行」的任务，必须处理。</li>
+</ul>
+<hr>
+<h2 id="四、为什么不能直接把-binlog-cache-size-调到-1G"><a href="#四、为什么不能直接把-binlog-cache-size-调到-1G" class="headerlink" title="四、为什么不能直接把 binlog_cache_size 调到 1G"></a>四、为什么不能直接把 binlog_cache_size 调到 1G</h2><p>这是面试官最爱追的一刀。答案是<strong>内存按连接数放大</strong>。</p>
+<p>一个连接只要开始写 binlog（哪怕只写一行），就会按需申请这块缓冲。粗略的上限是：</p>
+<figure class="highlight plaintext"><table><tr><td class="gutter"><pre><span class="line">1</span><br></pre></td><td class="code"><pre><span class="line">binlog cache 内存上限 ≈ 并发写事务的连接数 × binlog_cache_size</span><br></pre></td></tr></table></figure>
+
+<p>一个 500 连接的实例，<code>binlog_cache_size=512K</code> 就是理论上限 256MB；调到 512M，理论上是 250GB —— 当然不会真的全部分配（按需、且事务结束释放缓存是”复用”而非归还 OS），但<strong>只要有一批连接同时跑大事务，这台机器就会先 OOM</strong>。</p>
+<p>而且这块内存属于连接线程的私有内存，在 <code>performance_schema.memory_summary_by_thread_by_event_name</code> 里能看到 <code>memory/sql/io_cache</code> 相关账目；8.0 之后 binlog cache 的内存记录得还算清楚，但很多人不看。</p>
+<p>正确的调参思路是<strong>先定位事务大小分布，再定值</strong>：</p>
+<figure class="highlight sql"><table><tr><td class="gutter"><pre><span class="line">1</span><br><span class="line">2</span><br><span class="line">3</span><br><span class="line">4</span><br><span class="line">5</span><br><span class="line">6</span><br></pre></td><td class="code"><pre><span class="line"><span class="comment">-- 找出&quot;行影响数&quot;最大的语句，锁定大事务制造者</span></span><br><span class="line"><span class="keyword">SELECT</span> THREAD_ID, EVENT_ID, ROWS_AFFECTED, ROWS_SENT,</span><br><span class="line">       <span class="keyword">LEFT</span>(SQL_TEXT, <span class="number">200</span>) <span class="keyword">AS</span> sql_head</span><br><span class="line"><span class="keyword">FROM</span> performance_schema.events_statements_history_long</span><br><span class="line"><span class="keyword">ORDER</span> <span class="keyword">BY</span> ROWS_AFFECTED <span class="keyword">DESC</span></span><br><span class="line">LIMIT <span class="number">10</span>;</span><br></pre></td></tr></table></figure>
+
+<p>拿到 SQL 之后再看三件事：</p>
+<ol>
+<li><code>ROWS_AFFECTED</code> 是不是几万、几十万级别；</li>
+<li><code>ROWS_AFFECTED / ROWS_SENT</code> 比值，判断是不是 <code>UPDATE ... WHERE 全表</code> 这种扫得多改得也多；</li>
+<li>是否带 BLOB&#x2F;TEXT 大字段（<code>binlog_row_image=FULL</code> 时每个更新行都要带上旧值和所有列）。</li>
+</ol>
+<p>调参经验值：</p>
+<table>
+<thead>
+<tr>
+<th>业务形态</th>
+<th>binlog_cache_size 建议</th>
+</tr>
+</thead>
+<tbody><tr>
+<td>OLTP 小事务（&lt; 100 行）</td>
+<td>默认 32KB 足够</td>
+</tr>
+<tr>
+<td>有批量导入（1000~5000 行&#x2F;批）</td>
+<td>256KB ~ 1MB</td>
+</tr>
+<tr>
+<td>偶发大事务但改不了代码</td>
+<td>1MB ~ 4MB，同时务必配 <code>max_binlog_cache_size</code> 兜底</td>
+</tr>
+<tr>
+<td>单事务百万行</td>
+<td>别调缓存，去拆事务</td>
+</tr>
+</tbody></table>
+<hr>
+<h2 id="五、max-binlog-cache-size：那个”看起来没用”的安全阀"><a href="#五、max-binlog-cache-size：那个”看起来没用”的安全阀" class="headerlink" title="五、max_binlog_cache_size：那个”看起来没用”的安全阀"></a>五、max_binlog_cache_size：那个”看起来没用”的安全阀</h2><p><code>max_binlog_cache_size</code> 默认是 <code>18446744073709547520</code>（约 16EB），实际上等于不限制——因为 MySQL 历史上把它设成了一个极大值，防止误伤。</p>
+<p>它和 <code>binlog_cache_size</code> 的语义<strong>完全不同</strong>：</p>
+<table>
+<thead>
+<tr>
+<th>参数</th>
+<th>作用</th>
+<th>超限行为</th>
+</tr>
+</thead>
+<tbody><tr>
+<td><code>binlog_cache_size</code></td>
+<td>内存与临时文件的切换点</td>
+<td>切到临时文件，<strong>事务继续</strong></td>
+</tr>
+<tr>
+<td><code>max_binlog_cache_size</code></td>
+<td>事务 cache 的硬上限（含临时文件）</td>
+<td>直接报错 <code>ER_TRANS_CACHE_FULL</code>，<strong>事务失败</strong></td>
+</tr>
+</tbody></table>
+<p>生产上建议把它设成一个<strong>远大于 binlog_cache_size、但绝不至于打满磁盘</strong>的值，比如 4G。它是一道保险：与其让某个 bug 写出 200G 的临时文件把 <code>/tmp</code> 打满导致全实例不可用，不如让那个事务直接失败。</p>
+<blockquote>
+<p>注意：<code>max_binlog_cache_size</code> 是<strong>硬失败</strong>，会让业务看到错误。上线前一定要先在灰度库验证，并确认业务侧有重试&#x2F;拆批逻辑，否则它就是一次事故。</p>
+</blockquote>
+<hr>
+<h2 id="六、几个容易踩的坑"><a href="#六、几个容易踩的坑" class="headerlink" title="六、几个容易踩的坑"></a>六、几个容易踩的坑</h2><h3 id="坑-1：tmpdir-和数据目录在同一个盘"><a href="#坑-1：tmpdir-和数据目录在同一个盘" class="headerlink" title="坑 1：tmpdir 和数据目录在同一个盘"></a>坑 1：tmpdir 和数据目录在同一个盘</h3><p>默认 <code>tmpdir=/tmp</code>，很多容器镜像里 <code>/tmp</code> 就是根分区或者 overlayfs 的 upper 层。binlog cache 落盘 + 排序临时文件 + 临时表文件全部挤在同一个盘上，大事务一来磁盘直接写满。</p>
+<p><strong>做法</strong>：把 <code>tmpdir</code> 指到独立盘；容器里至少挂一个 <code>emptyDir</code>&#x2F;本地卷；对 tmpdir 的磁盘使用配 80% 告警。</p>
+<h3 id="坑-2：把-binlog-事务压缩当成”能省-cache”"><a href="#坑-2：把-binlog-事务压缩当成”能省-cache”" class="headerlink" title="坑 2：把 binlog 事务压缩当成”能省 cache”"></a>坑 2：把 binlog 事务压缩当成”能省 cache”</h3><p>8.0 的 <code>binlog_transaction_compression</code> 压缩的是<strong>提交时写入 binlog 文件的 <code>Transaction_payload</code></strong>，能把 binlog 体积和网络传输降下来（详见《binlog 事务压缩》），但它<strong>不改变事务在 cache 阶段的事件体积</strong>，也不能让 <code>binlog_cache_size</code> 不够用的溢出消失。两件事要分别治理。</p>
+<h3 id="坑-3：从库并行回放会放大缓存内存"><a href="#坑-3：从库并行回放会放大缓存内存" class="headerlink" title="坑 3：从库并行回放会放大缓存内存"></a>坑 3：从库并行回放会放大缓存内存</h3><p>并行回放时，每个 worker 线程是一个独立的 THD，各自持有 binlog cache；再加上 <code>log_replica_updates</code>（从库也写 binlog）时这些 worker 也要写 binlog，内存和临时文件都会放大。主库上算好的 <code>binlog_cache_size × 连接数</code>，到从库要再乘一次 worker 数。</p>
+<h3 id="坑-4：以为-binlog-row-image-MINIMAL-能彻底解决"><a href="#坑-4：以为-binlog-row-image-MINIMAL-能彻底解决" class="headerlink" title="坑 4：以为 binlog_row_image=MINIMAL 能彻底解决"></a>坑 4：以为 <code>binlog_row_image=MINIMAL</code> 能彻底解决</h3><p>MINIMAL 只记录主键和前镜像，确实能显著减小行事件体积，但它有两个代价：</p>
+<ul>
+<li>从库只能做”最小镜像”应用，某些场景（如触发器、审计）会缺字段；</li>
+<li>下游 CDC 消费到的事件字段不全，容易踩坑。</li>
+</ul>
+<p>它是<strong>有效的体积优化</strong>，不是免费的。用之前先确认下游依赖。</p>
+<hr>
+<h2 id="七、Java-侧：把溢出率做成可告警的指标"><a href="#七、Java-侧：把溢出率做成可告警的指标" class="headerlink" title="七、Java 侧：把溢出率做成可告警的指标"></a>七、Java 侧：把溢出率做成可告警的指标</h2><p>不要只满足于 DBA 看 <code>SHOW STATUS</code>。binlog 溢出率应该出现在应用的监控面板上，因为<strong>大事务通常是应用写出来的</strong>，应用侧最清楚是谁写的。</p>
+<figure class="highlight java"><table><tr><td class="gutter"><pre><span class="line">1</span><br><span class="line">2</span><br><span class="line">3</span><br><span class="line">4</span><br><span class="line">5</span><br><span class="line">6</span><br><span class="line">7</span><br><span class="line">8</span><br><span class="line">9</span><br><span class="line">10</span><br><span class="line">11</span><br><span class="line">12</span><br><span class="line">13</span><br><span class="line">14</span><br><span class="line">15</span><br><span class="line">16</span><br><span class="line">17</span><br><span class="line">18</span><br><span class="line">19</span><br><span class="line">20</span><br><span class="line">21</span><br><span class="line">22</span><br><span class="line">23</span><br><span class="line">24</span><br><span class="line">25</span><br><span class="line">26</span><br><span class="line">27</span><br><span class="line">28</span><br><span class="line">29</span><br><span class="line">30</span><br><span class="line">31</span><br><span class="line">32</span><br><span class="line">33</span><br><span class="line">34</span><br><span class="line">35</span><br><span class="line">36</span><br><span class="line">37</span><br><span class="line">38</span><br><span class="line">39</span><br><span class="line">40</span><br><span class="line">41</span><br></pre></td><td class="code"><pre><span class="line"><span class="meta">@Component</span></span><br><span class="line"><span class="keyword">public</span> <span class="keyword">class</span> <span class="title class_">BinlogCacheMonitor</span> &#123;</span><br><span class="line"></span><br><span class="line">    <span class="keyword">private</span> <span class="keyword">final</span> JdbcTemplate jdbc;</span><br><span class="line">    <span class="keyword">private</span> <span class="keyword">final</span> MeterRegistry meters;</span><br><span class="line">    <span class="keyword">private</span> <span class="type">long</span> <span class="variable">lastUse</span> <span class="operator">=</span> -<span class="number">1</span>;</span><br><span class="line">    <span class="keyword">private</span> <span class="type">long</span> <span class="variable">lastDiskUse</span> <span class="operator">=</span> -<span class="number">1</span>;</span><br><span class="line"></span><br><span class="line">    <span class="keyword">public</span> <span class="title function_">BinlogCacheMonitor</span><span class="params">(JdbcTemplate jdbc, MeterRegistry meters)</span> &#123;</span><br><span class="line">        <span class="built_in">this</span>.jdbc = jdbc;</span><br><span class="line">        <span class="built_in">this</span>.meters = meters;</span><br><span class="line">    &#125;</span><br><span class="line"></span><br><span class="line">    <span class="meta">@Scheduled(fixedDelay = 60_000)</span></span><br><span class="line">    <span class="keyword">public</span> <span class="keyword">void</span> <span class="title function_">sample</span><span class="params">()</span> &#123;</span><br><span class="line">        Map&lt;String, Long&gt; s = <span class="keyword">new</span> <span class="title class_">HashMap</span>&lt;&gt;();</span><br><span class="line">        jdbc.query(<span class="string">&quot;SHOW GLOBAL STATUS LIKE &#x27;Binlog_%cache%&#x27;&quot;</span>, rs -&gt; &#123;</span><br><span class="line">            s.put(rs.getString(<span class="string">&quot;Variable_name&quot;</span>), rs.getLong(<span class="string">&quot;Value&quot;</span>));</span><br><span class="line">        &#125;);</span><br><span class="line"></span><br><span class="line">        <span class="type">long</span> <span class="variable">use</span> <span class="operator">=</span> s.getOrDefault(<span class="string">&quot;Binlog_cache_use&quot;</span>, <span class="number">0L</span>);</span><br><span class="line">        <span class="type">long</span> <span class="variable">diskUse</span> <span class="operator">=</span> s.getOrDefault(<span class="string">&quot;Binlog_cache_disk_use&quot;</span>, <span class="number">0L</span>);</span><br><span class="line"></span><br><span class="line">        <span class="keyword">if</span> (lastUse &gt;= <span class="number">0</span>) &#123;</span><br><span class="line">            <span class="type">long</span> <span class="variable">dUse</span> <span class="operator">=</span> use - lastUse;</span><br><span class="line">            <span class="type">long</span> <span class="variable">dDisk</span> <span class="operator">=</span> diskUse - lastDiskUse;</span><br><span class="line">            <span class="type">double</span> <span class="variable">ratio</span> <span class="operator">=</span> dUse == <span class="number">0</span> ? <span class="number">0</span> : (<span class="type">double</span>) dDisk / dUse;</span><br><span class="line"></span><br><span class="line">            meters.gauge(<span class="string">&quot;mysql.binlog.cache.spill.ratio&quot;</span>, List.of(),</span><br><span class="line">                    ratio);</span><br><span class="line">            meters.counter(<span class="string">&quot;mysql.binlog.cache.spill.count&quot;</span>).increment(dDisk);</span><br><span class="line"></span><br><span class="line">            <span class="keyword">if</span> (dUse &gt;= <span class="number">100</span> &amp;&amp; ratio &gt; <span class="number">0.05</span>) &#123;</span><br><span class="line">                log.warn(<span class="string">&quot;binlog cache spill: tx=&#123;&#125; spilled=&#123;&#125; ratio=&#123;&#125;，请排查大事务&quot;</span>,</span><br><span class="line">                        dUse, dDisk, String.format(<span class="string">&quot;%.2f%%&quot;</span>, ratio * <span class="number">100</span>));</span><br><span class="line">            &#125;</span><br><span class="line">        &#125;</span><br><span class="line">        lastUse = use;</span><br><span class="line">        lastDiskUse = diskUse;</span><br><span class="line">    &#125;</span><br><span class="line">&#125;</span><br></pre></td></tr></table></figure>
+
+<p>两个细节：</p>
+<ul>
+<li><strong>一定要用增量算比率</strong>，累计值相除只能得到「建库以来的平均」，永远不报警。</li>
+<li><strong>上报 <code>ratio</code> 时带上实例标签</strong>（<code>instance</code> &#x2F; <code>cluster</code>），否则多实例聚合后会被平均值掩盖。</li>
+</ul>
+<h3 id="代码侧防大事务的三个动作"><a href="#代码侧防大事务的三个动作" class="headerlink" title="代码侧防大事务的三个动作"></a>代码侧防大事务的三个动作</h3><figure class="highlight java"><table><tr><td class="gutter"><pre><span class="line">1</span><br><span class="line">2</span><br><span class="line">3</span><br><span class="line">4</span><br><span class="line">5</span><br><span class="line">6</span><br><span class="line">7</span><br><span class="line">8</span><br><span class="line">9</span><br><span class="line">10</span><br><span class="line">11</span><br><span class="line">12</span><br><span class="line">13</span><br><span class="line">14</span><br><span class="line">15</span><br><span class="line">16</span><br><span class="line">17</span><br><span class="line">18</span><br><span class="line">19</span><br><span class="line">20</span><br></pre></td><td class="code"><pre><span class="line"><span class="comment">// 1) 批量写入拆批：单批 500~2000 行是常见甜点区</span></span><br><span class="line">List&lt;Order&gt; batch = ...;</span><br><span class="line">List&lt;List&lt;Order&gt;&gt; chunks = Lists.partition(batch, <span class="number">1000</span>);</span><br><span class="line"><span class="keyword">for</span> (List&lt;Order&gt; c : chunks) &#123;</span><br><span class="line">    jdbcTemplate.batchUpdate(INSERT_SQL, c, <span class="number">1000</span>, (ps, o) -&gt; &#123; ... &#125;);</span><br><span class="line">&#125;</span><br><span class="line"></span><br><span class="line"><span class="comment">// 2) JDBC 打开 rewriteBatchedStatements，避免 N 次网络往返</span></span><br><span class="line"><span class="comment">// jdbc:mysql://host:3306/db?rewriteBatchedStatements=true</span></span><br><span class="line"></span><br><span class="line"><span class="comment">// 3) 大范围更新用主键游标切片，不要一条 SQL 改 50 万行</span></span><br><span class="line"><span class="type">long</span> <span class="variable">lastId</span> <span class="operator">=</span> <span class="number">0</span>;</span><br><span class="line"><span class="keyword">while</span> (<span class="literal">true</span>) &#123;</span><br><span class="line">    <span class="type">int</span> <span class="variable">rows</span> <span class="operator">=</span> jdbcTemplate.update(</span><br><span class="line">        <span class="string">&quot;UPDATE orders SET status=&#x27;ARCHIVED&#x27; WHERE id &gt; ? AND status=&#x27;DONE&#x27; ORDER BY id LIMIT 2000&quot;</span>,</span><br><span class="line">        lastId);</span><br><span class="line">    <span class="keyword">if</span> (rows == <span class="number">0</span>) <span class="keyword">break</span>;</span><br><span class="line">    lastId = jdbcTemplate.queryForObject(</span><br><span class="line">        <span class="string">&quot;SELECT MAX(id) FROM orders WHERE status=&#x27;DONE&#x27; AND id &gt; ? LIMIT 1&quot;</span>, Long.class, lastId);</span><br><span class="line">&#125;</span><br></pre></td></tr></table></figure>
+
+<p>切片更新比一条大 <code>UPDATE</code> 慢不了多少（还更省锁、更省 undo），但每个事务的 binlog 体积从 GB 级降到 KB 级，<code>binlog_cache_disk_use</code> 直接归零。</p>
+<hr>
+<h2 id="八、面试追问五连"><a href="#八、面试追问五连" class="headerlink" title="八、面试追问五连"></a>八、面试追问五连</h2><p><strong>Q1：binlog cache 为什么不做成全局共享，像 redo log buffer 那样？</strong></p>
+<p>因为 binlog 需要事务级的完整性与顺序性。共享一块缓冲就要为每个事务维护边界、还要处理多种行事件的交错，锁竞争和实现复杂度都高；redo 是物理日志、追加即可、天然可共享，两者语义不同。代价就是内存按连接放大——这是典型的时间&#x2F;空间、并发&#x2F;内存权衡。</p>
+<p><strong>Q2：<code>Binlog_cache_disk_use</code> 高但业务说没有大事务，可能是什么原因？</strong></p>
+<ul>
+<li>单事务不大但<strong>并发很高</strong>，每个连接都申请了一块 cache？这只会增加 <code>Binlog_cache_use</code>，不会增加 disk_use（溢不溢出只跟单事务大小有关）。</li>
+<li>更可能是：单个事务里循环做了很多次 update（行数看着不多，但每行动作多、<code>binlog_row_image=FULL</code> 带上大字段）；</li>
+<li>或者 DDL、大批量 <code>DELETE</code>、<code>INSERT ... SELECT</code> 这类隐式大事务；</li>
+<li>还有一种隐蔽情况：<strong>批量接口被上游按 10 万条一次调用</strong>，业务以为自己在”分页处理”，实际全在一个事务里。</li>
+</ul>
+<p><strong>Q3：临时文件名能告诉我是什么事务吗？</strong></p>
+<p>不能。临时文件只有内容，没有事务身份。定位要靠 <code>events_statements_history_long</code> 的行影响数、慢 SQL、以及 <code>information_schema.innodb_trx</code> 的 <code>trx_rows_modified</code> 三者交叉。DBA 常用的做法是”溢出率报警 → 拉当时段的 binlog → 按事务字节数排序找最大的 XID”。</p>
+<p><strong>Q4：主从切换时 binlog cache 有影响吗？</strong></p>
+<p>有。切换前主库上正在跑的大事务如果在 cache 里溢出了，切换瞬间这些 cache 会消失，应用侧表现为连接中断 + 事务回滚。所以大事务不仅慢，还让<strong>切换的代价变高</strong>；这也是”拆小事务”在高可用上的价值。</p>
+<p><strong>Q5：<code>binlog_cache_size=0</code> 行不行？</strong></p>
+<p>不行，最小 4096。而且把内存部分关掉意味着所有事务都走临时文件，等于把”缓存”这个设计彻底废弃，纯属给自己加 IO。</p>
+<hr>
+<h2 id="九、一页速查"><a href="#九、一页速查" class="headerlink" title="九、一页速查"></a>九、一页速查</h2><table>
+<thead>
+<tr>
+<th>关注点</th>
+<th>结论</th>
+</tr>
+</thead>
+<tbody><tr>
+<td>写在哪</td>
+<td>每个连接私有的 trx cache &#x2F; stmt cache</td>
+</tr>
+<tr>
+<td>内存参数</td>
+<td><code>binlog_cache_size</code>、<code>binlog_stmt_cache_size</code>，默认 32KB</td>
+</tr>
+<tr>
+<td>溢出后</td>
+<td>落 <code>tmpdir</code> 临时文件，事务仍成功</td>
+</tr>
+<tr>
+<td>硬上限</td>
+<td><code>max_binlog_cache_size</code>，超了直接失败</td>
+</tr>
+<tr>
+<td>关键指标</td>
+<td><code>Binlog_cache_disk_use / Binlog_cache_use</code> 的<strong>增量比</strong></td>
+</tr>
+<tr>
+<td>内存风险</td>
+<td>并发事务数 × cache 大小，切忌无脑调大</td>
+</tr>
+<tr>
+<td>根本解法</td>
+<td>拆事务、批量改写、控制 <code>binlog_row_image</code>、避免大范围单 SQL 更新</td>
+</tr>
+<tr>
+<td>附加风险</td>
+<td>tmpdir 盘打满、从库并行回放内存放大、切换回滚成本</td>
+</tr>
+</tbody></table>
+<p>一句话总结：<strong><code>binlog_cache_size</code> 是”内存换临时文件 IO”的开关，不是”越大越好”的性能旋钮。</strong> 真正该做的是让事务变小，而不是让缓存变大。</p>
+</article><div class="post-copyright"><div class="post-copyright__author"><span class="post-copyright-meta"><i class="fas fa-circle-user fa-fw"></i>文章作者: </span><span class="post-copyright-info"><a href="https://jiweidong.github.io">东哥</a></span></div><div class="post-copyright__type"><span class="post-copyright-meta"><i class="fas fa-square-arrow-up-right fa-fw"></i>文章链接: </span><span class="post-copyright-info"><a href="https://jiweidong.github.io/2026/12/20/mysql-binlog-cache-transaction-cache-deep-dive/">https://jiweidong.github.io/2026/12/20/mysql-binlog-cache-transaction-cache-deep-dive/</a></span></div><div class="post-copyright__notice"><span class="post-copyright-meta"><i class="fas fa-circle-exclamation fa-fw"></i>版权声明: </span><span class="post-copyright-info">本博客所有文章除特别声明外，均采用 <a href="https://creativecommons.org/licenses/by-nc-sa/4.0/" target="_blank">CC BY-NC-SA 4.0</a> 许可协议。转载请注明来源 <a href="https://jiweidong.github.io" target="_blank">东哥的技术博客</a>！</span></div></div><div class="tag_share"><div class="post-meta__tag-list"><a class="post-meta__tags" href="/tags/%E9%9D%A2%E8%AF%95/">面试</a><a class="post-meta__tags" href="/tags/%E6%80%A7%E8%83%BD%E4%BC%98%E5%8C%96/">性能优化</a><a class="post-meta__tags" href="/tags/MySQL/">MySQL</a><a class="post-meta__tags" href="/tags/binlog/">binlog</a><a class="post-meta__tags" href="/tags/%E4%BA%8B%E5%8A%A1/">事务</a></div><div class="post-share"><div class="social-share" data-image="/img/butterfly-icon.png" data-sites="facebook,x,wechat,weibo,qq"></div><link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/butterfly-extsrc@1.1.6/sharejs/dist/css/share.min.css" media="print" onload="this.media='all'"><script src="https://cdn.jsdelivr.net/npm/butterfly-extsrc@1.1.6/sharejs/dist/js/social-share.min.js" defer></script></div></div><nav class="pagination-post" id="pagination"><a class="pagination-related full-width" href="/2026/12/20/linux-ksm-memory-dedup-java-deep-dive/" title="【性能调优】Linux KSM 内存去重深度解析：MADV_MERGEABLE、页合并路径与 Java 场景的真实边界"><div class="cover" style="background: var(--default-bg-color)"></div><div class="info text-right"><div class="info-1"><div class="info-item-1">下一篇</div><div class="info-item-2">【性能调优】Linux KSM 内存去重深度解析：MADV_MERGEABLE、页合并路径与 Java 场景的真实边界</div></div><div class="info-2"><div class="info-item-1">【性能调优】Linux KSM 内存去重深度解析面试官：容器内存超卖了 2 倍，有人说开 KSM 就能把内存省出来，你怎么看？先给结论：KSM 能省内存，但在”跑 Java 容器”这个场景里，它大概率省不到你想要的那部分内存——因为 KSM 只扫描被 madvise(MADV_MERGEABLE) 显式标记过的匿名私有 VMA，而 JVM 的堆从来没有做过这个标记。 这个结论需要把 KSM 的实现路径走一遍才能说清楚。这篇就干这件事：机制、参数、收益公式、成本模型，以及 Java 场景的三个边界。  一、KSM 是什么：一个用 CPU 换内存的老内核线程KSM（Kernel Samepage Merging）2009 年进入 Linux（2.6.32）。它做的事情非常朴素：  周期性扫描被标记为”可合并”的匿名私有页，发现内容完全相同的两页，就把它们合并成一份物理页，所有映射都指向这一份；之后任何一方写入时，触发正常的写时复制（COW），各自恢复独立。  这就是”去重”。理论上，10 个完全同构的 1GB 进程能省掉 9GB。 代价同样朴素：要扫描、要算校验和、要建索引、要COW...</div></div></div></a></nav><div class="relatedPosts"><div class="headline"><i class="fas fa-thumbs-up fa-fw"></i><span>相关推荐</span></div><div class="relatedPosts-list"><a class="pagination-related" href="/2026/09/26/mysql-histogram-statistics-deep-dive/" title="【MySQL 优化】直方图（Histogram）深度解析：优化器基数估算、统计信息与执行计划稳定性"><div class="cover" style="background: var(--default-bg-color)"></div><div class="info text-center"><div class="info-1"><div class="info-item-1"><i class="far fa-calendar-alt fa-fw"></i> 2026-09-26</div><div class="info-item-2">【MySQL 优化】直方图（Histogram）深度解析：优化器基数估算、统计信息与执行计划稳定性</div></div><div class="info-2"><div class="info-item-1">【MySQL 优化】直方图（Histogram）深度解析：优化器基数估算、统计信息与执行计划稳定性面试官：数据分布倾斜导致选错索引，你有什么办法？这是 MySQL 优化里一个非常”内行”的问题。很多人第一反应是”加索引””强制索引””改写 SQL”，但真正切入本质的回答是：  问题可能不在索引本身，而在于优化器对基数的估算不准。 MySQL 8.0 引入的**直方图统计（Histogram Statistics）**就是专门用来解决”数据分布倾斜导致的估算失真”的。  下面从优化器成本模型讲到直方图的实现细节、使用限制和线上实践。 一、先搞懂优化器”选错”的根源MySQL 的 CBO（Cost-Based Optimizer）在选择执行计划时，核心输入是每个条件的过滤后行数估算（estimated rows）。它需要知道：  这个表大概有多少行； 某个条件能过滤掉多少（选择性 selectivity &#x3D; 匹配行数 &#x2F; 总行数）。  而传统 InnoDB 统计信息只有一个 cardinality（基数，即不同值的数量），估算选择性时用的是： 1selectivi...</div></div></div></a><a class="pagination-related" href="/2026/08/08/mysql-innodb-redo-undo-binlog-deep-dive/" title="【MySQL 底层】InnoDB 三大日志深度解析：redo log、undo log 与 binlog 的协作与恢复"><div class="cover" style="background: var(--default-bg-color)"></div><div class="info text-center"><div class="info-1"><div class="info-item-1"><i class="far fa-calendar-alt fa-fw"></i> 2026-08-08</div><div class="info-item-2">【MySQL 底层】InnoDB 三大日志深度解析：redo log、undo log 与 binlog 的协作与恢复</div></div><div class="info-2"><div class="info-item-1">【MySQL 底层】InnoDB 三大日志深度解析：redo log、undo log 与 binlog 的协作与恢复面试官：一条 UPDATE 语句在 InnoDB 里是怎么执行的？宕机了数据怎么不丢？这是 MySQL 面试的”必考压轴题”。要答好它，必须吃透 InnoDB 的三大日志：redo log（重做日志）、undo log（回滚日志）和 binlog（归档日志）。它们分别解决了崩溃恢复、事务回滚、主从复制三个核心问题。 本文从一条 UPDATE 的执行链路讲起，深入源码与磁盘结构，最后用”两阶段提交”串起整个故事。   一、先看全局：一条 UPDATE 的执行链路1UPDATE user SET age = 30 WHERE id = 1;  这条语句在 InnoDB 中的完整执行流程： 1234567891011121. 连接器：校验权限2. 分析器：词法/语法解析3. 优化器：选择索引，生成执行计划4. 执行器：调用 InnoDB 引擎接口   │   ├─ ① 从 Buffer Pool 读取 id=1 的页（若不在则从磁盘加载）   ├─ ② 在 undo l...</div></div></div></a><a class="pagination-related" href="/2026/06/13/mysql-index-transaction/" title="MySQL 索引与事务详解（面试跳槽篇）"><div class="cover" style="background: var(--default-bg-color)"></div><div class="info text-center"><div class="info-1"><div class="info-item-1"><i class="far fa-calendar-alt fa-fw"></i> 2026-06-13</div><div class="info-item-2">MySQL 索引与事务详解（面试跳槽篇）</div></div><div class="info-2"><div class="info-item-1">MySQL 索引与事务详解（面试跳槽篇） 本文涵盖了 MySQL 面试中最高频的索引、事务、锁、日志、主从架构等核心知识点，结合大量 SQL 示例和原理图解，帮你从容应对面试。   一、索引1.1 索引数据结构选型MySQL InnoDB 选择 B+Tree 作为索引的底层数据结构。为什么不是其他结构？    数据结构 特点 为什么不选    二叉查找树 每个节点最多两个子节点 极端情况下退化为链表，树高太大   红黑树 自平衡二叉树 数据量大时树高依然很高（百万数据树高约 20）   B-Tree 多路平衡查找树，每个节点存数据 查询不稳定，范围查询需中序遍历   B+Tree 非叶子节点只存索引，叶子节点存数据且双向链表连接 ✅ 查询稳定、范围查询高效、磁盘 I&#x2F;O 少   B+Tree 的核心优势：  查询稳定：所有数据都在叶子节点，查询任何数据都走相同 I&#x2F;O 次数 范围查询高效：叶子节点用双向链表连接，直接遍历即可 磁盘 I&#x2F;O 少：非叶子节点只存索引（不存数据），能容纳更多 key，树高更矮 排序友好：叶子节点天然有序  1.2 B+Tr...</div></div></div></a><a class="pagination-related" href="/2026/09/26/mysql-binlog-format-row-statement-mixed-deep-dive/" title="【MySQL 底层】binlog 三种格式深度解析：STATEMENT、ROW 与 MIXED 的选择、影响与复制实战"><div class="cover" style="background: var(--default-bg-color)"></div><div class="info text-center"><div class="info-1"><div class="info-item-1"><i class="far fa-calendar-alt fa-fw"></i> 2026-09-26</div><div class="info-item-2">【MySQL 底层】binlog 三种格式深度解析：STATEMENT、ROW 与 MIXED 的选择、影响与复制实战</div></div><div class="info-2"><div class="info-item-1">【MySQL 底层】binlog 三种格式深度解析：STATEMENT、ROW 与 MIXED 的选择、影响与复制实战面试官：binlog 有几种格式？你们生产用哪种？这题看似基础，但真正拉开差距的是后面三问：  为什么 STATEMENT 会主从不一致？ ROW 模式下为什么一个 UPDATE 能写出几十万行日志？ MIXED 到底”聪明”在哪里，又有什么坑？  先说结论：binlog_format 有三种取值——STATEMENT（记录 SQL 原文）、ROW（记录行变更的前后镜像）、MIXED（默认 STATEMENT，遇到不确定函数自动升级为 ROW）。MySQL 5.7.7 之后默认 ROW，业界生产环境基本统一到 ROW（配合 binlog_row_image 控制体积）。 一、binlog 在整个体系里的位置MySQL 里有两类”日志”，职责完全不同，面试经常被混在一起问：    日志 层次 内容 用途 写入方式    redo log InnoDB 引擎层 物理逻辑页修改 崩溃恢复、保证持久性 循环写   undo log InnoDB 引擎层 反向操作&#x2F...</div></div></div></a><a class="pagination-related" href="/2026/08/08/mysql-transaction-isolation-levels-deep-dive/" title="【MySQL 实战】事务隔离级别深度解析：脏读、不可重复读、幻读与 MVCC 快照读"><div class="cover" style="background: var(--default-bg-color)"></div><div class="info text-center"><div class="info-1"><div class="info-item-1"><i class="far fa-calendar-alt fa-fw"></i> 2026-08-08</div><div class="info-item-2">【MySQL 实战】事务隔离级别深度解析：脏读、不可重复读、幻读与 MVCC 快照读</div></div><div class="info-2"><div class="info-item-1">【MySQL 实战】事务隔离级别深度解析：脏读、不可重复读、幻读与 MVCC 快照读面试官：MySQL 默认隔离级别是什么？为什么它能解决幻读？“MySQL 默认是 RR（可重复读）”——这句话几乎人人会背，但接下来的追问能刷掉 80% 的人：  脏读、不可重复读、幻读到底怎么演示？ READ COMMITTED 和 REPEATABLE READ 在 MVCC 下有什么区别？ MySQL 的 RR 为什么能解决幻读，而教科书说 RR 不能？ 什么时候应该把隔离级别改成 RC？  本文用 SQL 实验 + 原理分析，一次讲透。   一、三大并发问题：先建立直觉假设有一张表：user(id, name, balance)，初始数据 id=1, balance=100。 1.1 脏读（Dirty Read）：读到未提交的数据123事务 A：UPDATE user SET balance=200 WHERE id=1;   -- 未提交事务 B：SELECT balance FROM user WHERE id=1;      -- 读到 200 ❌事务 A：ROLLBACK;    ...</div></div></div></a><a class="pagination-related" href="/2026/12/19/mysql-innodb-log-buffer-writer-threads-concurrency-deep-dive/" title="【MySQL 底层】redo log buffer 并发写入深度解析：环形缓冲、无锁登记与 innodb_log_writer_threads"><div class="cover" style="background: var(--default-bg-color)"></div><div class="info text-center"><div class="info-1"><div class="info-item-1"><i class="far fa-calendar-alt fa-fw"></i> 2026-12-19</div><div class="info-item-2">【MySQL 底层】redo log buffer 并发写入深度解析：环形缓冲、无锁登记与 innodb_log_writer_threads</div></div><div class="info-2"><div class="info-item-1">【MySQL 底层】redo log buffer 并发写入深度解析面试官：log buffer 默认才 64MB，几千个并发事务同时写，为什么不是瓶颈？很多人对 redo log 的印象停留在三句话：WAL、顺序写、提交时 fsync。再往下问一层就卡住了：  redo 是先写内存里的 log buffer，再落到磁盘上的 redo 文件。那多个事务同时写 log buffer，要不要加锁？ 如果 log buffer 满了，事务会怎么样？等待的指标叫什么？ innodb_log_writer_threads 是干什么的？为什么官方说高并发开着好、低并发关了反而好？ innodb_log_buffer_size 调大，提交是不是就快了？  这四个问题串起来，就是 InnoDB redo 写入路径的核心。先说结论：log buffer 解决的是”攒”的问题，不解决”刷”的问题。提交延迟的大头通常是 fsync 和 checkpoint 推进，而不是把日志拷进内存。把这两件事混在一起，参数就会调反。  边界说明：redo 文件的磁盘布局、32 个文件、innodb_redo_log...</div></div></div></a></div></div></div><div class="aside-content" id="aside-content"><div class="card-widget card-info text-center"><div class="avatar-img"><img src="/img/butterfly-icon.png" onerror="this.onerror=null;this.src='/img/friend_404.gif'" alt="avatar"/></div><div class="author-info-name">东哥</div><div class="author-info-description">Java、SpringBoot、后端技术分享</div><div class="site-data"><a href="/archives/"><div class="headline">文章</div><div class="length-num">1102</div></a><a href="/tags/"><div class="headline">标签</div><div class="length-num">1177</div></a><a href="/categories/"><div class="headline">分类</div><div class="length-num">264</div></a></div><a id="card-info-btn" target="_blank" rel="noopener" href="https://github.com/jiweidong"><i class="fab fa-github"></i><span>关注我</span></a><div class="card-info-social-icons"><a class="social-icon" href="https://github.com/jiweidong" target="_blank" title="GitHub"><i class="fab fa-github" style="color: #24292e;"></i></a></div></div><div class="card-widget card-announcement"><div class="item-headline"><i class="fas fa-bullhorn fa-shake"></i><span>公告</span></div><div class="announcement_content">欢迎来到我的博客！分享技术和生活。</div></div><div class="sticky_layout"><div class="card-widget" id="card-toc"><div class="item-headline"><i class="fas fa-stream"></i><span>目录</span><span class="toc-percentage"></span></div><div class="toc-content"><ol class="toc"><li class="toc-item toc-level-1"><a class="toc-link" href="#%E3%80%90MySQL-%E5%BA%95%E5%B1%82%E3%80%91binlog-%E4%BA%8B%E5%8A%A1%E7%BC%93%E5%AD%98%E6%B7%B1%E5%BA%A6%E8%A7%A3%E6%9E%90"><span class="toc-number">1.</span> <span class="toc-text">【MySQL 底层】binlog 事务缓存深度解析</span></a><ol class="toc-child"><li class="toc-item toc-level-2"><a class="toc-link" href="#%E9%9D%A2%E8%AF%95%E5%AE%98%EF%BC%9A%E4%B8%80%E4%B8%AA%E4%BA%8B%E5%8A%A1%E7%9A%84-binlog-%E6%98%AF%E6%80%8E%E4%B9%88%E8%BF%9B%E5%88%B0-binlog-%E6%96%87%E4%BB%B6%E9%87%8C%E7%9A%84%EF%BC%9F%E6%98%AF%E8%BE%B9%E6%89%A7%E8%A1%8C%E8%BE%B9%E5%86%99%E5%90%97%EF%BC%9F"><span class="toc-number">1.1.</span> <span class="toc-text">面试官：一个事务的 binlog 是怎么进到 binlog 文件里的？是边执行边写吗？</span></a></li><li class="toc-item toc-level-2"><a class="toc-link" href="#%E4%B8%80%E3%80%81binlog-%E5%86%99%E5%85%A5%E8%B7%AF%E5%BE%84%EF%BC%9Acache-%E6%98%AF%E5%BF%85%E7%BB%8F%E7%9A%84%E4%B8%80%E7%AB%99"><span class="toc-number">1.2.</span> <span class="toc-text">一、binlog 写入路径：cache 是必经的一站</span></a></li><li class="toc-item toc-level-2"><a class="toc-link" href="#%E4%BA%8C%E3%80%81%E4%B8%A4%E4%B8%AA-cache%EF%BC%9Atransaction-cache-%E4%B8%8E-statement-cache"><span class="toc-number">1.3.</span> <span class="toc-text">二、两个 cache：transaction cache 与 statement cache</span></a></li><li class="toc-item toc-level-2"><a class="toc-link" href="#%E4%B8%89%E3%80%81%E6%BA%A2%E5%87%BA%EF%BC%9A%E5%86%85%E5%AD%98%E8%A3%85%E4%B8%8D%E4%B8%8B%E5%B0%B1%E8%90%BD%E4%B8%B4%E6%97%B6%E6%96%87%E4%BB%B6"><span class="toc-number">1.4.</span> <span class="toc-text">三、溢出：内存装不下就落临时文件</span></a></li><li class="toc-item toc-level-2"><a class="toc-link" href="#%E5%9B%9B%E3%80%81%E4%B8%BA%E4%BB%80%E4%B9%88%E4%B8%8D%E8%83%BD%E7%9B%B4%E6%8E%A5%E6%8A%8A-binlog-cache-size-%E8%B0%83%E5%88%B0-1G"><span class="toc-number">1.5.</span> <span class="toc-text">四、为什么不能直接把 binlog_cache_size 调到 1G</span></a></li><li class="toc-item toc-level-2"><a class="toc-link" href="#%E4%BA%94%E3%80%81max-binlog-cache-size%EF%BC%9A%E9%82%A3%E4%B8%AA%E2%80%9D%E7%9C%8B%E8%B5%B7%E6%9D%A5%E6%B2%A1%E7%94%A8%E2%80%9D%E7%9A%84%E5%AE%89%E5%85%A8%E9%98%80"><span class="toc-number">1.6.</span> <span class="toc-text">五、max_binlog_cache_size：那个”看起来没用”的安全阀</span></a></li><li class="toc-item toc-level-2"><a class="toc-link" href="#%E5%85%AD%E3%80%81%E5%87%A0%E4%B8%AA%E5%AE%B9%E6%98%93%E8%B8%A9%E7%9A%84%E5%9D%91"><span class="toc-number">1.7.</span> <span class="toc-text">六、几个容易踩的坑</span></a><ol class="toc-child"><li class="toc-item toc-level-3"><a class="toc-link" href="#%E5%9D%91-1%EF%BC%9Atmpdir-%E5%92%8C%E6%95%B0%E6%8D%AE%E7%9B%AE%E5%BD%95%E5%9C%A8%E5%90%8C%E4%B8%80%E4%B8%AA%E7%9B%98"><span class="toc-number">1.7.1.</span> <span class="toc-text">坑 1：tmpdir 和数据目录在同一个盘</span></a></li><li class="toc-item toc-level-3"><a class="toc-link" href="#%E5%9D%91-2%EF%BC%9A%E6%8A%8A-binlog-%E4%BA%8B%E5%8A%A1%E5%8E%8B%E7%BC%A9%E5%BD%93%E6%88%90%E2%80%9D%E8%83%BD%E7%9C%81-cache%E2%80%9D"><span class="toc-number">1.7.2.</span> <span class="toc-text">坑 2：把 binlog 事务压缩当成”能省 cache”</span></a></li><li class="toc-item toc-level-3"><a class="toc-link" href="#%E5%9D%91-3%EF%BC%9A%E4%BB%8E%E5%BA%93%E5%B9%B6%E8%A1%8C%E5%9B%9E%E6%94%BE%E4%BC%9A%E6%94%BE%E5%A4%A7%E7%BC%93%E5%AD%98%E5%86%85%E5%AD%98"><span class="toc-number">1.7.3.</span> <span class="toc-text">坑 3：从库并行回放会放大缓存内存</span></a></li><li class="toc-item toc-level-3"><a class="toc-link" href="#%E5%9D%91-4%EF%BC%9A%E4%BB%A5%E4%B8%BA-binlog-row-image-MINIMAL-%E8%83%BD%E5%BD%BB%E5%BA%95%E8%A7%A3%E5%86%B3"><span class="toc-number">1.7.4.</span> <span class="toc-text">坑 4：以为 binlog_row_image&#x3D;MINIMAL 能彻底解决</span></a></li></ol></li><li class="toc-item toc-level-2"><a class="toc-link" href="#%E4%B8%83%E3%80%81Java-%E4%BE%A7%EF%BC%9A%E6%8A%8A%E6%BA%A2%E5%87%BA%E7%8E%87%E5%81%9A%E6%88%90%E5%8F%AF%E5%91%8A%E8%AD%A6%E7%9A%84%E6%8C%87%E6%A0%87"><span class="toc-number">1.8.</span> <span class="toc-text">七、Java 侧：把溢出率做成可告警的指标</span></a><ol class="toc-child"><li class="toc-item toc-level-3"><a class="toc-link" href="#%E4%BB%A3%E7%A0%81%E4%BE%A7%E9%98%B2%E5%A4%A7%E4%BA%8B%E5%8A%A1%E7%9A%84%E4%B8%89%E4%B8%AA%E5%8A%A8%E4%BD%9C"><span class="toc-number">1.8.1.</span> <span class="toc-text">代码侧防大事务的三个动作</span></a></li></ol></li><li class="toc-item toc-level-2"><a class="toc-link" href="#%E5%85%AB%E3%80%81%E9%9D%A2%E8%AF%95%E8%BF%BD%E9%97%AE%E4%BA%94%E8%BF%9E"><span class="toc-number">1.9.</span> <span class="toc-text">八、面试追问五连</span></a></li><li class="toc-item toc-level-2"><a class="toc-link" href="#%E4%B9%9D%E3%80%81%E4%B8%80%E9%A1%B5%E9%80%9F%E6%9F%A5"><span class="toc-number">1.10.</span> <span class="toc-text">九、一页速查</span></a></li></ol></li></ol></div></div><div class="card-widget card-recent-post"><div class="item-headline"><i class="fas fa-history"></i><span>最新文章</span></div><div class="aside-list"><div class="aside-list-item no-cover"><div class="content"><a class="title" href="/2026/12/20/ai-engineer-mock-interview-four-rounds-deep-dive/" title="【AI 转型】AI 应用开发岗模拟面试实录：60 分钟四轮追问、评分表与十个失分点">【AI 转型】AI 应用开发岗模拟面试实录：60 分钟四轮追问、评分表与十个失分点</a><time datetime="2026-12-20T00:00:00.000Z" title="发表于 2026-12-20 08:00:00">2026-12-20</time></div></div><div class="aside-list-item no-cover"><div class="content"><a class="title" href="/2026/12/20/java-cross-lingual-rag-multilingual-embedding-deep-practice/" title="【Java AI】跨语言 RAG 深度实战：中文提问检索英文文档的四种方案、RRF 融合与 Java 落地">【Java AI】跨语言 RAG 深度实战：中文提问检索英文文档的四种方案、RRF 融合与 Java 落地</a><time datetime="2026-12-20T00:00:00.000Z" title="发表于 2026-12-20 08:00:00">2026-12-20</time></div></div><div class="aside-list-item no-cover"><div class="content"><a class="title" href="/2026/12/20/jvm-classvalue-per-class-cache-deep-dive/" title="【JVM 底层】ClassValue 深度解析：每类缓存的正确姿势、类卸载边界与并发陷阱">【JVM 底层】ClassValue 深度解析：每类缓存的正确姿势、类卸载边界与并发陷阱</a><time datetime="2026-12-20T00:00:00.000Z" title="发表于 2026-12-20 08:00:00">2026-12-20</time></div></div><div class="aside-list-item no-cover"><div class="content"><a class="title" href="/2026/12/20/linux-ksm-memory-dedup-java-deep-dive/" title="【性能调优】Linux KSM 内存去重深度解析：MADV_MERGEABLE、页合并路径与 Java 场景的真实边界">【性能调优】Linux KSM 内存去重深度解析：MADV_MERGEABLE、页合并路径与 Java 场景的真实边界</a><time datetime="2026-12-20T00:00:00.000Z" title="发表于 2026-12-20 08:00:00">2026-12-20</time></div></div><div class="aside-list-item no-cover"><div class="content"><a class="title" href="/2026/12/20/mysql-binlog-cache-transaction-cache-deep-dive/" title="【MySQL 底层】binlog 事务缓存深度解析：binlog_cache_size、临时文件落盘与 binlog_cache_disk_use 治理">【MySQL 底层】binlog 事务缓存深度解析：binlog_cache_size、临时文件落盘与 binlog_cache_disk_use 治理</a><time datetime="2026-12-20T00:00:00.000Z" title="发表于 2026-12-20 08:00:00">2026-12-20</time></div></div></div></div></div></div></main><footer id="footer"><div class="footer-other"><div class="footer-copyright"><span class="copyright">&copy;&nbsp;2025 - 2026 By 东哥</span></div><div class="footer_custom_text"><div style="line-height: 1.8;">
+  <span>❤️ 分享Java、SpringBoot、后端技术</span><br>
+  <span><a href="https://github.com/jiweidong/" target="_blank" rel="noopener">京ICP备2026000001号</a></span><br>
+  <span><a href="https://github.com/jiweidong" target="_blank" rel="noopener">GitHub</a> | 
+  <a href="/sitemap.xml" target="_blank">站点地图</a></span>
+</div>
+</div></div></footer></div><div id="rightside"><div id="rightside-config-hide"><button id="readmode" type="button" title="阅读模式"><i class="fas fa-book-open"></i></button><button id="darkmode" type="button" title="日间和夜间模式切换"><i class="fas fa-adjust"></i></button><button id="hide-aside-btn" type="button" title="单栏和双栏切换"><i class="fas fa-arrows-alt-h"></i></button></div><div id="rightside-config-show"><button id="rightside-config" type="button" title="设置"><i class="fas fa-cog fa-spin"></i></button><button class="close" id="mobile-toc-button" type="button" title="目录"><i class="fas fa-list-ul"></i></button><button id="go-up" type="button" title="回到顶部"><span class="scroll-percent"></span><i class="fas fa-arrow-up"></i></button></div></div><div><script src="/js/utils.js?v=5.6.1"></script><script src="/js/main.js?v=5.6.1"></script><div class="js-pjax"></div><script async data-pjax src="//busuanzi.ibruce.info/busuanzi/2.3/busuanzi.pure.mini.js"></script></div></body></html>

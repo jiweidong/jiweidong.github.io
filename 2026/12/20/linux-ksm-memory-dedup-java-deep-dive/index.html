@@ -1,0 +1,435 @@
+<!DOCTYPE html><html lang="zh-CN" data-theme="light"><head><meta charset="UTF-8"><meta http-equiv="X-UA-Compatible" content="IE=edge"><meta name="viewport" content="width=device-width, initial-scale=1.0,viewport-fit=cover"><title>【性能调优】Linux KSM 内存去重深度解析：MADV_MERGEABLE、页合并路径与 Java 场景的真实边界 | 东哥的技术博客</title><meta name="author" content="东哥"><meta name="copyright" content="东哥"><meta name="format-detection" content="telephone=no"><meta name="theme-color" content="#ffffff"><meta name="description" content="【性能调优】Linux KSM 内存去重深度解析面试官：容器内存超卖了 2 倍，有人说开 KSM 就能把内存省出来，你怎么看？先给结论：KSM 能省内存，但在”跑 Java 容器”这个场景里，它大概率省不到你想要的那部分内存——因为 KSM 只扫描被 madvise(MADV_MERGEABLE) 显式标记过的匿名私有 VMA，而 JVM 的堆从来没有做过这个标记。 这个结论需要把 KSM 的实现">
+<meta property="og:type" content="article">
+<meta property="og:title" content="【性能调优】Linux KSM 内存去重深度解析：MADV_MERGEABLE、页合并路径与 Java 场景的真实边界">
+<meta property="og:url" content="https://jiweidong.github.io/2026/12/20/linux-ksm-memory-dedup-java-deep-dive/index.html">
+<meta property="og:site_name" content="东哥的技术博客">
+<meta property="og:description" content="【性能调优】Linux KSM 内存去重深度解析面试官：容器内存超卖了 2 倍，有人说开 KSM 就能把内存省出来，你怎么看？先给结论：KSM 能省内存，但在”跑 Java 容器”这个场景里，它大概率省不到你想要的那部分内存——因为 KSM 只扫描被 madvise(MADV_MERGEABLE) 显式标记过的匿名私有 VMA，而 JVM 的堆从来没有做过这个标记。 这个结论需要把 KSM 的实现">
+<meta property="og:locale" content="zh_CN">
+<meta property="og:image" content="https://jiweidong.github.io/img/butterfly-icon.png">
+<meta property="article:published_time" content="2026-12-20T00:00:00.000Z">
+<meta property="article:modified_time" content="2026-12-20T00:04:00.508Z">
+<meta property="article:author" content="东哥">
+<meta property="article:tag" content="JVM">
+<meta property="article:tag" content="KSM">
+<meta property="article:tag" content="Linux">
+<meta property="article:tag" content="内存">
+<meta property="article:tag" content="性能优化">
+<meta property="article:tag" content="面试">
+<meta name="twitter:card" content="summary">
+<meta name="twitter:image" content="https://jiweidong.github.io/img/butterfly-icon.png"><script type="application/ld+json">{
+  "@context": "https://schema.org",
+  "@type": "BlogPosting",
+  "headline": "【性能调优】Linux KSM 内存去重深度解析：MADV_MERGEABLE、页合并路径与 Java 场景的真实边界",
+  "url": "https://jiweidong.github.io/2026/12/20/linux-ksm-memory-dedup-java-deep-dive/",
+  "image": "https://jiweidong.github.io/img/butterfly-icon.png",
+  "datePublished": "2026-12-20T00:00:00.000Z",
+  "dateModified": "2026-12-20T00:04:00.508Z",
+  "author": [
+    {
+      "@type": "Person",
+      "name": "东哥",
+      "url": "https://jiweidong.github.io"
+    }
+  ]
+}</script><link rel="shortcut icon" href="/img/favicon.png"><link rel="canonical" href="https://jiweidong.github.io/2026/12/20/linux-ksm-memory-dedup-java-deep-dive/index.html"><link rel="preconnect" href="//cdn.jsdelivr.net"/><link rel="preconnect" href="//busuanzi.ibruce.info"/><link rel="stylesheet" href="/css/index.css?v=5.6.1"><link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/@fortawesome/fontawesome-free@7.3.1/css/all.min.css"><script>
+    (() => {
+      
+    const saveToLocal = {
+      set: (key, value, ttl) => {
+        const data = { value }
+
+        if (ttl != null) {
+          data.expiry = Date.now() + ttl * 86400000
+        }
+
+        localStorage.setItem(key, JSON.stringify(data))
+      },
+      get: key => {
+        const itemStr = localStorage.getItem(key)
+        if (!itemStr) return
+
+        try {
+          const data = JSON.parse(itemStr)
+
+          if (data.expiry && Date.now() > data.expiry) {
+            localStorage.removeItem(key)
+            return
+          }
+
+          return data.value
+        } catch {
+          localStorage.removeItem(key)
+        }
+      }
+    }
+
+    const scriptCache = new Map()
+    const cssCache = new Map()
+    window.btf = {
+      saveToLocal,
+      getScript: (url, attr = {}) => {
+        if (scriptCache.has(url)) {
+          return scriptCache.get(url)
+        }
+
+        const promise = new Promise((resolve, reject) => {
+          const script = document.createElement('script')
+
+          script.src = url
+          script.async = true
+
+          for (const key in attr) {
+            script.setAttribute(key, attr[key])
+          }
+
+          script.onload = resolve
+          script.onerror = reject
+
+          document.head.appendChild(script)
+        })
+
+        scriptCache.set(url, promise)
+
+        return promise
+      },
+      getCSS: (url, id) => {
+        if (cssCache.has(url)) {
+          return cssCache.get(url)
+        }
+
+        const promise = new Promise((resolve, reject) => {
+          const link = document.createElement('link')
+
+          link.rel = 'stylesheet'
+          link.href = url
+
+          if (id) {
+            link.id = id
+          }
+
+          link.onload = resolve
+          link.onerror = reject
+
+          document.head.appendChild(link)
+        })
+
+        cssCache.set(url, promise)
+
+        return promise
+      },
+      addGlobalFn: (key, fn, name = false, parent = window) => {
+        if (!false && key.startsWith('pjax')) return
+        const globalFn = parent.globalFn || {}
+        globalFn[key] = globalFn[key] || {}
+        globalFn[key][name || Object.keys(globalFn[key]).length] = fn
+        parent.globalFn = globalFn
+      }
+    }
+  
+      
+      const metaThemeColor = document.querySelector('meta[name="theme-color"]')
+      const activateDarkMode = () => {
+        document.documentElement.dataset.theme = 'dark'
+        if (metaThemeColor !== null) {
+          metaThemeColor.setAttribute('content', '#0d0d0d')
+        }
+      }
+      const activateLightMode = () => {
+        document.documentElement.dataset.theme = 'light'
+        if (metaThemeColor !== null) {
+          metaThemeColor.setAttribute('content', '#ffffff')
+        }
+      }
+
+      btf.activateDarkMode = activateDarkMode
+      btf.activateLightMode = activateLightMode
+
+      const theme = saveToLocal.get('theme')
+    
+          theme === 'dark' ? activateDarkMode() : theme === 'light' ? activateLightMode() : null
+        
+      
+      const asideStatus = saveToLocal.get('aside-status')
+      if (asideStatus !== undefined) {
+        document.documentElement.classList.toggle('hide-aside', asideStatus === 'hide')
+      }
+    
+      
+    const detectApple = () => {
+      if (/iPad|iPhone|iPod|Macintosh/.test(navigator.userAgent)) {
+        document.documentElement.classList.add('apple')
+      }
+    }
+    detectApple()
+  
+    })()
+  </script><script>const GLOBAL_CONFIG = {
+  root: '/',
+  algolia: undefined,
+  localSearch: undefined,
+  translate: undefined,
+  highlight: {"plugin":"highlight.js","highlightCopy":true,"highlightLang":true,"highlightHeightLimit":false,"highlightFullpage":false,"highlightMacStyle":false},
+  copy: {
+    success: '复制成功',
+    error: '复制失败',
+    noSupport: '浏览器不支持'
+  },
+  relativeDate: {
+    homepage: false,
+    post: false
+  },
+  runtime: '',
+  dateSuffix: {
+    just: '刚刚',
+    min: '分钟前',
+    hour: '小时前',
+    day: '天前',
+    month: '个月前'
+  },
+  copyright: undefined,
+  lightbox: 'null',
+  Snackbar: undefined,
+  infinitegrid: {
+    js: 'https://cdn.jsdelivr.net/npm/@egjs/infinitegrid@4.13.0/dist/infinitegrid.min.js',
+    buttonText: '加载更多'
+  },
+  isPhotoFigcaption: false,
+  islazyloadPlugin: false,
+  isAnchor: false,
+  percent: {
+    toc: true,
+    rightside: false,
+  },
+  autoDarkmode: false
+}</script><script id="config-diff">var GLOBAL_CONFIG_SITE = {
+  title: '【性能调优】Linux KSM 内存去重深度解析：MADV_MERGEABLE、页合并路径与 Java 场景的真实边界',
+  isHighlightShrink: false,
+  isToc: true,
+  pageType: 'post'
+}</script><link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/font-awesome/6.0.0-beta3/css/all.min.css"><meta name="generator" content="Hexo 8.1.2"></head><body><div id="sidebar"><div id="menu-mask"></div><div id="sidebar-menus"><div class="avatar-img text-center"><img src="/img/butterfly-icon.png" onerror="this.onerror=null;this.src='/img/friend_404.gif'" alt="avatar"/></div><div class="site-data text-center"><a href="/archives/"><div class="headline">文章</div><div class="length-num">1102</div></a><a href="/tags/"><div class="headline">标签</div><div class="length-num">1177</div></a><a href="/categories/"><div class="headline">分类</div><div class="length-num">264</div></a></div><div class="menus_items"><div class="menus_item"><a class="site-page" href="/"><i class="fa-fw fas fa-home"></i><span> 首页</span></a></div><div class="menus_item"><a class="site-page" href="/archives/"><i class="fa-fw fas fa-archive"></i><span> 归档</span></a></div><div class="menus_item"><a class="site-page" href="/categories/"><i class="fa-fw fas fa-folder-open"></i><span> 分类</span></a></div><div class="menus_item"><a class="site-page" href="/tags/"><i class="fa-fw fas fa-tags"></i><span> 标签</span></a></div><div class="menus_item"><a class="site-page" href="/about/"><i class="fa-fw fas fa-heart"></i><span> 关于</span></a></div></div></div></div><div class="post" id="body-wrap"><header class="post-bg" id="page-header"><nav id="nav"><span id="blog-info"><a class="nav-site-title" href="/"><span class="site-name">东哥的技术博客</span></a><a class="nav-page-title" href="/"><span class="site-name">【性能调优】Linux KSM 内存去重深度解析：MADV_MERGEABLE、页合并路径与 Java 场景的真实边界</span><span class="site-name"><i class="fa-solid fa-circle-arrow-left"></i><span>  返回首页</span></span></a></span><div id="menus"><div class="menus_items"><div class="menus_item"><a class="site-page" href="/"><i class="fa-fw fas fa-home"></i><span> 首页</span></a></div><div class="menus_item"><a class="site-page" href="/archives/"><i class="fa-fw fas fa-archive"></i><span> 归档</span></a></div><div class="menus_item"><a class="site-page" href="/categories/"><i class="fa-fw fas fa-folder-open"></i><span> 分类</span></a></div><div class="menus_item"><a class="site-page" href="/tags/"><i class="fa-fw fas fa-tags"></i><span> 标签</span></a></div><div class="menus_item"><a class="site-page" href="/about/"><i class="fa-fw fas fa-heart"></i><span> 关于</span></a></div></div><div id="toggle-menu"><span class="site-page"><i class="fas fa-bars fa-fw"></i></span></div></div></nav><div id="post-info"><h1 class="post-title">【性能调优】Linux KSM 内存去重深度解析：MADV_MERGEABLE、页合并路径与 Java 场景的真实边界</h1><div id="post-meta"><div class="meta-firstline"><span class="post-meta-date"><i class="far fa-calendar-alt fa-fw post-meta-icon"></i><span class="post-meta-label">发表于</span><time class="post-meta-date-created" datetime="2026-12-20T00:00:00.000Z" title="发表于 2026-12-20 08:00:00">2026-12-20</time><span class="post-meta-separator">|</span><i class="fas fa-history fa-fw post-meta-icon"></i><span class="post-meta-label">更新于</span><time class="post-meta-date-updated" datetime="2026-12-20T00:04:00.508Z" title="更新于 2026-12-20 08:04:00">2026-12-20</time></span><span class="post-meta-categories"><span class="post-meta-separator">|</span><i class="fas fa-inbox fa-fw post-meta-icon"></i><a class="post-meta-categories" href="/categories/%E6%80%A7%E8%83%BD%E8%B0%83%E4%BC%98/">性能调优</a></span></div><div class="meta-secondline"><span class="post-meta-separator">|</span><span class="post-meta-pv-cv" id="" data-flag-title=""><i class="far fa-eye fa-fw post-meta-icon"></i><span class="post-meta-label">浏览量:</span><span id="busuanzi_value_page_pv"><i class="fa-solid fa-spinner fa-spin"></i></span></span></div></div></div></header><main class="layout" id="content-inner"><div id="post"><article class="container post-content" id="article-container"><h1 id="【性能调优】Linux-KSM-内存去重深度解析"><a href="#【性能调优】Linux-KSM-内存去重深度解析" class="headerlink" title="【性能调优】Linux KSM 内存去重深度解析"></a>【性能调优】Linux KSM 内存去重深度解析</h1><h2 id="面试官：容器内存超卖了-2-倍，有人说开-KSM-就能把内存省出来，你怎么看？"><a href="#面试官：容器内存超卖了-2-倍，有人说开-KSM-就能把内存省出来，你怎么看？" class="headerlink" title="面试官：容器内存超卖了 2 倍，有人说开 KSM 就能把内存省出来，你怎么看？"></a>面试官：容器内存超卖了 2 倍，有人说开 KSM 就能把内存省出来，你怎么看？</h2><p>先给结论：<strong>KSM 能省内存，但在”跑 Java 容器”这个场景里，它大概率省不到你想要的那部分内存</strong>——因为 KSM 只扫描被 <code>madvise(MADV_MERGEABLE)</code> 显式标记过的匿名私有 VMA，而 JVM 的堆从来没有做过这个标记。</p>
+<p>这个结论需要把 KSM 的实现路径走一遍才能说清楚。这篇就干这件事：机制、参数、收益公式、成本模型，以及 Java 场景的三个边界。</p>
+<hr>
+<h2 id="一、KSM-是什么：一个用-CPU-换内存的老内核线程"><a href="#一、KSM-是什么：一个用-CPU-换内存的老内核线程" class="headerlink" title="一、KSM 是什么：一个用 CPU 换内存的老内核线程"></a>一、KSM 是什么：一个用 CPU 换内存的老内核线程</h2><p>KSM（Kernel Samepage Merging）2009 年进入 Linux（2.6.32）。它做的事情非常朴素：</p>
+<blockquote>
+<p>周期性扫描被标记为”可合并”的匿名私有页，<strong>发现内容完全相同的两页，就把它们合并成一份物理页，所有映射都指向这一份</strong>；之后任何一方写入时，触发正常的写时复制（COW），各自恢复独立。</p>
+</blockquote>
+<p>这就是”去重”。理论上，10 个完全同构的 1GB 进程能省掉 9GB。</p>
+<p>代价同样朴素：要<strong>扫描</strong>、要<strong>算校验和</strong>、要<strong>建索引</strong>、要<strong>COW</strong>。全部由内核线程 <code>ksmd</code> 用 CPU 时间付账。</p>
+<figure class="highlight plaintext"><table><tr><td class="gutter"><pre><span class="line">1</span><br><span class="line">2</span><br><span class="line">3</span><br><span class="line">4</span><br><span class="line">5</span><br><span class="line">6</span><br></pre></td><td class="code"><pre><span class="line">进程A 虚拟页 ──┐</span><br><span class="line">               ├──▶ [ 同一份物理页 ]  ← 只读共享</span><br><span class="line">进程B 虚拟页 ──┘</span><br><span class="line">               │  任何一方写入</span><br><span class="line">               ▼</span><br><span class="line">        COW 分配新页，各自独立</span><br></pre></td></tr></table></figure>
+
+<hr>
+<h2 id="二、合并路径：两棵树与两次确认"><a href="#二、合并路径：两棵树与两次确认" class="headerlink" title="二、合并路径：两棵树与两次确认"></a>二、合并路径：两棵树与两次确认</h2><p>KSM 一个扫描周期大概是这样：</p>
+<figure class="highlight plaintext"><table><tr><td class="gutter"><pre><span class="line">1</span><br><span class="line">2</span><br><span class="line">3</span><br><span class="line">4</span><br><span class="line">5</span><br><span class="line">6</span><br><span class="line">7</span><br><span class="line">8</span><br><span class="line">9</span><br><span class="line">10</span><br><span class="line">11</span><br><span class="line">12</span><br><span class="line">13</span><br></pre></td><td class="code"><pre><span class="line">ksmd 扫描（pages_to_scan / 周期）</span><br><span class="line">   │</span><br><span class="line">   ├─ 只看 VMA 带 VM_MERGEABLE 的匿名私有页</span><br><span class="line">   │</span><br><span class="line">   ├─ 计算页内容的 checksum</span><br><span class="line">   │</span><br><span class="line">   ├─ 在 unstable tree（按内容组织的红黑树）里查</span><br><span class="line">   │      ├─ 没找到 → 插入 unstable tree，等待下一轮</span><br><span class="line">   │      └─ 找到 → 内容比较一致 → 确认合并</span><br><span class="line">   │</span><br><span class="line">   ├─ promote 到 stable tree（哈希表 + rmap_item 反向映射）</span><br><span class="line">   │</span><br><span class="line">   └─ 建立映射：多个虚拟页 → 同一个物理页（引用计数 +1）</span><br></pre></td></tr></table></figure>
+
+<p>两个关键细节：</p>
+<ol>
+<li><strong>两次确认</strong>。第一轮扫描命中后，先放进 unstable tree，<strong>要等到下一轮扫描仍命中且 checksum 一致</strong>，才真正合并。这是为了避免把”瞬时相同”（比如刚初始化完的缓冲区）误合并，从而引发频繁 COW。</li>
+<li><strong>rmap_item 反向映射</strong>。每个被合并的虚拟页都有一条 rmap 记录，指向 stable node。物理页要回收、要 COW、要 unmerge 时，内核靠它找到所有映射者。</li>
+</ol>
+<p>所以 KSM 的「省内存」不是白来的：它把内存压力转化成了<strong>持续的 CPU 扫描成本</strong>和<strong>写入时的 COW 成本</strong>。</p>
+<hr>
+<h2 id="三、sysfs-参数速查"><a href="#三、sysfs-参数速查" class="headerlink" title="三、sysfs 参数速查"></a>三、sysfs 参数速查</h2><figure class="highlight bash"><table><tr><td class="gutter"><pre><span class="line">1</span><br><span class="line">2</span><br><span class="line">3</span><br><span class="line">4</span><br></pre></td><td class="code"><pre><span class="line"><span class="built_in">ls</span> /sys/kernel/mm/ksm/</span><br><span class="line"><span class="comment"># run  pages_to_scan  sleep_millisecs  pages_shared  pages_sharing</span></span><br><span class="line"><span class="comment"># pages_unshared  pages_volatile  full_scans  merge_across_nodes</span></span><br><span class="line"><span class="comment"># max_page_sharing  use_zero_pages  stable_node_chains  stable_node_dups</span></span><br></pre></td></tr></table></figure>
+
+<table>
+<thead>
+<tr>
+<th>参数</th>
+<th>默认</th>
+<th>含义</th>
+</tr>
+</thead>
+<tbody><tr>
+<td><code>run</code></td>
+<td>0</td>
+<td>0&#x3D;停止，1&#x3D;运行，<strong>2&#x3D;停止并解除所有已合并的页（unmerge）</strong></td>
+</tr>
+<tr>
+<td><code>pages_to_scan</code></td>
+<td>100</td>
+<td>每个扫描周期最多扫描多少页</td>
+</tr>
+<tr>
+<td><code>sleep_millisecs</code></td>
+<td>20</td>
+<td>两个扫描周期之间休眠多久</td>
+</tr>
+<tr>
+<td><code>pages_shared</code></td>
+<td>只读</td>
+<td>stable tree 中<strong>实际保留的物理页数</strong>（去重后的”副本数”）</td>
+</tr>
+<tr>
+<td><code>pages_sharing</code></td>
+<td>只读</td>
+<td>有多少虚拟页<strong>映射到这些共享页</strong></td>
+</tr>
+<tr>
+<td><code>pages_unshared</code></td>
+<td>只读</td>
+<td>当前在 unstable tree 里等待确认的页数</td>
+</tr>
+<tr>
+<td><code>pages_volatile</code></td>
+<td>只读</td>
+<td>内容变化太快、无法稳定合并的页数</td>
+</tr>
+<tr>
+<td><code>full_scans</code></td>
+<td>只读</td>
+<td>完整扫描过多少轮</td>
+</tr>
+<tr>
+<td><code>merge_across_nodes</code></td>
+<td>1</td>
+<td>是否跨 NUMA node 合并</td>
+</tr>
+<tr>
+<td><code>max_page_sharing</code></td>
+<td>256</td>
+<td>单个物理页最多允许被多少映射共享（防 rmap 链过长）</td>
+</tr>
+<tr>
+<td><code>use_zero_pages</code></td>
+<td>0</td>
+<td>是否把全零页合并到内核共享零页</td>
+</tr>
+</tbody></table>
+<h3 id="收益怎么算"><a href="#收益怎么算" class="headerlink" title="收益怎么算"></a>收益怎么算</h3><figure class="highlight plaintext"><table><tr><td class="gutter"><pre><span class="line">1</span><br></pre></td><td class="code"><pre><span class="line">节省的物理内存 ≈ (pages_sharing - pages_shared) × PAGE_SIZE</span><br></pre></td></tr></table></figure>
+
+<p><code>pages_sharing</code> 统计的是”共享引用数”，<code>pages_shared</code> 是”被共享的物理页数”，差值就是省下来的页数。注意这个差值在<strong>多轮扫描后</strong>才有意义，刚开启时 <code>pages_sharing</code> 和 <code>pages_shared</code> 都是 0。</p>
+<h3 id="扫描吞吐怎么算"><a href="#扫描吞吐怎么算" class="headerlink" title="扫描吞吐怎么算"></a>扫描吞吐怎么算</h3><p>默认 <code>pages_to_scan=100</code>、<code>sleep_millisecs=20</code>：</p>
+<figure class="highlight plaintext"><table><tr><td class="gutter"><pre><span class="line">1</span><br><span class="line">2</span><br></pre></td><td class="code"><pre><span class="line">吞吐 = 100 页 / 20ms = 5000 页/秒 ≈ 20 MB/秒（按 4KB 页）</span><br><span class="line">扫一遍 64GB ≈ 55 分钟</span><br></pre></td></tr></table></figure>
+
+<p>也就是说，<strong>默认配置下 KSM 一小时才能把 64G 内存过一遍</strong>。指望它”开了就见效”，多半是没算过这个账。调大 <code>pages_to_scan</code> 会等比例吃 CPU：这是 ksmd 的扫描带宽瓶颈，不是能随便拉满的旋钮。</p>
+<hr>
+<h2 id="四、最大的边界：只有-MADV-MERGEABLE-的-VMA-才会被扫描"><a href="#四、最大的边界：只有-MADV-MERGEABLE-的-VMA-才会被扫描" class="headerlink" title="四、最大的边界：只有 MADV_MERGEABLE 的 VMA 才会被扫描"></a>四、最大的边界：只有 MADV_MERGEABLE 的 VMA 才会被扫描</h2><p>这是 KSM 文档里写得最清楚、生产上最常被忽略的一句话：</p>
+<blockquote>
+<p>KSM only operates on those areas of address space which an application has advised to be likely candidates for merging, by using the <code>madvise(2)</code> system call with <code>MADV_MERGEABLE</code>.</p>
+</blockquote>
+<p><strong>必须由进程主动标记</strong>。没有这个标记，无论 <code>run=1</code> 多久、<code>pages_to_scan</code> 多大，那块内存都不会被扫一眼。</p>
+<p>这就解释了为什么很多团队”开了 KSM 但 <code>pages_sharing</code> 一直是 0”：</p>
+<ul>
+<li>JVM 的 Java 堆（<code>-Xmx</code> 那段）是 <code>mmap(MAP_ANONYMOUS)</code> 出来的，<strong>没有任何一处调用 <code>MADV_MERGEABLE</code></strong>；</li>
+<li>容器里 <code>/sys/kernel/mm/ksm/</code> 是<strong>节点级全局视图</strong>，容器之间不隔离，你在容器里看 <code>pages_sharing</code> 看到的其实是整台机器的数字，容易误判”我的容器在省内存”；</li>
+<li>真正会被 KSM 扫到的是那些<strong>主动标记过的运行时</strong>：QEMU 的 guest RAM（<code>mem-merge=on</code>，默认就是开的）、Kata Container &#x2F; Firecracker 一类虚拟化容器的内存、以及少数自己调了 <code>madvise</code> 的 native 程序。</li>
+</ul>
+<p>所以面试官那句”开 KSM 省容器内存”，严格来说要反问一句：<strong>谁给容器里的匿名页打了 MERGEABLE 标记？</strong> 如果答不上来，那就省不了。</p>
+<h3 id="那-Java-就完全用不上-KSM-吗"><a href="#那-Java-就完全用不上-KSM-吗" class="headerlink" title="那 Java 就完全用不上 KSM 吗"></a>那 Java 就完全用不上 KSM 吗</h3><p>不是，但要用对地方：</p>
+<p><strong>(1) 直连内存（DirectByteBuffer &#x2F; off-heap）可以手动标记。</strong> 它是 <code>mmap</code> 出来的匿名区，可以按页对齐后 <code>madvise(MADV_MERGEABLE)</code>：</p>
+<figure class="highlight java"><table><tr><td class="gutter"><pre><span class="line">1</span><br><span class="line">2</span><br><span class="line">3</span><br><span class="line">4</span><br><span class="line">5</span><br><span class="line">6</span><br><span class="line">7</span><br><span class="line">8</span><br><span class="line">9</span><br><span class="line">10</span><br><span class="line">11</span><br><span class="line">12</span><br></pre></td><td class="code"><pre><span class="line"><span class="comment">// 1) Java 侧：拿到 DirectByteBuffer 的地址（生产慎用反射，建议包一层 native 方法）</span></span><br><span class="line"><span class="type">ByteBuffer</span> <span class="variable">buf</span> <span class="operator">=</span> ByteBuffer.allocateDirect(<span class="number">64</span> * <span class="number">1024</span> * <span class="number">1024</span>);</span><br><span class="line"><span class="type">Field</span> <span class="variable">f</span> <span class="operator">=</span> Buffer.class.getDeclaredField(<span class="string">&quot;address&quot;</span>);</span><br><span class="line">f.setAccessible(<span class="literal">true</span>);</span><br><span class="line"><span class="type">long</span> <span class="variable">addr</span> <span class="operator">=</span> f.getLong(buf);   <span class="comment">// Java 9+ 需 --add-opens java.base/java.nio=ALL-UNNAMED</span></span><br><span class="line"></span><br><span class="line"><span class="comment">// 2) JNI 侧：一个 20 行的 native 方法</span></span><br><span class="line">extern <span class="string">&quot;C&quot;</span> JNIEXPORT <span class="keyword">void</span> JNICALL</span><br><span class="line"><span class="title function_">Java_com_example_KsmSupport_mergeable</span><span class="params">(JNIEnv*, jclass, jlong addr, jlong len)</span> &#123;</span><br><span class="line">    <span class="comment">// addr 必须页对齐，len 建议页对齐；失败返回 -1，查 errno</span></span><br><span class="line">    madvise((<span class="keyword">void</span>*) addr, (size_t) len, MADV_MERGEABLE);</span><br><span class="line">&#125;</span><br></pre></td></tr></table></figure>
+
+<p>只有当你确实有多份<strong>内容相同的只读 off-heap 数据</strong>（例如多容器加载同一份大的词典&#x2F;模型权重映射）时，这个标记才有意义。随手把整个 off-heap 区标上，只会让 ksmd 白扫。</p>
+<p><strong>(2) 好奇可以验证，但别指望 Java 堆。</strong> 用 <code>smaps_rollup</code> 看 PSS 变化，用 <code>pages_sharing</code> 增量算节省，一轮实验就能得出”基本不合并”的结论。</p>
+<hr>
+<h2 id="五、成本：pages-unshared-才是你真正的账单"><a href="#五、成本：pages-unshared-才是你真正的账单" class="headerlink" title="五、成本：pages_unshared 才是你真正的账单"></a>五、成本：<code>pages_unshared</code> 才是你真正的账单</h2><p><code>pages_sharing</code> 涨得慢、<code>pages_unshared</code> 涨得快，说明什么？说明 KSM 在<strong>拼命扫描但合并不上</strong>——所有的 CPU 都白花了。</p>
+<ul>
+<li><code>pages_unshared</code> 持续增长 → 页内容不稳定或各不相同，unstable tree 里堆积；</li>
+<li><code>pages_volatile</code> 增长 → 页在扫描间隔内就被改写，写时复制频繁，这是<strong>最坏的情况</strong>（合了又拆）；</li>
+<li><code>ksmd</code> 的 CPU 占用可以直接用 <code>ps -o pid,pcpu,comm -C ksmd</code> 看；在没有合并收益的机器上，它就是在纯烧 CPU。</li>
+</ul>
+<p>所以压测时的正确做法是：<strong>先在节点上跑一轮基线（不开 KSM），再开 KSM 跑同一负载</strong>，对比三组数：</p>
+<ol>
+<li>节点可用内存 &#x2F; PSS 总和的变化；</li>
+<li><code>ksmd</code> 的 CPU 占用、整体业务 P99 延迟变化；</li>
+<li><code>pages_sharing</code>、<code>pages_unshared</code>、<code>pages_volatile</code> 的增量。</li>
+</ol>
+<p>没有第 3 组的正向数据，别开。</p>
+<hr>
+<h2 id="六、THP-与-KSM：两个”省内存”的功能会打架"><a href="#六、THP-与-KSM：两个”省内存”的功能会打架" class="headerlink" title="六、THP 与 KSM：两个”省内存”的功能会打架"></a>六、THP 与 KSM：两个”省内存”的功能会打架</h2><p>透明大页（THP）走 2MB 页，KSM 走 4KB 页粒度合并（stable tree 是以 4KB 为单位组织的）。两者在同一块内存上天然冲突：</p>
+<ul>
+<li>KSM 遇到 THP 页时，要么跳过，要么需要先拆分大页；</li>
+<li>大页被拆后，TLB 命中率下降，THP 本来带来的性能收益被抹掉；</li>
+<li>而 <code>merge_across_nodes=1</code> 时，跨 NUMA 的合并会把远端内存拖进访问路径，NUMA 敏感负载上延迟会变差。</li>
+</ul>
+<p>实践上的取舍：</p>
+<table>
+<thead>
+<tr>
+<th>目标</th>
+<th>建议</th>
+</tr>
+</thead>
+<tbody><tr>
+<td>延迟敏感（Java 服务、数据库）</td>
+<td>THP 用 <code>madvise</code>，KSM 关闭或只在明确的同构虚拟化负载上开</td>
+</tr>
+<tr>
+<td>内存密度优先（同构 VM&#x2F;沙箱）</td>
+<td>可开 KSM，同时把 THP 设为 <code>never</code>&#x2F;<code>madvise</code>，接受 CPU 成本</td>
+</tr>
+<tr>
+<td>混部（延迟 + 密度）</td>
+<td>别指望 KSM 兜混部，靠 cgroup 限额与调度错峰更靠谱</td>
+</tr>
+</tbody></table>
+<p>顺带一个反直觉的点：<strong><code>-XX:+AlwaysPreTouch</code> 与 KSM 是互相抵消的</strong>。PreTouch 会把堆的全零页全部写成”真实分配”，这些页在 <code>use_zero_pages=1</code> 且 VMA 已标记 MERGEABLE 时会被合并到内核零页，看着省了内存；但业务第一次真实写入时全都要 COW，延迟抖动和 CPU 成本一起上来。<strong>为了 KSM 去 Pretouch 是本末倒置。</strong></p>
+<hr>
+<h2 id="七、安全：去重本身就是一条侧信道"><a href="#七、安全：去重本身就是一条侧信道" class="headerlink" title="七、安全：去重本身就是一条侧信道"></a>七、安全：去重本身就是一条侧信道</h2><p>KSM 的合并是<strong>跨进程、跨容器、跨 namespace</strong> 的（<code>merge_across_nodes</code> 只控制 NUMA，不控制租户）。这意味着：</p>
+<ul>
+<li>攻击者可以通过测量自己页的写入延迟（是否触发 COW），判断<strong>某个特定内容页是否已存在于系统中</strong>——这就是典型的去重侧信道；</li>
+<li>NDSS 2016 的《Dedup Est Machina》就是用这个侧信道探测 ASLR 布局、进而完成利用的经典工作；</li>
+<li>在多租户公有云上，这是一条明确的跨租户信息泄露通道，所以多租户节点通常会关闭 KSM（或至少不做跨租户合并）。</li>
+</ul>
+<p>结论：<strong>KSM 是”可信租户”之间的内存优化，不是多租户共享宿主机上的安全默认值</strong>。合规敏感的场景（金融、政务混合部署）需要单独评估威胁模型。</p>
+<hr>
+<h2 id="八、Java-场景的三个现实边界（总结）"><a href="#八、Java-场景的三个现实边界（总结）" class="headerlink" title="八、Java 场景的三个现实边界（总结）"></a>八、Java 场景的三个现实边界（总结）</h2><table>
+<thead>
+<tr>
+<th>边界</th>
+<th>说明</th>
+<th>结果</th>
+</tr>
+</thead>
+<tbody><tr>
+<td>① 需要 <code>MADV_MERGEABLE</code></td>
+<td>JVM 堆、Metaspace、CodeCache 都不打这个标记</td>
+<td>堆页根本不会被扫描</td>
+</tr>
+<tr>
+<td>② 内容不可复制</td>
+<td>即便标记，堆里对象图、哈希种子、时间戳、对象地址各不相同；JIT 代码含地址与 profile 数据</td>
+<td>命中率极低</td>
+</tr>
+<tr>
+<td>③ 收益场景错位</td>
+<td>容器页缓存（镜像层、jar）本来就是 page cache 共享，不走 KSM</td>
+<td>该省的已经省了，KSM 帮不上忙</td>
+</tr>
+</tbody></table>
+<p>真正适合 KSM 的 Java 相关场景是：</p>
+<ul>
+<li><strong>同构微虚拟机</strong>（Kata&#x2F;Firecracker&#x2F;QEMU 里的 JVM）：guest RAM 被 QEMU 标记为 MERGEABLE，多实例的相同页可以合并；</li>
+<li><strong>多实例加载同一份只读 native 大对象</strong>（词典、ONNX 权重文件 mmap 出来的只读区）：这部分页在不同实例间几乎完全相同，去重命中率高；</li>
+<li><strong>CI &#x2F; 构建机</strong>跑大量同镜像容器、且对延迟不敏感：可以用 KSM 换密度。</li>
+</ul>
+<p>对”跑 30 个 Spring Boot 副本的容器集群想靠 KSM 省内存”这个诉求，诚实的回答是：<strong>先去看 cgroup 内存构成（anon&#x2F;file&#x2F;kernel），大概率 file 页才是大头，那是 page cache 共享的问题，不是 KSM 的问题。</strong></p>
+<hr>
+<h2 id="九、排查-落地清单"><a href="#九、排查-落地清单" class="headerlink" title="九、排查&#x2F;落地清单"></a>九、排查&#x2F;落地清单</h2><figure class="highlight bash"><table><tr><td class="gutter"><pre><span class="line">1</span><br><span class="line">2</span><br><span class="line">3</span><br><span class="line">4</span><br><span class="line">5</span><br><span class="line">6</span><br><span class="line">7</span><br><span class="line">8</span><br><span class="line">9</span><br><span class="line">10</span><br><span class="line">11</span><br><span class="line">12</span><br><span class="line">13</span><br><span class="line">14</span><br><span class="line">15</span><br><span class="line">16</span><br></pre></td><td class="code"><pre><span class="line"><span class="comment"># 1. 当前状态</span></span><br><span class="line"><span class="built_in">cat</span> /sys/kernel/mm/ksm/run</span><br><span class="line">grep -E <span class="string">&quot;pages_(shared|sharing|unshared|volatile)|full_scans&quot;</span> /sys/kernel/mm/ksm/*</span><br><span class="line"></span><br><span class="line"><span class="comment"># 2. 谁在吃 CPU</span></span><br><span class="line">ps -o pid,pcpu,rss,<span class="built_in">comm</span> -C ksmd</span><br><span class="line"></span><br><span class="line"><span class="comment"># 3. 看容器内存构成，先判断该优化哪一块</span></span><br><span class="line"><span class="comment">#    anon 高 → 堆/堆外；file 高 → page cache / 镜像层</span></span><br><span class="line"><span class="built_in">cat</span> /sys/fs/cgroup/&lt;path&gt;/memory.stat | grep -E <span class="string">&quot;^(anon|file|kernel|shmem) &quot;</span></span><br><span class="line"></span><br><span class="line"><span class="comment"># 4. 单进程 PSS，用于实验前后对比</span></span><br><span class="line">grep -E <span class="string">&quot;^(Rss|Pss|Private_Clean|Private_Dirty)&quot;</span> /proc/&lt;pid&gt;/smaps_rollup</span><br><span class="line"></span><br><span class="line"><span class="comment"># 5. 关闭并解除合并（注意：unmerge 期间会有 COW 抖动，别在高峰做）</span></span><br><span class="line"><span class="built_in">echo</span> 2 &gt; /sys/kernel/mm/ksm/run</span><br></pre></td></tr></table></figure>
+
+<p>面试时如果被追问”怎么判断 KSM 值不值”，可以这样答：</p>
+<blockquote>
+<p>看三个数：<code>pages_sharing - pages_shared</code> 给出的节省页数、ksmd 的 CPU 占比、以及 <code>pages_volatile</code> 的增速。节省页数 × 页大小 &#x2F; (ksmd CPU 秒) 就是”每 CPU 秒换多少内存”。如果这个比值还不如扩容便宜，就别开；如果开了以后 <code>pages_unshared</code> 一直涨，说明在空转，立刻关。</p>
+</blockquote>
+<hr>
+<h2 id="十、面试追问"><a href="#十、面试追问" class="headerlink" title="十、面试追问"></a>十、面试追问</h2><p><strong>Q1：KSM 和 <code>use_zero_pages</code> 什么关系？</strong><br><code>use_zero_pages=1</code> 时，全零页可以被合并到内核的共享零页（而不是在 stable tree 里存一份普通的零页）。它省的是”大量未使用但已分配的零页”，常见于虚拟机 RAM 刚分配还没被 guest 写过的部分。但前提仍然是扫描能覆盖到那块 VMA，且写入会触发 COW。</p>
+<p><strong>Q2：为什么 KSM 要两轮才合并？</strong><br>第一轮只是”候选”，第二轮确认内容仍一致才 promote 到 stable tree。这样可以避免合并”刚初始化完就被改写”的页，减少无意义的 COW；代价是延迟一轮扫描周期才生效——这也是为什么”刚开 KSM 看不到效果”。</p>
+<p><strong>Q3：<code>max_page_sharing</code> 为什么要限制？</strong><br>一个物理页被成千上万个映射共享，rmap 链会变得很长；一旦发生 unmerge 或页回收，内核要遍历整条链，延迟和锁竞争都会爆炸。限制 256 是在”合并收益”和”反向映射成本”之间取平衡。</p>
+<p><strong>Q4：KSM 能替代 swap 吗？</strong><br>不能。swap 换的是”冷页到磁盘”，KSM 换的是”重复页合并”。它们可以叠加（KSM 减少换出量），但 KSM 不能解决内存不足，只是把”相同”变成”共享”。而且 KSM 对冷热页没有感知，它在扫描时也不知道这页会不会被用到。</p>
+<p><strong>Q5：容器里读 <code>pages_sharing</code> 为什么不准？</strong><br>KSM 完全是节点级（全局）的，sysfs 也是节点级的；容器看到的数字是全机器的，不归属到某个 cgroup。要做容器级评估，只能用 <code>smaps_rollup</code> 的 PSS 做前后对比，或者干脆在单机实验环境里单实例验证。</p>
+<hr>
+<h2 id="结语"><a href="#结语" class="headerlink" title="结语"></a>结语</h2><p>KSM 是一个设计得非常干净的内核特性：<strong>两棵树、两次确认、COW 兜底</strong>。但它在 Java 场景的适用面很窄——不是它不好，而是 JVM 的内存从来不是”多份完全相同的 4KB 匿名页”这种形态。</p>
+<p>真正要省 Java 容器的内存，优先级应该是：</p>
+<ol>
+<li>先把堆算清楚（<code>MaxRAMPercentage</code>、堆外、Metaspace、线程栈）；</li>
+<li>再压堆内对象（缓存上限、对象复用、避免大 <code>byte[]</code> 常驻）；</li>
+<li>镜像层与 page cache 共享本来就是共享的，别重复建设；</li>
+<li>最后才考虑 KSM 这种”用 CPU 换密度”的手段，并且只在同构 VM&#x2F;沙箱场景里用。</li>
+</ol>
+<p><strong>把它当银弹的人，最后都会在 <code>pages_unshared</code> 上看到自己浪费的 CPU。</strong></p>
+</article><div class="post-copyright"><div class="post-copyright__author"><span class="post-copyright-meta"><i class="fas fa-circle-user fa-fw"></i>文章作者: </span><span class="post-copyright-info"><a href="https://jiweidong.github.io">东哥</a></span></div><div class="post-copyright__type"><span class="post-copyright-meta"><i class="fas fa-square-arrow-up-right fa-fw"></i>文章链接: </span><span class="post-copyright-info"><a href="https://jiweidong.github.io/2026/12/20/linux-ksm-memory-dedup-java-deep-dive/">https://jiweidong.github.io/2026/12/20/linux-ksm-memory-dedup-java-deep-dive/</a></span></div><div class="post-copyright__notice"><span class="post-copyright-meta"><i class="fas fa-circle-exclamation fa-fw"></i>版权声明: </span><span class="post-copyright-info">本博客所有文章除特别声明外，均采用 <a href="https://creativecommons.org/licenses/by-nc-sa/4.0/" target="_blank">CC BY-NC-SA 4.0</a> 许可协议。转载请注明来源 <a href="https://jiweidong.github.io" target="_blank">东哥的技术博客</a>！</span></div></div><div class="tag_share"><div class="post-meta__tag-list"><a class="post-meta__tags" href="/tags/%E9%9D%A2%E8%AF%95/">面试</a><a class="post-meta__tags" href="/tags/%E6%80%A7%E8%83%BD%E4%BC%98%E5%8C%96/">性能优化</a><a class="post-meta__tags" href="/tags/JVM/">JVM</a><a class="post-meta__tags" href="/tags/Linux/">Linux</a><a class="post-meta__tags" href="/tags/%E5%86%85%E5%AD%98/">内存</a><a class="post-meta__tags" href="/tags/KSM/">KSM</a></div><div class="post-share"><div class="social-share" data-image="/img/butterfly-icon.png" data-sites="facebook,x,wechat,weibo,qq"></div><link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/butterfly-extsrc@1.1.6/sharejs/dist/css/share.min.css" media="print" onload="this.media='all'"><script src="https://cdn.jsdelivr.net/npm/butterfly-extsrc@1.1.6/sharejs/dist/js/social-share.min.js" defer></script></div></div><nav class="pagination-post" id="pagination"><a class="pagination-related" href="/2026/12/20/mysql-binlog-cache-transaction-cache-deep-dive/" title="【MySQL 底层】binlog 事务缓存深度解析：binlog_cache_size、临时文件落盘与 binlog_cache_disk_use 治理"><div class="cover" style="background: var(--default-bg-color)"></div><div class="info"><div class="info-1"><div class="info-item-1">上一篇</div><div class="info-item-2">【MySQL 底层】binlog 事务缓存深度解析：binlog_cache_size、临时文件落盘与 binlog_cache_disk_use 治理</div></div><div class="info-2"><div class="info-item-1">【MySQL 底层】binlog 事务缓存深度解析面试官：一个事务的 binlog 是怎么进到 binlog 文件里的？是边执行边写吗？很多人答「提交的时候写 binlog」。这句话没错，但漏掉了中间那一层——binlog cache。漏掉这一层，就解释不了下面这些线上现象：  Binlog_cache_disk_use 一直在涨，/tmp 莫名其妙被写满； 一批 5 万行的 INSERT ... SELECT 提交特别慢，但 CPU 和磁盘 util 都不高； 有人把 binlog_cache_size 从 32K 调到 512M，结果内存先炸了； 同样的批量任务，在开发环境很快，在从库上更慢。  这篇把 binlog 缓存这条链路拆开：两个缓存、三级存储、一组状态变量、一个真实的大事务治理方案。  一、binlog 写入路径：cache 是必经的一站一个事务在 InnoDB 里执行时，redo 是边做边写的（log buffer → redo 文件），但 binlog 不是。binlog 是逻辑日志，必须保证「一个事务的 binlog 是一个完整整体」——要么全部写进 bin...</div></div></div></a><a class="pagination-related" href="/2026/12/20/jvm-classvalue-per-class-cache-deep-dive/" title="【JVM 底层】ClassValue 深度解析：每类缓存的正确姿势、类卸载边界与并发陷阱"><div class="cover" style="background: var(--default-bg-color)"></div><div class="info text-right"><div class="info-1"><div class="info-item-1">下一篇</div><div class="info-item-2">【JVM 底层】ClassValue 深度解析：每类缓存的正确姿势、类卸载边界与并发陷阱</div></div><div class="info-2"><div class="info-item-1">【JVM 底层】ClassValue 深度解析面试官：我要给每个 Class 缓存一份元数据，用 ConcurrentHashMap&lt;Class&lt;?&gt;, Meta&gt; 有什么问题？答案是：ClassLoader 永远卸载不掉。 ConcurrentHashMap 的 key 是 Class 的强引用，你的缓存是静态的（挂在某个类的 static 字段上），于是引用链变成： 1静态缓存 Map ──强引用──▶ Class ──▶ ClassLoader ──▶ 所有它加载的类 + 元数据  只要你的应用跑在会反复创建&#x2F;销毁 ClassLoader 的环境里（热部署、插件化、SPI 容器、动态编译、测试框架），这条链就会把每一个旧的 ClassLoader 连同它加载的全部类钉在 Metaspace 里。你观察到的现象是：Full GC 之后 Metaspace 不降，jmap -clstats 里 ClassLoader 数量只增不减。 有人会换 WeakHashMap&lt;Class&lt;?&gt;, Meta&gt;，但 WeakHashM...</div></div></div></a></nav><div class="relatedPosts"><div class="headline"><i class="fas fa-thumbs-up fa-fw"></i><span>相关推荐</span></div><div class="relatedPosts-list"><a class="pagination-related" href="/2026/11/06/jvm-jit-intrinsics-intrinsiccandidate-deep-dive/" title="【JVM 底层】JIT Intrinsic 内建函数深度解析：为什么 System.arraycopy 比手写循环快 8 倍"><div class="cover" style="background: var(--default-bg-color)"></div><div class="info text-center"><div class="info-1"><div class="info-item-1"><i class="far fa-calendar-alt fa-fw"></i> 2026-11-06</div><div class="info-item-2">【JVM 底层】JIT Intrinsic 内建函数深度解析：为什么 System.arraycopy 比手写循环快 8 倍</div></div><div class="info-2"><div class="info-item-1">【JVM 底层】JIT Intrinsic 内建函数深度解析前言：一个让我怀疑人生的压测结果去年做一个日志采集 Agent 的性能优化，场景很朴素：把 ByteBuffer 里的字节搬到一个 4KB 的临时数组，然后做一次查找。我最初写的是手写 for 循环： 1234byte[] dst = new byte[len];for (int i = 0; i &lt; len; i++) &#123;    dst[i] = src[i];&#125;  同事实在看不下去，换成了 System.arraycopy(src, 0, dst, 0, len)。JMH 跑下来，吞吐差了 8 倍。 我当时的第一反应是”JIT 应该会把我的循环优化成一样啊”。答案是不会。因为 System.arraycopy 走的是 Intrinsic（内建函数） 通道——JIT 根本不去优化它的 Java 方法体，而是直接用一段手写的汇编 stub 把那句调用整个替换掉。你的 Java 循环优化得再好，也是在”普通编译器优化”的天花板下比赛，而 intrinsic 直接换了一条赛道。 这篇文章把 intr...</div></div></div></a><a class="pagination-related" href="/2026/06/23/java-object-memory-layout-guide/" title="Java 对象内存布局深度解析：对象头、Mark Word、指针压缩与 JOL 实战"><div class="cover" style="background: var(--default-bg-color)"></div><div class="info text-center"><div class="info-1"><div class="info-item-1"><i class="far fa-calendar-alt fa-fw"></i> 2026-06-23</div><div class="info-item-2">Java 对象内存布局深度解析：对象头、Mark Word、指针压缩与 JOL 实战</div></div><div class="info-2"><div class="info-item-1">Java 对象内存布局深度解析：对象头、Mark Word、指针压缩与 JOL 实战面试官：一个 Object 对象在内存中占多少字节？“8 字节？16 字节？” —— 能准确回答这个问题的 Java 开发者不超过 20%。 一、Java 对象的内存布局一个 Java 对象在堆内存中分为三部分： 123456789┌──────────────────────────────────────────────┐│              对象头 (Object Header)           ││  ├─ Mark Word (标记字)                        ││  └─ klass pointer (类型指针)                  │├──────────────────────────────────────────────┤│              实例数据 (Instance Data)          │├──────────────────────────────────────────────┤│           ...</div></div></div></a><a class="pagination-related" href="/2026/08/15/jvm-object-allocation-promotion-deep-dive/" title="【JVM 底层】对象分配与晋升机制深度解析：从 TLAB 到老年代的一生"><div class="cover" style="background: var(--default-bg-color)"></div><div class="info text-center"><div class="info-1"><div class="info-item-1"><i class="far fa-calendar-alt fa-fw"></i> 2026-08-15</div><div class="info-item-2">【JVM 底层】对象分配与晋升机制深度解析：从 TLAB 到老年代的一生</div></div><div class="info-2"><div class="info-item-1">【JVM 底层】对象分配与晋升机制深度解析：从 TLAB 到老年代的一生面试官：new 出来的对象一定在堆上吗？它从出生到进入老年代经历了什么？很多同学背了”对象优先在 Eden 区分配，大对象直接进老年代”，但被追问到”什么是 TLAB？对象年龄多大晋升？动态年龄判定怎么算？空间分配担保是什么？”就卡壳了。 今天我们把一个 Java 对象的”一生”彻底讲透：栈上分配 → TLAB → Eden → Survivor → 老年代，每一站的原理、源码和调优参数全部覆盖。 一、对象分配的总览：一条完整的路径HotSpot 中对象分配的完整决策链如下： 12345678910111213new Object()    │    ├─ 1. 逃逸分析：能栈上分配？ ──→ 是 → 栈上分配（方法返回即销毁）    │       否    ├─ 2. 能 TLAB 分配？ ──→ 是 → TLAB 内 fast-path 分配（无锁）    │       否    ├─ 3. 大对象（&gt; -XX:PretenureSizeThreshold）？ ──→ 是 → 直接进老年代   ...</div></div></div></a><a class="pagination-related" href="/2026/12/04/linux-memory-overcommit-oom-killer-deep-dive/" title="【性能调优】Linux 内存超售与 OOM 裁决深度解析：Commit 记账、oom_score_adj 与 JVM 为何被杀"><div class="cover" style="background: var(--default-bg-color)"></div><div class="info text-center"><div class="info-1"><div class="info-item-1"><i class="far fa-calendar-alt fa-fw"></i> 2026-12-04</div><div class="info-item-2">【性能调优】Linux 内存超售与 OOM 裁决深度解析：Commit 记账、oom_score_adj 与 JVM 为何被杀</div></div><div class="info-2"><div class="info-item-1">【性能调优】Linux 内存超售与 OOM 裁决深度解析前言凌晨三点，告警响了：服务 exit code 137，容器 OOMKilled，但 JVM 的 hs_err_pid.log 一个都没有，堆 dump 也没生成，应用日志最后一行是正常的业务请求。 这是最让人抓狂的一类”OOM”：不是 Java 堆溢出，而是操作系统把进程杀了。 JVM 的 OutOfMemoryError 和内核的 OOM Killer 是两件完全不同的事：    现象 触发者 有无 Java 堆栈 典型日志    java.lang.OutOfMemoryError: Java heap space JVM 有，能 dump java_pid.hprof   OutOfMemoryError: Metaspace JVM 有 -XX:+HeapDumpOnOutOfMemoryError 可能不生效   进程被 SIGKILL（137） 内核 OOM Killer 无 dmesg &#x2F; kubectl describe 的 OOMKilled   容器被 cgroup OOM 杀 内核 mem...</div></div></div></a><a class="pagination-related" href="/2026/08/25/jvm-object-lifecycle-full-journey-deep-dive/" title="【JVM 实战】对象的一生：从栈上分配到老年代晋升的完整路径与 GC 触发时机"><div class="cover" style="background: var(--default-bg-color)"></div><div class="info text-center"><div class="info-1"><div class="info-item-1"><i class="far fa-calendar-alt fa-fw"></i> 2026-08-25</div><div class="info-item-2">【JVM 实战】对象的一生：从栈上分配到老年代晋升的完整路径与 GC 触发时机</div></div><div class="info-2"><div class="info-item-1">【JVM 实战】对象的一生：从栈上分配到老年代晋升的完整路径与 GC 触发时机面试官：new 出来的对象一定在堆上吗？什么情况下对象直接进老年代？很多人以为 new Object() 就是”堆里分配一块内存”——太天真了。一个对象从诞生到被回收，要经过”栈上分配 → TLAB → Eden → Survivor → 老年代”的层层关卡，每一关都有 JVM 的参数和策略在把关。本文完整梳理一个对象的”一生”，顺便把面试里所有”什么对象进老年代”的问题一网打尽。 一、对象的诞生：创建流程四步走1Object obj = new Object();  这行代码在 JVM 里经历四步： 123451. 类加载检查：检查 Object 类是否已加载、解析、初始化（没有则触发类加载）2. 分配内存：在堆上（或栈上）划一块空间3. 初始化零值：把内存空间置零（obj 的字段默认值：0 / null / false）4. 设置对象头 + 执行构造方法：设置 Mark Word（哈希码、GC 分代年龄、锁状态）、   Klass Pointer（指向类元数据），然后调用 &lt;init&gt; ...</div></div></div></a><a class="pagination-related" href="/2026/12/03/linux-zram-zswap-memory-compression-deep-dive/" title="【性能调优】zram 与 zswap 内存压缩深度解析：为什么 Java 堆一旦换页，GC 停顿就会翻十倍"><div class="cover" style="background: var(--default-bg-color)"></div><div class="info text-center"><div class="info-1"><div class="info-item-1"><i class="far fa-calendar-alt fa-fw"></i> 2026-12-03</div><div class="info-item-2">【性能调优】zram 与 zswap 内存压缩深度解析：为什么 Java 堆一旦换页，GC 停顿就会翻十倍</div></div><div class="info-2"><div class="info-item-1">【性能调优】zram 与 zswap 内存压缩深度解析：为什么 Java 堆一旦换页，GC 停顿就会翻十倍前言内存不够时，Linux 有两条路：换出（swap） 和 压缩（zram&#x2F;zswap）。很多团队的做法是「直接关掉 swap」，但在容器密度高、内存超卖的机器上，关掉 swap 会让 OOM Killer 来得更早。 更麻烦的是 Java：堆被换出后，一次 Full GC 可能要把几个 GB 的页从 swap 拉回来，停顿从 50ms 变成 5 秒。这篇文章把 zram、zswap 的原理、参数、与 JVM 的交互讲清楚，并给出一套可落地的决策树。 站内已有 linux-memory-reclaim-watermark-kswapd-deep-dive（回收与水位）、jvm-container-cgroup-memory-deep-dive（cgroup 内存记账），本文专攻内存压缩层，不重复水位与 OOM 记账。 一、zram 与 zswap 是两条不同的路   维度 zram zswap    本质 内存中的块设备，当 swap 用 swap 的前端压缩缓存 ...</div></div></div></a></div></div></div><div class="aside-content" id="aside-content"><div class="card-widget card-info text-center"><div class="avatar-img"><img src="/img/butterfly-icon.png" onerror="this.onerror=null;this.src='/img/friend_404.gif'" alt="avatar"/></div><div class="author-info-name">东哥</div><div class="author-info-description">Java、SpringBoot、后端技术分享</div><div class="site-data"><a href="/archives/"><div class="headline">文章</div><div class="length-num">1102</div></a><a href="/tags/"><div class="headline">标签</div><div class="length-num">1177</div></a><a href="/categories/"><div class="headline">分类</div><div class="length-num">264</div></a></div><a id="card-info-btn" target="_blank" rel="noopener" href="https://github.com/jiweidong"><i class="fab fa-github"></i><span>关注我</span></a><div class="card-info-social-icons"><a class="social-icon" href="https://github.com/jiweidong" target="_blank" title="GitHub"><i class="fab fa-github" style="color: #24292e;"></i></a></div></div><div class="card-widget card-announcement"><div class="item-headline"><i class="fas fa-bullhorn fa-shake"></i><span>公告</span></div><div class="announcement_content">欢迎来到我的博客！分享技术和生活。</div></div><div class="sticky_layout"><div class="card-widget" id="card-toc"><div class="item-headline"><i class="fas fa-stream"></i><span>目录</span><span class="toc-percentage"></span></div><div class="toc-content"><ol class="toc"><li class="toc-item toc-level-1"><a class="toc-link" href="#%E3%80%90%E6%80%A7%E8%83%BD%E8%B0%83%E4%BC%98%E3%80%91Linux-KSM-%E5%86%85%E5%AD%98%E5%8E%BB%E9%87%8D%E6%B7%B1%E5%BA%A6%E8%A7%A3%E6%9E%90"><span class="toc-number">1.</span> <span class="toc-text">【性能调优】Linux KSM 内存去重深度解析</span></a><ol class="toc-child"><li class="toc-item toc-level-2"><a class="toc-link" href="#%E9%9D%A2%E8%AF%95%E5%AE%98%EF%BC%9A%E5%AE%B9%E5%99%A8%E5%86%85%E5%AD%98%E8%B6%85%E5%8D%96%E4%BA%86-2-%E5%80%8D%EF%BC%8C%E6%9C%89%E4%BA%BA%E8%AF%B4%E5%BC%80-KSM-%E5%B0%B1%E8%83%BD%E6%8A%8A%E5%86%85%E5%AD%98%E7%9C%81%E5%87%BA%E6%9D%A5%EF%BC%8C%E4%BD%A0%E6%80%8E%E4%B9%88%E7%9C%8B%EF%BC%9F"><span class="toc-number">1.1.</span> <span class="toc-text">面试官：容器内存超卖了 2 倍，有人说开 KSM 就能把内存省出来，你怎么看？</span></a></li><li class="toc-item toc-level-2"><a class="toc-link" href="#%E4%B8%80%E3%80%81KSM-%E6%98%AF%E4%BB%80%E4%B9%88%EF%BC%9A%E4%B8%80%E4%B8%AA%E7%94%A8-CPU-%E6%8D%A2%E5%86%85%E5%AD%98%E7%9A%84%E8%80%81%E5%86%85%E6%A0%B8%E7%BA%BF%E7%A8%8B"><span class="toc-number">1.2.</span> <span class="toc-text">一、KSM 是什么：一个用 CPU 换内存的老内核线程</span></a></li><li class="toc-item toc-level-2"><a class="toc-link" href="#%E4%BA%8C%E3%80%81%E5%90%88%E5%B9%B6%E8%B7%AF%E5%BE%84%EF%BC%9A%E4%B8%A4%E6%A3%B5%E6%A0%91%E4%B8%8E%E4%B8%A4%E6%AC%A1%E7%A1%AE%E8%AE%A4"><span class="toc-number">1.3.</span> <span class="toc-text">二、合并路径：两棵树与两次确认</span></a></li><li class="toc-item toc-level-2"><a class="toc-link" href="#%E4%B8%89%E3%80%81sysfs-%E5%8F%82%E6%95%B0%E9%80%9F%E6%9F%A5"><span class="toc-number">1.4.</span> <span class="toc-text">三、sysfs 参数速查</span></a><ol class="toc-child"><li class="toc-item toc-level-3"><a class="toc-link" href="#%E6%94%B6%E7%9B%8A%E6%80%8E%E4%B9%88%E7%AE%97"><span class="toc-number">1.4.1.</span> <span class="toc-text">收益怎么算</span></a></li><li class="toc-item toc-level-3"><a class="toc-link" href="#%E6%89%AB%E6%8F%8F%E5%90%9E%E5%90%90%E6%80%8E%E4%B9%88%E7%AE%97"><span class="toc-number">1.4.2.</span> <span class="toc-text">扫描吞吐怎么算</span></a></li></ol></li><li class="toc-item toc-level-2"><a class="toc-link" href="#%E5%9B%9B%E3%80%81%E6%9C%80%E5%A4%A7%E7%9A%84%E8%BE%B9%E7%95%8C%EF%BC%9A%E5%8F%AA%E6%9C%89-MADV-MERGEABLE-%E7%9A%84-VMA-%E6%89%8D%E4%BC%9A%E8%A2%AB%E6%89%AB%E6%8F%8F"><span class="toc-number">1.5.</span> <span class="toc-text">四、最大的边界：只有 MADV_MERGEABLE 的 VMA 才会被扫描</span></a><ol class="toc-child"><li class="toc-item toc-level-3"><a class="toc-link" href="#%E9%82%A3-Java-%E5%B0%B1%E5%AE%8C%E5%85%A8%E7%94%A8%E4%B8%8D%E4%B8%8A-KSM-%E5%90%97"><span class="toc-number">1.5.1.</span> <span class="toc-text">那 Java 就完全用不上 KSM 吗</span></a></li></ol></li><li class="toc-item toc-level-2"><a class="toc-link" href="#%E4%BA%94%E3%80%81%E6%88%90%E6%9C%AC%EF%BC%9Apages-unshared-%E6%89%8D%E6%98%AF%E4%BD%A0%E7%9C%9F%E6%AD%A3%E7%9A%84%E8%B4%A6%E5%8D%95"><span class="toc-number">1.6.</span> <span class="toc-text">五、成本：pages_unshared 才是你真正的账单</span></a></li><li class="toc-item toc-level-2"><a class="toc-link" href="#%E5%85%AD%E3%80%81THP-%E4%B8%8E-KSM%EF%BC%9A%E4%B8%A4%E4%B8%AA%E2%80%9D%E7%9C%81%E5%86%85%E5%AD%98%E2%80%9D%E7%9A%84%E5%8A%9F%E8%83%BD%E4%BC%9A%E6%89%93%E6%9E%B6"><span class="toc-number">1.7.</span> <span class="toc-text">六、THP 与 KSM：两个”省内存”的功能会打架</span></a></li><li class="toc-item toc-level-2"><a class="toc-link" href="#%E4%B8%83%E3%80%81%E5%AE%89%E5%85%A8%EF%BC%9A%E5%8E%BB%E9%87%8D%E6%9C%AC%E8%BA%AB%E5%B0%B1%E6%98%AF%E4%B8%80%E6%9D%A1%E4%BE%A7%E4%BF%A1%E9%81%93"><span class="toc-number">1.8.</span> <span class="toc-text">七、安全：去重本身就是一条侧信道</span></a></li><li class="toc-item toc-level-2"><a class="toc-link" href="#%E5%85%AB%E3%80%81Java-%E5%9C%BA%E6%99%AF%E7%9A%84%E4%B8%89%E4%B8%AA%E7%8E%B0%E5%AE%9E%E8%BE%B9%E7%95%8C%EF%BC%88%E6%80%BB%E7%BB%93%EF%BC%89"><span class="toc-number">1.9.</span> <span class="toc-text">八、Java 场景的三个现实边界（总结）</span></a></li><li class="toc-item toc-level-2"><a class="toc-link" href="#%E4%B9%9D%E3%80%81%E6%8E%92%E6%9F%A5-%E8%90%BD%E5%9C%B0%E6%B8%85%E5%8D%95"><span class="toc-number">1.10.</span> <span class="toc-text">九、排查&#x2F;落地清单</span></a></li><li class="toc-item toc-level-2"><a class="toc-link" href="#%E5%8D%81%E3%80%81%E9%9D%A2%E8%AF%95%E8%BF%BD%E9%97%AE"><span class="toc-number">1.11.</span> <span class="toc-text">十、面试追问</span></a></li><li class="toc-item toc-level-2"><a class="toc-link" href="#%E7%BB%93%E8%AF%AD"><span class="toc-number">1.12.</span> <span class="toc-text">结语</span></a></li></ol></li></ol></div></div><div class="card-widget card-recent-post"><div class="item-headline"><i class="fas fa-history"></i><span>最新文章</span></div><div class="aside-list"><div class="aside-list-item no-cover"><div class="content"><a class="title" href="/2026/12/20/ai-engineer-mock-interview-four-rounds-deep-dive/" title="【AI 转型】AI 应用开发岗模拟面试实录：60 分钟四轮追问、评分表与十个失分点">【AI 转型】AI 应用开发岗模拟面试实录：60 分钟四轮追问、评分表与十个失分点</a><time datetime="2026-12-20T00:00:00.000Z" title="发表于 2026-12-20 08:00:00">2026-12-20</time></div></div><div class="aside-list-item no-cover"><div class="content"><a class="title" href="/2026/12/20/java-cross-lingual-rag-multilingual-embedding-deep-practice/" title="【Java AI】跨语言 RAG 深度实战：中文提问检索英文文档的四种方案、RRF 融合与 Java 落地">【Java AI】跨语言 RAG 深度实战：中文提问检索英文文档的四种方案、RRF 融合与 Java 落地</a><time datetime="2026-12-20T00:00:00.000Z" title="发表于 2026-12-20 08:00:00">2026-12-20</time></div></div><div class="aside-list-item no-cover"><div class="content"><a class="title" href="/2026/12/20/jvm-classvalue-per-class-cache-deep-dive/" title="【JVM 底层】ClassValue 深度解析：每类缓存的正确姿势、类卸载边界与并发陷阱">【JVM 底层】ClassValue 深度解析：每类缓存的正确姿势、类卸载边界与并发陷阱</a><time datetime="2026-12-20T00:00:00.000Z" title="发表于 2026-12-20 08:00:00">2026-12-20</time></div></div><div class="aside-list-item no-cover"><div class="content"><a class="title" href="/2026/12/20/linux-ksm-memory-dedup-java-deep-dive/" title="【性能调优】Linux KSM 内存去重深度解析：MADV_MERGEABLE、页合并路径与 Java 场景的真实边界">【性能调优】Linux KSM 内存去重深度解析：MADV_MERGEABLE、页合并路径与 Java 场景的真实边界</a><time datetime="2026-12-20T00:00:00.000Z" title="发表于 2026-12-20 08:00:00">2026-12-20</time></div></div><div class="aside-list-item no-cover"><div class="content"><a class="title" href="/2026/12/20/mysql-binlog-cache-transaction-cache-deep-dive/" title="【MySQL 底层】binlog 事务缓存深度解析：binlog_cache_size、临时文件落盘与 binlog_cache_disk_use 治理">【MySQL 底层】binlog 事务缓存深度解析：binlog_cache_size、临时文件落盘与 binlog_cache_disk_use 治理</a><time datetime="2026-12-20T00:00:00.000Z" title="发表于 2026-12-20 08:00:00">2026-12-20</time></div></div></div></div></div></div></main><footer id="footer"><div class="footer-other"><div class="footer-copyright"><span class="copyright">&copy;&nbsp;2025 - 2026 By 东哥</span></div><div class="footer_custom_text"><div style="line-height: 1.8;">
+  <span>❤️ 分享Java、SpringBoot、后端技术</span><br>
+  <span><a href="https://github.com/jiweidong/" target="_blank" rel="noopener">京ICP备2026000001号</a></span><br>
+  <span><a href="https://github.com/jiweidong" target="_blank" rel="noopener">GitHub</a> | 
+  <a href="/sitemap.xml" target="_blank">站点地图</a></span>
+</div>
+</div></div></footer></div><div id="rightside"><div id="rightside-config-hide"><button id="readmode" type="button" title="阅读模式"><i class="fas fa-book-open"></i></button><button id="darkmode" type="button" title="日间和夜间模式切换"><i class="fas fa-adjust"></i></button><button id="hide-aside-btn" type="button" title="单栏和双栏切换"><i class="fas fa-arrows-alt-h"></i></button></div><div id="rightside-config-show"><button id="rightside-config" type="button" title="设置"><i class="fas fa-cog fa-spin"></i></button><button class="close" id="mobile-toc-button" type="button" title="目录"><i class="fas fa-list-ul"></i></button><button id="go-up" type="button" title="回到顶部"><span class="scroll-percent"></span><i class="fas fa-arrow-up"></i></button></div></div><div><script src="/js/utils.js?v=5.6.1"></script><script src="/js/main.js?v=5.6.1"></script><div class="js-pjax"></div><script async data-pjax src="//busuanzi.ibruce.info/busuanzi/2.3/busuanzi.pure.mini.js"></script></div></body></html>
