@@ -1,0 +1,428 @@
+<!DOCTYPE html><html lang="zh-CN" data-theme="light"><head><meta charset="UTF-8"><meta http-equiv="X-UA-Compatible" content="IE=edge"><meta name="viewport" content="width=device-width, initial-scale=1.0,viewport-fit=cover"><title>【性能调优】mmap_lock 与 TLB shootdown 深度解析：页表锁竞争、跨核 IPI 与 Java 侧的隐蔽延迟 | 东哥的技术博客</title><meta name="author" content="东哥"><meta name="copyright" content="东哥"><meta name="format-detection" content="telephone=no"><meta name="theme-color" content="#ffffff"><meta name="description" content="【性能调优】mmap_lock 与 TLB shootdown 深度解析面试官：应用线程不多、CPU 也没跑满，但 P99 偶尔出现 20ms 的尖刺，你会往哪里查？大部分人的第一反应是 GC、锁、慢 SQL、下游超时。这些都对，但有一条链路经常被忽略：内核的 mmap_lock 竞争，以及修改页表时触发的 TLB shootdown 跨核 IPI。 它的特点是：不吃 CPU、不出现在 Java">
+<meta property="og:type" content="article">
+<meta property="og:title" content="【性能调优】mmap_lock 与 TLB shootdown 深度解析：页表锁竞争、跨核 IPI 与 Java 侧的隐蔽延迟">
+<meta property="og:url" content="https://jiweidong.github.io/2026/12/21/linux-mmap-lock-tlb-shootdown-java-deep-dive/index.html">
+<meta property="og:site_name" content="东哥的技术博客">
+<meta property="og:description" content="【性能调优】mmap_lock 与 TLB shootdown 深度解析面试官：应用线程不多、CPU 也没跑满，但 P99 偶尔出现 20ms 的尖刺，你会往哪里查？大部分人的第一反应是 GC、锁、慢 SQL、下游超时。这些都对，但有一条链路经常被忽略：内核的 mmap_lock 竞争，以及修改页表时触发的 TLB shootdown 跨核 IPI。 它的特点是：不吃 CPU、不出现在 Java">
+<meta property="og:locale" content="zh_CN">
+<meta property="og:image" content="https://jiweidong.github.io/img/butterfly-icon.png">
+<meta property="article:published_time" content="2026-12-21T00:00:00.000Z">
+<meta property="article:modified_time" content="2026-12-21T00:03:47.799Z">
+<meta property="article:author" content="东哥">
+<meta property="article:tag" content="JVM">
+<meta property="article:tag" content="Linux">
+<meta property="article:tag" content="TLB">
+<meta property="article:tag" content="mmap_lock">
+<meta property="article:tag" content="性能优化">
+<meta property="article:tag" content="面试">
+<meta name="twitter:card" content="summary">
+<meta name="twitter:image" content="https://jiweidong.github.io/img/butterfly-icon.png"><script type="application/ld+json">{
+  "@context": "https://schema.org",
+  "@type": "BlogPosting",
+  "headline": "【性能调优】mmap_lock 与 TLB shootdown 深度解析：页表锁竞争、跨核 IPI 与 Java 侧的隐蔽延迟",
+  "url": "https://jiweidong.github.io/2026/12/21/linux-mmap-lock-tlb-shootdown-java-deep-dive/",
+  "image": "https://jiweidong.github.io/img/butterfly-icon.png",
+  "datePublished": "2026-12-21T00:00:00.000Z",
+  "dateModified": "2026-12-21T00:03:47.799Z",
+  "author": [
+    {
+      "@type": "Person",
+      "name": "东哥",
+      "url": "https://jiweidong.github.io"
+    }
+  ]
+}</script><link rel="shortcut icon" href="/img/favicon.png"><link rel="canonical" href="https://jiweidong.github.io/2026/12/21/linux-mmap-lock-tlb-shootdown-java-deep-dive/index.html"><link rel="preconnect" href="//cdn.jsdelivr.net"/><link rel="preconnect" href="//busuanzi.ibruce.info"/><link rel="stylesheet" href="/css/index.css?v=5.6.1"><link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/@fortawesome/fontawesome-free@7.3.1/css/all.min.css"><script>
+    (() => {
+      
+    const saveToLocal = {
+      set: (key, value, ttl) => {
+        const data = { value }
+
+        if (ttl != null) {
+          data.expiry = Date.now() + ttl * 86400000
+        }
+
+        localStorage.setItem(key, JSON.stringify(data))
+      },
+      get: key => {
+        const itemStr = localStorage.getItem(key)
+        if (!itemStr) return
+
+        try {
+          const data = JSON.parse(itemStr)
+
+          if (data.expiry && Date.now() > data.expiry) {
+            localStorage.removeItem(key)
+            return
+          }
+
+          return data.value
+        } catch {
+          localStorage.removeItem(key)
+        }
+      }
+    }
+
+    const scriptCache = new Map()
+    const cssCache = new Map()
+    window.btf = {
+      saveToLocal,
+      getScript: (url, attr = {}) => {
+        if (scriptCache.has(url)) {
+          return scriptCache.get(url)
+        }
+
+        const promise = new Promise((resolve, reject) => {
+          const script = document.createElement('script')
+
+          script.src = url
+          script.async = true
+
+          for (const key in attr) {
+            script.setAttribute(key, attr[key])
+          }
+
+          script.onload = resolve
+          script.onerror = reject
+
+          document.head.appendChild(script)
+        })
+
+        scriptCache.set(url, promise)
+
+        return promise
+      },
+      getCSS: (url, id) => {
+        if (cssCache.has(url)) {
+          return cssCache.get(url)
+        }
+
+        const promise = new Promise((resolve, reject) => {
+          const link = document.createElement('link')
+
+          link.rel = 'stylesheet'
+          link.href = url
+
+          if (id) {
+            link.id = id
+          }
+
+          link.onload = resolve
+          link.onerror = reject
+
+          document.head.appendChild(link)
+        })
+
+        cssCache.set(url, promise)
+
+        return promise
+      },
+      addGlobalFn: (key, fn, name = false, parent = window) => {
+        if (!false && key.startsWith('pjax')) return
+        const globalFn = parent.globalFn || {}
+        globalFn[key] = globalFn[key] || {}
+        globalFn[key][name || Object.keys(globalFn[key]).length] = fn
+        parent.globalFn = globalFn
+      }
+    }
+  
+      
+      const metaThemeColor = document.querySelector('meta[name="theme-color"]')
+      const activateDarkMode = () => {
+        document.documentElement.dataset.theme = 'dark'
+        if (metaThemeColor !== null) {
+          metaThemeColor.setAttribute('content', '#0d0d0d')
+        }
+      }
+      const activateLightMode = () => {
+        document.documentElement.dataset.theme = 'light'
+        if (metaThemeColor !== null) {
+          metaThemeColor.setAttribute('content', '#ffffff')
+        }
+      }
+
+      btf.activateDarkMode = activateDarkMode
+      btf.activateLightMode = activateLightMode
+
+      const theme = saveToLocal.get('theme')
+    
+          theme === 'dark' ? activateDarkMode() : theme === 'light' ? activateLightMode() : null
+        
+      
+      const asideStatus = saveToLocal.get('aside-status')
+      if (asideStatus !== undefined) {
+        document.documentElement.classList.toggle('hide-aside', asideStatus === 'hide')
+      }
+    
+      
+    const detectApple = () => {
+      if (/iPad|iPhone|iPod|Macintosh/.test(navigator.userAgent)) {
+        document.documentElement.classList.add('apple')
+      }
+    }
+    detectApple()
+  
+    })()
+  </script><script>const GLOBAL_CONFIG = {
+  root: '/',
+  algolia: undefined,
+  localSearch: undefined,
+  translate: undefined,
+  highlight: {"plugin":"highlight.js","highlightCopy":true,"highlightLang":true,"highlightHeightLimit":false,"highlightFullpage":false,"highlightMacStyle":false},
+  copy: {
+    success: '复制成功',
+    error: '复制失败',
+    noSupport: '浏览器不支持'
+  },
+  relativeDate: {
+    homepage: false,
+    post: false
+  },
+  runtime: '',
+  dateSuffix: {
+    just: '刚刚',
+    min: '分钟前',
+    hour: '小时前',
+    day: '天前',
+    month: '个月前'
+  },
+  copyright: undefined,
+  lightbox: 'null',
+  Snackbar: undefined,
+  infinitegrid: {
+    js: 'https://cdn.jsdelivr.net/npm/@egjs/infinitegrid@4.13.0/dist/infinitegrid.min.js',
+    buttonText: '加载更多'
+  },
+  isPhotoFigcaption: false,
+  islazyloadPlugin: false,
+  isAnchor: false,
+  percent: {
+    toc: true,
+    rightside: false,
+  },
+  autoDarkmode: false
+}</script><script id="config-diff">var GLOBAL_CONFIG_SITE = {
+  title: '【性能调优】mmap_lock 与 TLB shootdown 深度解析：页表锁竞争、跨核 IPI 与 Java 侧的隐蔽延迟',
+  isHighlightShrink: false,
+  isToc: true,
+  pageType: 'post'
+}</script><link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/font-awesome/6.0.0-beta3/css/all.min.css"><meta name="generator" content="Hexo 8.1.2"></head><body><div id="sidebar"><div id="menu-mask"></div><div id="sidebar-menus"><div class="avatar-img text-center"><img src="/img/butterfly-icon.png" onerror="this.onerror=null;this.src='/img/friend_404.gif'" alt="avatar"/></div><div class="site-data text-center"><a href="/archives/"><div class="headline">文章</div><div class="length-num">1107</div></a><a href="/tags/"><div class="headline">标签</div><div class="length-num">1183</div></a><a href="/categories/"><div class="headline">分类</div><div class="length-num">265</div></a></div><div class="menus_items"><div class="menus_item"><a class="site-page" href="/"><i class="fa-fw fas fa-home"></i><span> 首页</span></a></div><div class="menus_item"><a class="site-page" href="/archives/"><i class="fa-fw fas fa-archive"></i><span> 归档</span></a></div><div class="menus_item"><a class="site-page" href="/categories/"><i class="fa-fw fas fa-folder-open"></i><span> 分类</span></a></div><div class="menus_item"><a class="site-page" href="/tags/"><i class="fa-fw fas fa-tags"></i><span> 标签</span></a></div><div class="menus_item"><a class="site-page" href="/about/"><i class="fa-fw fas fa-heart"></i><span> 关于</span></a></div></div></div></div><div class="post" id="body-wrap"><header class="post-bg" id="page-header"><nav id="nav"><span id="blog-info"><a class="nav-site-title" href="/"><span class="site-name">东哥的技术博客</span></a><a class="nav-page-title" href="/"><span class="site-name">【性能调优】mmap_lock 与 TLB shootdown 深度解析：页表锁竞争、跨核 IPI 与 Java 侧的隐蔽延迟</span><span class="site-name"><i class="fa-solid fa-circle-arrow-left"></i><span>  返回首页</span></span></a></span><div id="menus"><div class="menus_items"><div class="menus_item"><a class="site-page" href="/"><i class="fa-fw fas fa-home"></i><span> 首页</span></a></div><div class="menus_item"><a class="site-page" href="/archives/"><i class="fa-fw fas fa-archive"></i><span> 归档</span></a></div><div class="menus_item"><a class="site-page" href="/categories/"><i class="fa-fw fas fa-folder-open"></i><span> 分类</span></a></div><div class="menus_item"><a class="site-page" href="/tags/"><i class="fa-fw fas fa-tags"></i><span> 标签</span></a></div><div class="menus_item"><a class="site-page" href="/about/"><i class="fa-fw fas fa-heart"></i><span> 关于</span></a></div></div><div id="toggle-menu"><span class="site-page"><i class="fas fa-bars fa-fw"></i></span></div></div></nav><div id="post-info"><h1 class="post-title">【性能调优】mmap_lock 与 TLB shootdown 深度解析：页表锁竞争、跨核 IPI 与 Java 侧的隐蔽延迟</h1><div id="post-meta"><div class="meta-firstline"><span class="post-meta-date"><i class="far fa-calendar-alt fa-fw post-meta-icon"></i><span class="post-meta-label">发表于</span><time class="post-meta-date-created" datetime="2026-12-21T00:00:00.000Z" title="发表于 2026-12-21 08:00:00">2026-12-21</time><span class="post-meta-separator">|</span><i class="fas fa-history fa-fw post-meta-icon"></i><span class="post-meta-label">更新于</span><time class="post-meta-date-updated" datetime="2026-12-21T00:03:47.799Z" title="更新于 2026-12-21 08:03:47">2026-12-21</time></span><span class="post-meta-categories"><span class="post-meta-separator">|</span><i class="fas fa-inbox fa-fw post-meta-icon"></i><a class="post-meta-categories" href="/categories/%E6%80%A7%E8%83%BD%E8%B0%83%E4%BC%98/">性能调优</a></span></div><div class="meta-secondline"><span class="post-meta-separator">|</span><span class="post-meta-pv-cv" id="" data-flag-title=""><i class="far fa-eye fa-fw post-meta-icon"></i><span class="post-meta-label">浏览量:</span><span id="busuanzi_value_page_pv"><i class="fa-solid fa-spinner fa-spin"></i></span></span></div></div></div></header><main class="layout" id="content-inner"><div id="post"><article class="container post-content" id="article-container"><h1 id="【性能调优】mmap-lock-与-TLB-shootdown-深度解析"><a href="#【性能调优】mmap-lock-与-TLB-shootdown-深度解析" class="headerlink" title="【性能调优】mmap_lock 与 TLB shootdown 深度解析"></a>【性能调优】mmap_lock 与 TLB shootdown 深度解析</h1><h2 id="面试官：应用线程不多、CPU-也没跑满，但-P99-偶尔出现-20ms-的尖刺，你会往哪里查？"><a href="#面试官：应用线程不多、CPU-也没跑满，但-P99-偶尔出现-20ms-的尖刺，你会往哪里查？" class="headerlink" title="面试官：应用线程不多、CPU 也没跑满，但 P99 偶尔出现 20ms 的尖刺，你会往哪里查？"></a>面试官：应用线程不多、CPU 也没跑满，但 P99 偶尔出现 20ms 的尖刺，你会往哪里查？</h2><p>大部分人的第一反应是 GC、锁、慢 SQL、下游超时。这些都对，但有一条链路经常被忽略：<strong>内核的 <code>mmap_lock</code> 竞争，以及修改页表时触发的 TLB shootdown 跨核 IPI</strong>。</p>
+<p>它的特点是：<strong>不吃 CPU、不出现在 Java 火焰图里、日志也没有异常</strong>，只在多核机器上表现为”其他核都在等一个核改页表”。如果你只用 <code>jstack</code> 和 async-profiler 看 Java 栈，大概率什么都看不到。</p>
+<p>这篇文章把这条链路拆开：锁保护什么、谁在抢、TLB shootdown 为什么必须打断所有核、怎么用 tracepoint 抓到它，以及 Java 应用里哪些操作会制造它。</p>
+<hr>
+<h2 id="一、mmap-lock-保护的是什么"><a href="#一、mmap-lock-保护的是什么" class="headerlink" title="一、mmap_lock 保护的是什么"></a>一、mmap_lock 保护的是什么</h2><p>每个进程有一个 <code>mm_struct</code>，它描述这个进程的整个地址空间：</p>
+<figure class="highlight plaintext"><table><tr><td class="gutter"><pre><span class="line">1</span><br><span class="line">2</span><br><span class="line">3</span><br><span class="line">4</span><br><span class="line">5</span><br></pre></td><td class="code"><pre><span class="line">mm_struct</span><br><span class="line"> ├── mmap_lock            ← 读写信号量（旧名 mmap_sem，5.8 改名）</span><br><span class="line"> ├── mm_mt               ← VMA 树（虚拟内存区域：代码段、堆、栈、mmap 区）</span><br><span class="line"> ├── pgd                ← 页表根</span><br><span class="line"> └── mm_users / mm_count ← 引用计数（线程共享同一个 mm）</span><br></pre></td></tr></table></figure>
+
+<p><strong>同一个进程的所有线程共享同一个 <code>mm_struct</code>，因此也共享同一把 <code>mmap_lock</code>。</strong> 这一点很关键：它不是 per-thread 的，而是 per-process 的。</p>
+<p>锁的语义很简单：</p>
+<table>
+<thead>
+<tr>
+<th>操作</th>
+<th>锁类型</th>
+<th>典型路径</th>
+</tr>
+</thead>
+<tbody><tr>
+<td>缺页中断（major&#x2F;minor fault）</td>
+<td>读锁</td>
+<td>访问尚未映射的堆页、mmap 文件页</td>
+</tr>
+<tr>
+<td><code>mmap</code> &#x2F; <code>munmap</code></td>
+<td>写锁</td>
+<td>映射文件、线程栈创建&#x2F;销毁、JIT 代码区扩展</td>
+</tr>
+<tr>
+<td><code>mprotect</code></td>
+<td>写锁</td>
+<td>改权限，如 Metaspace 提交、JIT 代码段可执行化</td>
+</tr>
+<tr>
+<td><code>brk</code>（堆扩展）</td>
+<td>写锁</td>
+<td>glibc 小对象 arena 的堆扩展</td>
+</tr>
+<tr>
+<td><code>mremap</code></td>
+<td>写锁</td>
+<td>大块内存重映射</td>
+</tr>
+<tr>
+<td>部分 <code>madvise</code> 模式</td>
+<td>写锁或读锁</td>
+<td>回收、合并、NUMA hint</td>
+</tr>
+</tbody></table>
+<p>读锁之间可以并发——多个线程同时缺页没问题。<strong>但只要有写锁进来，所有读锁都要等；写锁也会等前面所有读锁释放。</strong> 在大量线程频繁缺页的应用里（比如刚启动的 JVM、正在加载大量类的服务、大量 mmap 文件的搜索服务），写锁等待时间会被放大成 P99 尖刺。</p>
+<hr>
+<h2 id="二、TLB-shootdown：改一个页表项，为什么要打断所有核"><a href="#二、TLB-shootdown：改一个页表项，为什么要打断所有核" class="headerlink" title="二、TLB shootdown：改一个页表项，为什么要打断所有核"></a>二、TLB shootdown：改一个页表项，为什么要打断所有核</h2><p>TLB（Translation Lookaside Buffer）是 CPU 里的地址翻译缓存。进程的页表变了，其他 CPU 上可能还缓存着旧的翻译。</p>
+<p>x86 上，如果一个 CPU 修改了某个进程的 PTE（取消映射、改权限、迁移物理页），它必须让<strong>其他所有可能正在运行该进程的 CPU</strong> 失效对应的 TLB 项。做法是发 IPI（处理器间中断）：</p>
+<figure class="highlight plaintext"><table><tr><td class="gutter"><pre><span class="line">1</span><br><span class="line">2</span><br><span class="line">3</span><br><span class="line">4</span><br><span class="line">5</span><br></pre></td><td class="code"><pre><span class="line">CPU0: munmap(page) → 修改 PTE → 需要 flush</span><br><span class="line">        ├─ send IPI to CPU1  → CPU1: 中断当前工作 → invlpg/flush → ack</span><br><span class="line">        ├─ send IPI to CPU2  → ...</span><br><span class="line">        └─ send IPI to CPU3  → ...</span><br><span class="line">CPU0: 等所有 ack 回来，才能认为旧翻译彻底失效</span><br></pre></td></tr></table></figure>
+
+<p>这就是 <strong>TLB shootdown</strong>。它的代价和两个因素成正比：</p>
+<ol>
+<li><strong>目标 CPU 数量</strong>：核越多，IPI 越多（虽然内核会做批量与范围优化，但跨 NUMA、跨核的 IPI 仍然昂贵）；</li>
+<li><strong>触发频率</strong>：每一次 <code>munmap</code>、<code>mprotect</code>、页迁移、THP 合并、KSM 合并，都可能导致一次全量或范围 flush。</li>
+</ol>
+<p>更麻烦的是：被 IPI 打断的 CPU 可能正在执行 Java 线程。<strong>中断处理本身不慢（微秒级），但”所有核同时被叫停”会让低延迟服务出现同步抖动。</strong> 如果你的服务对 P99 敏感，这条路径值得单独观测。</p>
+<hr>
+<h2 id="三、Java-进程里谁在制造-mmap-lock-写锁与-TLB-flush"><a href="#三、Java-进程里谁在制造-mmap-lock-写锁与-TLB-flush" class="headerlink" title="三、Java 进程里谁在制造 mmap_lock 写锁与 TLB flush"></a>三、Java 进程里谁在制造 mmap_lock 写锁与 TLB flush</h2><p>很多人以为 Java 只管堆，其实 JVM 自己就是 <code>mmap</code> 大户：</p>
+<table>
+<thead>
+<tr>
+<th>来源</th>
+<th>内核动作</th>
+<th>频率</th>
+</tr>
+</thead>
+<tbody><tr>
+<td>线程创建&#x2F;销毁</td>
+<td><code>pthread_create</code> → <code>mmap</code> 栈 + guard page</td>
+<td>高频（虚拟线程请用堆栈方案，平台线程才走这条路）</td>
+</tr>
+<tr>
+<td><code>FileChannel.map</code> &#x2F; <code>MappedByteBuffer</code></td>
+<td><code>mmap</code>（写锁）</td>
+<td>取决于业务，Lucene&#x2F;Kafka 索引、大文件处理很多</td>
+</tr>
+<tr>
+<td>MappedByteBuffer 释放</td>
+<td>GC 触发 Cleaner → <code>munmap</code>（写锁）</td>
+<td><strong>不可控</strong>，可能在 GC 时集中发生</td>
+</tr>
+<tr>
+<td>Metaspace 提交</td>
+<td><code>mprotect</code>（写锁）</td>
+<td>类加载高峰</td>
+</tr>
+<tr>
+<td>JIT 代码缓存扩展</td>
+<td><code>mprotect</code>（写锁）</td>
+<td>启动&#x2F;预热期</td>
+</tr>
+<tr>
+<td>G1 归还堆内存</td>
+<td><code>madvise(MADV_DONTNEED)</code></td>
+<td>定期 GC &#x2F; <code>G1PeriodicGCInterval</code></td>
+</tr>
+<tr>
+<td>glibc malloc 新 arena</td>
+<td><code>mmap</code> &#x2F; <code>mprotect</code></td>
+<td>线程多、分配模式碎</td>
+</tr>
+<tr>
+<td>THP &#x2F; KSM &#x2F; NUMA balancing</td>
+<td>页表修改 + flush</td>
+<td>后台线程，全机器范围</td>
+</tr>
+</tbody></table>
+<p>这里最容易被忽视的是 <strong><code>MappedByteBuffer</code> 的释放时机</strong>。Java 没有公开的 <code>unmap()</code>，映射区的释放依赖 <code>Cleaner</code> 在 GC 时执行；也就是说，<strong>什么时候 <code>munmap</code> 不是你决定的，是 GC 决定的</strong>。大量短生命周期的 <code>FileChannel.map</code> 会造成”平时没事，一次 GC 集中 unmap 几十个映射区”，于是 <code>mmap_lock</code> 写锁排队、TLB 批量 flush，其他线程的缺页全部卡住。</p>
+<blockquote>
+<p>反例代码（不要在生产这么写）：</p>
+<figure class="highlight java"><table><tr><td class="gutter"><pre><span class="line">1</span><br><span class="line">2</span><br><span class="line">3</span><br><span class="line">4</span><br><span class="line">5</span><br><span class="line">6</span><br></pre></td><td class="code"><pre><span class="line"><span class="keyword">for</span> (Path p : files) &#123;</span><br><span class="line">    <span class="keyword">try</span> (<span class="type">FileChannel</span> <span class="variable">ch</span> <span class="operator">=</span> FileChannel.open(p, READ)) &#123;</span><br><span class="line">        <span class="type">MappedByteBuffer</span> <span class="variable">buf</span> <span class="operator">=</span> ch.map(READ_ONLY, <span class="number">0</span>, ch.size());</span><br><span class="line">        process(buf);   <span class="comment">// map 完就丢引用，unmap 等 GC</span></span><br><span class="line">    &#125;</span><br><span class="line">&#125;</span><br></pre></td></tr></table></figure>
+
+<p>每个文件都 <code>mmap</code> 一次，<code>munmap</code> 全部堆到 GC。文件数量一多，<code>/proc/&lt;pid&gt;/status</code> 里的 <code>VmPTE</code> 会明显上涨。</p>
+</blockquote>
+<hr>
+<h2 id="四、怎么观测：三个入口，从粗到细"><a href="#四、怎么观测：三个入口，从粗到细" class="headerlink" title="四、怎么观测：三个入口，从粗到细"></a>四、怎么观测：三个入口，从粗到细</h2><h3 id="4-1-先看全局计数"><a href="#4-1-先看全局计数" class="headerlink" title="4.1 先看全局计数"></a>4.1 先看全局计数</h3><figure class="highlight bash"><table><tr><td class="gutter"><pre><span class="line">1</span><br><span class="line">2</span><br><span class="line">3</span><br><span class="line">4</span><br><span class="line">5</span><br><span class="line">6</span><br><span class="line">7</span><br><span class="line">8</span><br></pre></td><td class="code"><pre><span class="line"><span class="comment"># TLB shootdown 相关的 IPI 次数（x86）</span></span><br><span class="line">grep -E <span class="string">&quot;TLB|NMI&quot;</span> /proc/interrupts</span><br><span class="line"></span><br><span class="line"><span class="comment"># 内核的 TLB flush 统计（不同内核版本字段略有差异）</span></span><br><span class="line">grep -E <span class="string">&quot;nr_tlb&quot;</span> /proc/vmstat</span><br><span class="line"></span><br><span class="line"><span class="comment"># 进程页表占用</span></span><br><span class="line">grep VmPTE /proc/&lt;pid&gt;/status</span><br></pre></td></tr></table></figure>
+
+<p><code>VmPTE</code> 持续上涨说明页表本身在膨胀（大量映射、THP 拆分、碎片化），这是 <code>mmap_lock</code> 竞争的前置信号。</p>
+<h3 id="4-2-用-tracepoint-抓锁等待"><a href="#4-2-用-tracepoint-抓锁等待" class="headerlink" title="4.2 用 tracepoint 抓锁等待"></a>4.2 用 tracepoint 抓锁等待</h3><p><code>mmap_lock</code> 有一组 tracepoint：</p>
+<figure class="highlight bash"><table><tr><td class="gutter"><pre><span class="line">1</span><br><span class="line">2</span><br><span class="line">3</span><br></pre></td><td class="code"><pre><span class="line"><span class="comment"># 抓 10 秒，看谁在等锁、等了多久</span></span><br><span class="line">perf record -e <span class="string">&#x27;mmap_lock:*&#x27;</span> -a -- <span class="built_in">sleep</span> 10</span><br><span class="line">perf script | <span class="built_in">head</span> -50</span><br></pre></td></tr></table></figure>
+
+<p>事件包括 <code>mmap_lock_start_locking</code>、<code>mmap_lock_acquire_returned</code>、<code>mmap_lock_released</code>。重点看 <code>acquire_returned</code> 的返回值与调用栈：如果大量线程在 <code>page_fault</code> 路径上等读锁，而写锁持有者是 <code>munmap</code>&#x2F;<code>mprotect</code>，基本就锁定了。</p>
+<p>TLB flush 也有 tracepoint：</p>
+<figure class="highlight bash"><table><tr><td class="gutter"><pre><span class="line">1</span><br><span class="line">2</span><br></pre></td><td class="code"><pre><span class="line">perf record -e <span class="string">&#x27;tlb:tlb_flush&#x27;</span> -a -- <span class="built_in">sleep</span> 10</span><br><span class="line">perf script</span><br></pre></td></tr></table></figure>
+
+<p><code>tlb_flush</code> 的参数里有 <code>reason</code>、<code>pages</code>、<code>addr</code>。<code>pages</code> 很大且 <code>reason</code> 指向 <code>munmap</code> &#x2F; <code>mprotect</code> &#x2F; <code>migration</code> 时，说明你在做”大范围页表变更”。</p>
+<h3 id="4-3-在-Java-侧看关联现象"><a href="#4-3-在-Java-侧看关联现象" class="headerlink" title="4.3 在 Java 侧看关联现象"></a>4.3 在 Java 侧看关联现象</h3><p>Java 火焰图看不到内核锁等待（除非用 perf 采内核栈）。可以配合：</p>
+<figure class="highlight bash"><table><tr><td class="gutter"><pre><span class="line">1</span><br><span class="line">2</span><br><span class="line">3</span><br><span class="line">4</span><br><span class="line">5</span><br></pre></td><td class="code"><pre><span class="line"><span class="comment"># 每 2 秒采样一次线程状态，观察是否有大量线程卡在 RUNNABLE 但 CPU 不涨</span></span><br><span class="line">jcmd &lt;pid&gt; Thread.<span class="built_in">print</span> &gt; /tmp/td-$(<span class="built_in">date</span> +%s).txt</span><br><span class="line"></span><br><span class="line"><span class="comment"># 同时看内核栈</span></span><br><span class="line">perf record -g -e <span class="string">&#x27;mmap_lock:mmap_lock_acquire_returned&#x27;</span> -a -- <span class="built_in">sleep</span> 10</span><br></pre></td></tr></table></figure>
+
+<p>如果 <code>Thread.print</code> 里大量线程停在 <code>FileChannel.map</code>、<code>ClassLoader.defineClass</code>、<code>Unsafe.allocateMemory</code>、<code>Thread.start</code> 附近，而 CPU 使用率不高，就要怀疑页表锁而不是业务锁。</p>
+<hr>
+<h2 id="五、一个真实形态：GC-集中-unmap-引发的尖刺"><a href="#五、一个真实形态：GC-集中-unmap-引发的尖刺" class="headerlink" title="五、一个真实形态：GC 集中 unmap 引发的尖刺"></a>五、一个真实形态：GC 集中 unmap 引发的尖刺</h2><p>假设一个日志&#x2F;文档处理服务，每分钟打开 2000 个小文件做 <code>FileChannel.map</code> 只读扫描。现象：</p>
+<ul>
+<li>平时 P99 8ms；</li>
+<li>每隔几分钟出现 30~80ms 的尖刺，持续几百毫秒；</li>
+<li>GC 日志显示尖刺与一次 Young GC 时间接近，但 GC 停顿只有 15ms，解释不了 80ms；</li>
+<li><code>grep TLB /proc/interrupts</code> 在尖刺时刻跳得很快；</li>
+<li><code>VmPTE</code> 在两次 GC 之间持续上涨，GC 后回落。</li>
+</ul>
+<p>原因链：</p>
+<figure class="highlight plaintext"><table><tr><td class="gutter"><pre><span class="line">1</span><br><span class="line">2</span><br><span class="line">3</span><br><span class="line">4</span><br><span class="line">5</span><br><span class="line">6</span><br><span class="line">7</span><br></pre></td><td class="code"><pre><span class="line">大量 MappedByteBuffer 等待回收</span><br><span class="line">        ↓</span><br><span class="line">Young GC 触发 Cleaner → 批量 munmap</span><br><span class="line">        ↓</span><br><span class="line">mmap_lock 写锁 + 大范围 TLB shootdown</span><br><span class="line">        ↓</span><br><span class="line">其他线程缺页/映射操作排队，P99 抬高</span><br></pre></td></tr></table></figure>
+
+<p>治理方式不是”调大堆”，而是<strong>减少映射区数量与生命周期抖动</strong>：</p>
+<ol>
+<li>小块文件用 <code>FileChannel.read</code> + 复用 <code>ByteBuffer</code>，不要 <code>map</code>；</li>
+<li>必须 <code>map</code> 的大文件，复用映射（按文件缓存 <code>MappedByteBuffer</code>），不要每次请求新建；</li>
+<li>需要对映射区做批量处理时，控制单批数量，避免一次 GC 回收上千个映射；</li>
+<li>在容器里给足 <code>VmPTE</code> 预算（页表也计入 cgroup memory），否则会先撞到内存上限。</li>
+</ol>
+<hr>
+<h2 id="六、治理清单：把页表操作从热路径上挪走"><a href="#六、治理清单：把页表操作从热路径上挪走" class="headerlink" title="六、治理清单：把页表操作从热路径上挪走"></a>六、治理清单：把页表操作从热路径上挪走</h2><table>
+<thead>
+<tr>
+<th>问题</th>
+<th>建议</th>
+</tr>
+</thead>
+<tbody><tr>
+<td>线程频繁创建销毁</td>
+<td>使用有界线程池；不要每请求 <code>new Thread</code>；虚拟线程不要被 pin 在 <code>synchronized</code> 里</td>
+</tr>
+<tr>
+<td>大量小文件 mmap</td>
+<td>改用 <code>read</code> + 复用 buffer，或合并成大文件一次映射</td>
+</tr>
+<tr>
+<td>MappedByteBuffer 不可控释放</td>
+<td>缓存映射区；框架层（Lucene <code>MMapDirectory</code>）已有复用，不要自己再造轮子</td>
+</tr>
+<tr>
+<td>Metaspace 反复扩缩</td>
+<td>预热类加载、固定 <code>-XX:MetaspaceSize</code> 初始值，减少提交抖动</td>
+</tr>
+<tr>
+<td>malloc arena 过多</td>
+<td><code>MALLOC_ARENA_MAX=2~4</code>（与 Day 24 的 glibc arena 篇配合看）</td>
+</tr>
+<tr>
+<td>THP 后台合并</td>
+<td>对延迟敏感服务用 <code>madvise</code> 模式，避免 <code>always</code>；见 THP 专篇</td>
+</tr>
+<tr>
+<td>NUMA balancing</td>
+<td>确认 <code>kernel.numa_balancing</code> 是否在频繁迁移页（会改 PTE + flush）</td>
+</tr>
+<tr>
+<td>观测缺失</td>
+<td>把 <code>TLB</code> 中断率、<code>nr_tlb_*</code>、<code>VmPTE</code> 接进 Micrometer</td>
+</tr>
+</tbody></table>
+<p>一个可落地的 Java 侧指标采集片段：</p>
+<figure class="highlight java"><table><tr><td class="gutter"><pre><span class="line">1</span><br><span class="line">2</span><br><span class="line">3</span><br><span class="line">4</span><br><span class="line">5</span><br><span class="line">6</span><br><span class="line">7</span><br><span class="line">8</span><br><span class="line">9</span><br><span class="line">10</span><br><span class="line">11</span><br><span class="line">12</span><br><span class="line">13</span><br><span class="line">14</span><br><span class="line">15</span><br><span class="line">16</span><br><span class="line">17</span><br><span class="line">18</span><br><span class="line">19</span><br><span class="line">20</span><br></pre></td><td class="code"><pre><span class="line"><span class="keyword">public</span> <span class="keyword">record</span> <span class="title class_">MemoryKernelMetrics</span><span class="params">(<span class="type">long</span> vmPteKb, <span class="type">long</span> tlbInterrupts)</span> &#123;&#125;</span><br><span class="line"></span><br><span class="line"><span class="keyword">public</span> <span class="keyword">static</span> MemoryKernelMetrics <span class="title function_">sample</span><span class="params">()</span> <span class="keyword">throws</span> IOException &#123;</span><br><span class="line">    <span class="type">long</span> <span class="variable">vmPte</span> <span class="operator">=</span> <span class="number">0</span>;</span><br><span class="line">    <span class="keyword">for</span> (String line : Files.readAllLines(Path.of(<span class="string">&quot;/proc/self/status&quot;</span>))) &#123;</span><br><span class="line">        <span class="keyword">if</span> (line.startsWith(<span class="string">&quot;VmPTE:&quot;</span>)) &#123;</span><br><span class="line">            vmPte = Long.parseLong(line.replaceAll(<span class="string">&quot;\\D+&quot;</span>, <span class="string">&quot;&quot;</span>));</span><br><span class="line">        &#125;</span><br><span class="line">    &#125;</span><br><span class="line">    <span class="type">long</span> <span class="variable">tlb</span> <span class="operator">=</span> <span class="number">0</span>;</span><br><span class="line">    <span class="keyword">for</span> (String line : Files.readAllLines(Path.of(<span class="string">&quot;/proc/interrupts&quot;</span>))) &#123;</span><br><span class="line">        String[] cols = line.trim().split(<span class="string">&quot;\\s+&quot;</span>);</span><br><span class="line">        <span class="keyword">if</span> (cols.length &gt; <span class="number">1</span> &amp;&amp; cols[<span class="number">0</span>].startsWith(<span class="string">&quot;TLB:&quot;</span>)) &#123;</span><br><span class="line">            <span class="keyword">for</span> (<span class="type">int</span> <span class="variable">i</span> <span class="operator">=</span> <span class="number">1</span>; i &lt; cols.length; i++) &#123;</span><br><span class="line">                <span class="keyword">if</span> (cols[i].matches(<span class="string">&quot;\\d+&quot;</span>)) tlb += Long.parseLong(cols[i]);</span><br><span class="line">            &#125;</span><br><span class="line">        &#125;</span><br><span class="line">    &#125;</span><br><span class="line">    <span class="keyword">return</span> <span class="keyword">new</span> <span class="title class_">MemoryKernelMetrics</span>(vmPte, tlb);</span><br><span class="line">&#125;</span><br></pre></td></tr></table></figure>
+
+<p>把它按 10s 采样打进日志&#x2F;监控：<code>VmPTE</code> 斜率异常 + <code>TLB</code> 中断速率突增，是可以提前发现问题的组合信号。</p>
+<hr>
+<h2 id="七、面试追问"><a href="#七、面试追问" class="headerlink" title="七、面试追问"></a>七、面试追问</h2><p><strong>Q1：<code>mmap_lock</code> 是读写锁，读锁不是可以并发吗？为什么还会成瓶颈？</strong><br>读锁并发，但写锁是排他的。更关键的是<strong>写锁会阻塞后续所有读锁</strong>：大量缺页线程排在写锁后面，形成”读锁长队”。而且写锁持有者可能在 <code>munmap</code> 大范围映射，持锁时间不短。</p>
+<p><strong>Q2：为什么 <code>mmap</code> 比 <code>read</code> 快，但高并发下反而可能更慢？</strong><br><code>mmap</code> 省掉了内核到用户态的一次拷贝，但代价是<strong>缺页中断也要拿 <code>mmap_lock</code> 读锁</strong>，并且映射区释放走 GC&#x2F;Cleaner，时机不可控。高并发、小文件、短生命周期场景下，锁竞争和页表维护成本会超过拷贝收益。</p>
+<p><strong>Q3：TLB shootdown 和 CPU 缓存一致性是一回事吗？</strong><br>不是。TLB shootdown 是<strong>地址翻译缓存</strong>失效，靠 IPI 通知其他核；缓存一致性（MESI）是<strong>数据缓存行</strong>一致性，靠总线&#x2F;目录协议。两者都会造成核间干扰，但机制不同。</p>
+<p><strong>Q4：容器里 <code>VmPTE</code> 算谁的内存？</strong><br>算进程的匿名内存，会计入 cgroup memory。页表膨胀不仅影响性能，也可能把容器推到 <code>memory.max</code> 触发 OOM。大内存 + 大量小映射的容器要特别小心。</p>
+<p><strong>Q5：能不能关掉 TLB shootdown？</strong><br>不能。这是正确性要求：旧翻译不失效会导致访问已释放页，属于内存安全 bug。能做的只有减少页表变更频率和范围（批量、复用、避免无谓的 <code>mprotect</code>&#x2F;<code>munmap</code>）。</p>
+<hr>
+<h2 id="结语"><a href="#结语" class="headerlink" title="结语"></a>结语</h2><p><code>mmap_lock</code> 和 TLB shootdown 是”Java 性能问题”里最像”玄学”的一类：火焰图上看不见、日志里没有、CPU 也不高，但延迟尖刺真实存在。</p>
+<p>记住三个判断点：</p>
+<ol>
+<li><strong>看 <code>VmPTE</code> 和 <code>TLB</code> 中断</strong>，先确认是不是页表侧的问题；</li>
+<li><strong>找 <code>mmap</code>&#x2F;<code>munmap</code>&#x2F;<code>mprotect</code> 的来源</strong>，尤其是短生命周期映射和高频线程创建；</li>
+<li><strong>把映射区变成可复用资产</strong>，而不是每次请求的临时产物。</li>
+</ol>
+<p>很多”GC 背锅”的尖刺，最后查到的都是这些不起眼的页表操作。下次再遇到”说不清原因的 P99”，不妨先把 <code>perf record -e &#39;mmap_lock:*&#39;</code> 打开看一眼。</p>
+</article><div class="post-copyright"><div class="post-copyright__author"><span class="post-copyright-meta"><i class="fas fa-circle-user fa-fw"></i>文章作者: </span><span class="post-copyright-info"><a href="https://jiweidong.github.io">东哥</a></span></div><div class="post-copyright__type"><span class="post-copyright-meta"><i class="fas fa-square-arrow-up-right fa-fw"></i>文章链接: </span><span class="post-copyright-info"><a href="https://jiweidong.github.io/2026/12/21/linux-mmap-lock-tlb-shootdown-java-deep-dive/">https://jiweidong.github.io/2026/12/21/linux-mmap-lock-tlb-shootdown-java-deep-dive/</a></span></div><div class="post-copyright__notice"><span class="post-copyright-meta"><i class="fas fa-circle-exclamation fa-fw"></i>版权声明: </span><span class="post-copyright-info">本博客所有文章除特别声明外，均采用 <a href="https://creativecommons.org/licenses/by-nc-sa/4.0/" target="_blank">CC BY-NC-SA 4.0</a> 许可协议。转载请注明来源 <a href="https://jiweidong.github.io" target="_blank">东哥的技术博客</a>！</span></div></div><div class="tag_share"><div class="post-meta__tag-list"><a class="post-meta__tags" href="/tags/%E9%9D%A2%E8%AF%95/">面试</a><a class="post-meta__tags" href="/tags/%E6%80%A7%E8%83%BD%E4%BC%98%E5%8C%96/">性能优化</a><a class="post-meta__tags" href="/tags/JVM/">JVM</a><a class="post-meta__tags" href="/tags/Linux/">Linux</a><a class="post-meta__tags" href="/tags/mmap-lock/">mmap_lock</a><a class="post-meta__tags" href="/tags/TLB/">TLB</a></div><div class="post-share"><div class="social-share" data-image="/img/butterfly-icon.png" data-sites="facebook,x,wechat,weibo,qq"></div><link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/butterfly-extsrc@1.1.6/sharejs/dist/css/share.min.css" media="print" onload="this.media='all'"><script src="https://cdn.jsdelivr.net/npm/butterfly-extsrc@1.1.6/sharejs/dist/js/social-share.min.js" defer></script></div></div><nav class="pagination-post" id="pagination"><a class="pagination-related" href="/2026/12/21/nginx-dynamic-dns-resolver-upstream-resolve-deep-practice/" title="【Nginx 实战】动态 DNS 解析与上游刷新深度实战：resolver、resolve 参数与变量 proxy_pass 的边界"><div class="cover" style="background: var(--default-bg-color)"></div><div class="info"><div class="info-1"><div class="info-item-1">上一篇</div><div class="info-item-2">【Nginx 实战】动态 DNS 解析与上游刷新深度实战：resolver、resolve 参数与变量 proxy_pass 的边界</div></div><div class="info-2"><div class="info-item-1">【Nginx 实战】动态 DNS 解析与上游刷新深度实战面试官：K8s 里 Pod 扩缩容了，为什么 Nginx 还往老 Pod 发请求？因为Nginx 默认只在启动&#x2F;重载时解析一次 upstream 域名，然后把 IP 缓存到进程生命周期结束。Pod 重建后 IP 变了，但 Nginx 不知道，继续打旧 IP，直到你 nginx -s reload——或者连接超时被重试到新 IP。 这个问题在物理机时代不明显（IP 稳定），在 K8s 里是高频故障：滚动发布、节点漂移、HPA 扩容都会换 IP。这篇把 Nginx 的 DNS 解析机制讲透，给出三种方案的边界与配置。  一、Nginx 什么时候解析域名1.1 静态 upstream：启动时解析一次123456789upstream app_backend &#123;    server app.default.svc.cluster.local:8080;&#125;server &#123;    location / &#123;        proxy_pass http://app_backend;    ...</div></div></div></a><a class="pagination-related" href="/2026/12/20/mysql-binlog-cache-transaction-cache-deep-dive/" title="【MySQL 底层】binlog 事务缓存深度解析：binlog_cache_size、临时文件落盘与 binlog_cache_disk_use 治理"><div class="cover" style="background: var(--default-bg-color)"></div><div class="info text-right"><div class="info-1"><div class="info-item-1">下一篇</div><div class="info-item-2">【MySQL 底层】binlog 事务缓存深度解析：binlog_cache_size、临时文件落盘与 binlog_cache_disk_use 治理</div></div><div class="info-2"><div class="info-item-1">【MySQL 底层】binlog 事务缓存深度解析面试官：一个事务的 binlog 是怎么进到 binlog 文件里的？是边执行边写吗？很多人答「提交的时候写 binlog」。这句话没错，但漏掉了中间那一层——binlog cache。漏掉这一层，就解释不了下面这些线上现象：  Binlog_cache_disk_use 一直在涨，/tmp 莫名其妙被写满； 一批 5 万行的 INSERT ... SELECT 提交特别慢，但 CPU 和磁盘 util 都不高； 有人把 binlog_cache_size 从 32K 调到 512M，结果内存先炸了； 同样的批量任务，在开发环境很快，在从库上更慢。  这篇把 binlog 缓存这条链路拆开：两个缓存、三级存储、一组状态变量、一个真实的大事务治理方案。  一、binlog 写入路径：cache 是必经的一站一个事务在 InnoDB 里执行时，redo 是边做边写的（log buffer → redo 文件），但 binlog 不是。binlog 是逻辑日志，必须保证「一个事务的 binlog 是一个完整整体」——要么全部写进 bin...</div></div></div></a></nav><div class="relatedPosts"><div class="headline"><i class="fas fa-thumbs-up fa-fw"></i><span>相关推荐</span></div><div class="relatedPosts-list"><a class="pagination-related" href="/2026/12/20/linux-ksm-memory-dedup-java-deep-dive/" title="【性能调优】Linux KSM 内存去重深度解析：MADV_MERGEABLE、页合并路径与 Java 场景的真实边界"><div class="cover" style="background: var(--default-bg-color)"></div><div class="info text-center"><div class="info-1"><div class="info-item-1"><i class="far fa-calendar-alt fa-fw"></i> 2026-12-20</div><div class="info-item-2">【性能调优】Linux KSM 内存去重深度解析：MADV_MERGEABLE、页合并路径与 Java 场景的真实边界</div></div><div class="info-2"><div class="info-item-1">【性能调优】Linux KSM 内存去重深度解析面试官：容器内存超卖了 2 倍，有人说开 KSM 就能把内存省出来，你怎么看？先给结论：KSM 能省内存，但在”跑 Java 容器”这个场景里，它大概率省不到你想要的那部分内存——因为 KSM 只扫描被 madvise(MADV_MERGEABLE) 显式标记过的匿名私有 VMA，而 JVM 的堆从来没有做过这个标记。 这个结论需要把 KSM 的实现路径走一遍才能说清楚。这篇就干这件事：机制、参数、收益公式、成本模型，以及 Java 场景的三个边界。  一、KSM 是什么：一个用 CPU 换内存的老内核线程KSM（Kernel Samepage Merging）2009 年进入 Linux（2.6.32）。它做的事情非常朴素：  周期性扫描被标记为”可合并”的匿名私有页，发现内容完全相同的两页，就把它们合并成一份物理页，所有映射都指向这一份；之后任何一方写入时，触发正常的写时复制（COW），各自恢复独立。  这就是”去重”。理论上，10 个完全同构的 1GB 进程能省掉 9GB。 代价同样朴素：要扫描、要算校验和、要建索引、要COW...</div></div></div></a><a class="pagination-related" href="/2026/11/06/jvm-jit-intrinsics-intrinsiccandidate-deep-dive/" title="【JVM 底层】JIT Intrinsic 内建函数深度解析：为什么 System.arraycopy 比手写循环快 8 倍"><div class="cover" style="background: var(--default-bg-color)"></div><div class="info text-center"><div class="info-1"><div class="info-item-1"><i class="far fa-calendar-alt fa-fw"></i> 2026-11-06</div><div class="info-item-2">【JVM 底层】JIT Intrinsic 内建函数深度解析：为什么 System.arraycopy 比手写循环快 8 倍</div></div><div class="info-2"><div class="info-item-1">【JVM 底层】JIT Intrinsic 内建函数深度解析前言：一个让我怀疑人生的压测结果去年做一个日志采集 Agent 的性能优化，场景很朴素：把 ByteBuffer 里的字节搬到一个 4KB 的临时数组，然后做一次查找。我最初写的是手写 for 循环： 1234byte[] dst = new byte[len];for (int i = 0; i &lt; len; i++) &#123;    dst[i] = src[i];&#125;  同事实在看不下去，换成了 System.arraycopy(src, 0, dst, 0, len)。JMH 跑下来，吞吐差了 8 倍。 我当时的第一反应是”JIT 应该会把我的循环优化成一样啊”。答案是不会。因为 System.arraycopy 走的是 Intrinsic（内建函数） 通道——JIT 根本不去优化它的 Java 方法体，而是直接用一段手写的汇编 stub 把那句调用整个替换掉。你的 Java 循环优化得再好，也是在”普通编译器优化”的天花板下比赛，而 intrinsic 直接换了一条赛道。 这篇文章把 intr...</div></div></div></a><a class="pagination-related" href="/2026/12/21/linux-perf-mem-c2c-numa-memory-latency-deep-dive/" title="【性能调优】perf mem 与 perf c2c 深度实战：访存延迟、NUMA 远程内存与伪共享的硬件级归因"><div class="cover" style="background: var(--default-bg-color)"></div><div class="info text-center"><div class="info-1"><div class="info-item-1"><i class="far fa-calendar-alt fa-fw"></i> 2026-12-21</div><div class="info-item-2">【性能调优】perf mem 与 perf c2c 深度实战：访存延迟、NUMA 远程内存与伪共享的硬件级归因</div></div><div class="info-2"><div class="info-item-1">【性能调优】perf mem 与 perf c2c 深度实战面试官：CPU 利用率不高、GC 也正常，但吞吐上不去，你怎么证明瓶颈在内存访问？“缓存未命中”四个字谁都会说，但面试官接着问：你怎么知道是哪一行代码、哪个变量、在 L1&#x2F;L2&#x2F;L3&#x2F;DRAM&#x2F;远程 NUMA 的哪一层慢？ 这时候光靠 perf top 看热点函数不够——热点函数可能是无辜的，它只是执行了那条访问内存的指令。 perf mem 和 perf c2c 就是干这件事的：  perf mem：基于 PEBS&#x2F;IBS 的访存采样，告诉你每次访问落在哪一级缓存、延迟多高、哪个符号； perf c2c：专门抓缓存行在核间来回传递（HITM），是伪共享与争用的硬件级证据。  这篇讲清楚两者的原理、命令、Java 场景的坑，以及怎么把采样结果翻译成优化动作。  一、perf mem：把”慢”拆成访存层级1.1 原理：PEBS 记录的 data source普通 perf record 采的是指令指针（IP）和调用栈；perf mem 在此基础上让硬件额外记录这次访存的数据...</div></div></div></a><a class="pagination-related" href="/2026/09/25/javac-compiler-principle-desugar-deep-dive/" title="【Java 核心】javac 编译原理深度解析：从源码到字节码的完整链路与语法糖揭秘"><div class="cover" style="background: var(--default-bg-color)"></div><div class="info text-center"><div class="info-1"><div class="info-item-1"><i class="far fa-calendar-alt fa-fw"></i> 2026-09-25</div><div class="info-item-2">【Java 核心】javac 编译原理深度解析：从源码到字节码的完整链路与语法糖揭秘</div></div><div class="info-2"><div class="info-item-1">【Java 核心】javac 编译原理深度解析：从源码到字节码的完整链路与语法糖揭秘面试官：一行 Java 代码是怎么变成 class 文件的？面试官推过来一行代码： 123456789public class Demo &#123;    public static String f(List&lt;String&gt; list) &#123;        int sum = 0;        for (String s : list) &#123;            sum += Integer.parseInt(s);        &#125;        return &quot;sum=&quot; + sum;    &#125;&#125;  「你说说，这段代码编译之后，字节码里还能看到 for-each 吗？泛型 List&lt;String&gt; 里的 String 还在吗？&quot;sum=&quot; + sum 是怎么拼接的？」 很多人能背出「编译期、运行期、字节码、JVM」，但一旦问到 javac 到底做了哪几步、语法糖是在哪一步被抹掉...</div></div></div></a><a class="pagination-related" href="/2026/08/27/jvm-remembered-set-card-table-deep-dive/" title="【JVM 底层】记忆集与卡表深度解析：跨代引用追踪与 GC 的底层机制"><div class="cover" style="background: var(--default-bg-color)"></div><div class="info text-center"><div class="info-1"><div class="info-item-1"><i class="far fa-calendar-alt fa-fw"></i> 2026-08-27</div><div class="info-item-2">【JVM 底层】记忆集与卡表深度解析：跨代引用追踪与 GC 的底层机制</div></div><div class="info-2"><div class="info-item-1">【JVM 底层】记忆集与卡表深度解析：跨代引用追踪与 GC 的底层机制面试官：老年代对象引用新生代对象，Minor GC 是怎么找到它的？这几乎是 JVM 面试中最容易被问倒的问题之一。大多数人知道分代收集，知道 Minor GC 只扫新生代，但很少有人能说清楚：当老年代对象引用了新生代对象时，Minor GC 凭什么不漏掉这个”活”对象？ 答案就是今天的主角：记忆集（Remembered Set）与卡表（Card Table）。这是 G1、CMS 等几乎所有分代收集器的地基，也是理解写屏障、G1 RSet 的必经之路。 一、问题起源：分代收集的”跨代引用”难题1.1 分代收集的前提JVM 堆被划分为新生代（Eden + Survivor）和老年代，新生代对象朝生夕灭，于是有了 Minor GC（只回收新生代）。但这里藏着一个致命问题：  Minor GC 要判断新生代对象是否存活，就必须知道”有没有别的对象引用它”。如果只扫描新生代内部，那么被老年代对象引用的新生代对象会被误判为垃圾——这会导致活对象被错误回收，程序直接崩溃。  1.2 最笨的解法：全堆扫描最直接的做法是 Mi...</div></div></div></a><a class="pagination-related" href="/2026/08/23/java-overload-override-jvm-dispatch-deep-dive/" title="【Java 基础】重载 vs 重写深度解析：从语法规则到 JVM 方法分派机制"><div class="cover" style="background: var(--default-bg-color)"></div><div class="info text-center"><div class="info-1"><div class="info-item-1"><i class="far fa-calendar-alt fa-fw"></i> 2026-08-23</div><div class="info-item-2">【Java 基础】重载 vs 重写深度解析：从语法规则到 JVM 方法分派机制</div></div><div class="info-2"><div class="info-item-1">【Java 基础】重载 vs 重写深度解析：从语法规则到 JVM 方法分派机制面试官：重载（Overload）和重写（Override）有什么区别？ 这道题几乎是 Java 面试的”开胃菜”，但大多数人的答案停留在”参数列表不同 vs 方法签名相同”的语法层面。真正拉开差距的是追问：JVM 如何决定调用哪个重载方法？多态调用在字节码层面怎么实现？ 本文带你从语法规则一路挖到 JVM 方法分派机制。  一、语法规则：先分清”是什么”1.1 重载（Overload）：同一个类中方法名相同，参数列表不同12345678910111213141516public class Calculator &#123;    public int add(int a, int b) &#123;        return a + b;    &#125;    public double add(double a, double b) &#123;   // ✅ 参数类型不同        return a + b;    &#125;    public int add(int a, int ...</div></div></div></a></div></div></div><div class="aside-content" id="aside-content"><div class="card-widget card-info text-center"><div class="avatar-img"><img src="/img/butterfly-icon.png" onerror="this.onerror=null;this.src='/img/friend_404.gif'" alt="avatar"/></div><div class="author-info-name">东哥</div><div class="author-info-description">Java、SpringBoot、后端技术分享</div><div class="site-data"><a href="/archives/"><div class="headline">文章</div><div class="length-num">1107</div></a><a href="/tags/"><div class="headline">标签</div><div class="length-num">1183</div></a><a href="/categories/"><div class="headline">分类</div><div class="length-num">265</div></a></div><a id="card-info-btn" target="_blank" rel="noopener" href="https://github.com/jiweidong"><i class="fab fa-github"></i><span>关注我</span></a><div class="card-info-social-icons"><a class="social-icon" href="https://github.com/jiweidong" target="_blank" title="GitHub"><i class="fab fa-github" style="color: #24292e;"></i></a></div></div><div class="card-widget card-announcement"><div class="item-headline"><i class="fas fa-bullhorn fa-shake"></i><span>公告</span></div><div class="announcement_content">欢迎来到我的博客！分享技术和生活。</div></div><div class="sticky_layout"><div class="card-widget" id="card-toc"><div class="item-headline"><i class="fas fa-stream"></i><span>目录</span><span class="toc-percentage"></span></div><div class="toc-content"><ol class="toc"><li class="toc-item toc-level-1"><a class="toc-link" href="#%E3%80%90%E6%80%A7%E8%83%BD%E8%B0%83%E4%BC%98%E3%80%91mmap-lock-%E4%B8%8E-TLB-shootdown-%E6%B7%B1%E5%BA%A6%E8%A7%A3%E6%9E%90"><span class="toc-number">1.</span> <span class="toc-text">【性能调优】mmap_lock 与 TLB shootdown 深度解析</span></a><ol class="toc-child"><li class="toc-item toc-level-2"><a class="toc-link" href="#%E9%9D%A2%E8%AF%95%E5%AE%98%EF%BC%9A%E5%BA%94%E7%94%A8%E7%BA%BF%E7%A8%8B%E4%B8%8D%E5%A4%9A%E3%80%81CPU-%E4%B9%9F%E6%B2%A1%E8%B7%91%E6%BB%A1%EF%BC%8C%E4%BD%86-P99-%E5%81%B6%E5%B0%94%E5%87%BA%E7%8E%B0-20ms-%E7%9A%84%E5%B0%96%E5%88%BA%EF%BC%8C%E4%BD%A0%E4%BC%9A%E5%BE%80%E5%93%AA%E9%87%8C%E6%9F%A5%EF%BC%9F"><span class="toc-number">1.1.</span> <span class="toc-text">面试官：应用线程不多、CPU 也没跑满，但 P99 偶尔出现 20ms 的尖刺，你会往哪里查？</span></a></li><li class="toc-item toc-level-2"><a class="toc-link" href="#%E4%B8%80%E3%80%81mmap-lock-%E4%BF%9D%E6%8A%A4%E7%9A%84%E6%98%AF%E4%BB%80%E4%B9%88"><span class="toc-number">1.2.</span> <span class="toc-text">一、mmap_lock 保护的是什么</span></a></li><li class="toc-item toc-level-2"><a class="toc-link" href="#%E4%BA%8C%E3%80%81TLB-shootdown%EF%BC%9A%E6%94%B9%E4%B8%80%E4%B8%AA%E9%A1%B5%E8%A1%A8%E9%A1%B9%EF%BC%8C%E4%B8%BA%E4%BB%80%E4%B9%88%E8%A6%81%E6%89%93%E6%96%AD%E6%89%80%E6%9C%89%E6%A0%B8"><span class="toc-number">1.3.</span> <span class="toc-text">二、TLB shootdown：改一个页表项，为什么要打断所有核</span></a></li><li class="toc-item toc-level-2"><a class="toc-link" href="#%E4%B8%89%E3%80%81Java-%E8%BF%9B%E7%A8%8B%E9%87%8C%E8%B0%81%E5%9C%A8%E5%88%B6%E9%80%A0-mmap-lock-%E5%86%99%E9%94%81%E4%B8%8E-TLB-flush"><span class="toc-number">1.4.</span> <span class="toc-text">三、Java 进程里谁在制造 mmap_lock 写锁与 TLB flush</span></a></li><li class="toc-item toc-level-2"><a class="toc-link" href="#%E5%9B%9B%E3%80%81%E6%80%8E%E4%B9%88%E8%A7%82%E6%B5%8B%EF%BC%9A%E4%B8%89%E4%B8%AA%E5%85%A5%E5%8F%A3%EF%BC%8C%E4%BB%8E%E7%B2%97%E5%88%B0%E7%BB%86"><span class="toc-number">1.5.</span> <span class="toc-text">四、怎么观测：三个入口，从粗到细</span></a><ol class="toc-child"><li class="toc-item toc-level-3"><a class="toc-link" href="#4-1-%E5%85%88%E7%9C%8B%E5%85%A8%E5%B1%80%E8%AE%A1%E6%95%B0"><span class="toc-number">1.5.1.</span> <span class="toc-text">4.1 先看全局计数</span></a></li><li class="toc-item toc-level-3"><a class="toc-link" href="#4-2-%E7%94%A8-tracepoint-%E6%8A%93%E9%94%81%E7%AD%89%E5%BE%85"><span class="toc-number">1.5.2.</span> <span class="toc-text">4.2 用 tracepoint 抓锁等待</span></a></li><li class="toc-item toc-level-3"><a class="toc-link" href="#4-3-%E5%9C%A8-Java-%E4%BE%A7%E7%9C%8B%E5%85%B3%E8%81%94%E7%8E%B0%E8%B1%A1"><span class="toc-number">1.5.3.</span> <span class="toc-text">4.3 在 Java 侧看关联现象</span></a></li></ol></li><li class="toc-item toc-level-2"><a class="toc-link" href="#%E4%BA%94%E3%80%81%E4%B8%80%E4%B8%AA%E7%9C%9F%E5%AE%9E%E5%BD%A2%E6%80%81%EF%BC%9AGC-%E9%9B%86%E4%B8%AD-unmap-%E5%BC%95%E5%8F%91%E7%9A%84%E5%B0%96%E5%88%BA"><span class="toc-number">1.6.</span> <span class="toc-text">五、一个真实形态：GC 集中 unmap 引发的尖刺</span></a></li><li class="toc-item toc-level-2"><a class="toc-link" href="#%E5%85%AD%E3%80%81%E6%B2%BB%E7%90%86%E6%B8%85%E5%8D%95%EF%BC%9A%E6%8A%8A%E9%A1%B5%E8%A1%A8%E6%93%8D%E4%BD%9C%E4%BB%8E%E7%83%AD%E8%B7%AF%E5%BE%84%E4%B8%8A%E6%8C%AA%E8%B5%B0"><span class="toc-number">1.7.</span> <span class="toc-text">六、治理清单：把页表操作从热路径上挪走</span></a></li><li class="toc-item toc-level-2"><a class="toc-link" href="#%E4%B8%83%E3%80%81%E9%9D%A2%E8%AF%95%E8%BF%BD%E9%97%AE"><span class="toc-number">1.8.</span> <span class="toc-text">七、面试追问</span></a></li><li class="toc-item toc-level-2"><a class="toc-link" href="#%E7%BB%93%E8%AF%AD"><span class="toc-number">1.9.</span> <span class="toc-text">结语</span></a></li></ol></li></ol></div></div><div class="card-widget card-recent-post"><div class="item-headline"><i class="fas fa-history"></i><span>最新文章</span></div><div class="aside-list"><div class="aside-list-item no-cover"><div class="content"><a class="title" href="/2026/12/21/llm-judge-position-verbosity-self-preference-deep-dive/" title="【AI 工程化】LLM-as-Judge 偏差深度解析：位置、冗长、自我偏好与 Java 侧消偏实战">【AI 工程化】LLM-as-Judge 偏差深度解析：位置、冗长、自我偏好与 Java 侧消偏实战</a><time datetime="2026-12-21T00:20:00.000Z" title="发表于 2026-12-21 08:20:00">2026-12-21</time></div></div><div class="aside-list-item no-cover"><div class="content"><a class="title" href="/2026/12/21/java-agent-handoff-protocol-context-transfer-deep-practice/" title="【Java AI】Agent Handoff 控制权移交深度实战：上下文打包、权限降级与防循环">【Java AI】Agent Handoff 控制权移交深度实战：上下文打包、权限降级与防循环</a><time datetime="2026-12-21T00:15:00.000Z" title="发表于 2026-12-21 08:15:00">2026-12-21</time></div></div><div class="aside-list-item no-cover"><div class="content"><a class="title" href="/2026/12/21/linux-perf-mem-c2c-numa-memory-latency-deep-dive/" title="【性能调优】perf mem 与 perf c2c 深度实战：访存延迟、NUMA 远程内存与伪共享的硬件级归因">【性能调优】perf mem 与 perf c2c 深度实战：访存延迟、NUMA 远程内存与伪共享的硬件级归因</a><time datetime="2026-12-21T00:10:00.000Z" title="发表于 2026-12-21 08:10:00">2026-12-21</time></div></div><div class="aside-list-item no-cover"><div class="content"><a class="title" href="/2026/12/21/nginx-dynamic-dns-resolver-upstream-resolve-deep-practice/" title="【Nginx 实战】动态 DNS 解析与上游刷新深度实战：resolver、resolve 参数与变量 proxy_pass 的边界">【Nginx 实战】动态 DNS 解析与上游刷新深度实战：resolver、resolve 参数与变量 proxy_pass 的边界</a><time datetime="2026-12-21T00:05:00.000Z" title="发表于 2026-12-21 08:05:00">2026-12-21</time></div></div><div class="aside-list-item no-cover"><div class="content"><a class="title" href="/2026/12/21/linux-mmap-lock-tlb-shootdown-java-deep-dive/" title="【性能调优】mmap_lock 与 TLB shootdown 深度解析：页表锁竞争、跨核 IPI 与 Java 侧的隐蔽延迟">【性能调优】mmap_lock 与 TLB shootdown 深度解析：页表锁竞争、跨核 IPI 与 Java 侧的隐蔽延迟</a><time datetime="2026-12-21T00:00:00.000Z" title="发表于 2026-12-21 08:00:00">2026-12-21</time></div></div></div></div></div></div></main><footer id="footer"><div class="footer-other"><div class="footer-copyright"><span class="copyright">&copy;&nbsp;2025 - 2026 By 东哥</span></div><div class="footer_custom_text"><div style="line-height: 1.8;">
+  <span>❤️ 分享Java、SpringBoot、后端技术</span><br>
+  <span><a href="https://github.com/jiweidong/" target="_blank" rel="noopener">京ICP备2026000001号</a></span><br>
+  <span><a href="https://github.com/jiweidong" target="_blank" rel="noopener">GitHub</a> | 
+  <a href="/sitemap.xml" target="_blank">站点地图</a></span>
+</div>
+</div></div></footer></div><div id="rightside"><div id="rightside-config-hide"><button id="readmode" type="button" title="阅读模式"><i class="fas fa-book-open"></i></button><button id="darkmode" type="button" title="日间和夜间模式切换"><i class="fas fa-adjust"></i></button><button id="hide-aside-btn" type="button" title="单栏和双栏切换"><i class="fas fa-arrows-alt-h"></i></button></div><div id="rightside-config-show"><button id="rightside-config" type="button" title="设置"><i class="fas fa-cog fa-spin"></i></button><button class="close" id="mobile-toc-button" type="button" title="目录"><i class="fas fa-list-ul"></i></button><button id="go-up" type="button" title="回到顶部"><span class="scroll-percent"></span><i class="fas fa-arrow-up"></i></button></div></div><div><script src="/js/utils.js?v=5.6.1"></script><script src="/js/main.js?v=5.6.1"></script><div class="js-pjax"></div><script async data-pjax src="//busuanzi.ibruce.info/busuanzi/2.3/busuanzi.pure.mini.js"></script></div></body></html>
