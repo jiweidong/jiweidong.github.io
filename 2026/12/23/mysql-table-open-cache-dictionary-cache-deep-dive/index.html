@@ -1,0 +1,420 @@
+<!DOCTYPE html><html lang="zh-CN" data-theme="light"><head><meta charset="UTF-8"><meta http-equiv="X-UA-Compatible" content="IE=edge"><meta name="viewport" content="width=device-width, initial-scale=1.0,viewport-fit=cover"><title>【MySQL 底层】表缓存与字典缓存深度解析：table_open_cache、table_definition_cache 与十万表实例的治理 | 东哥的技术博客</title><meta name="author" content="东哥"><meta name="copyright" content="东哥"><meta name="format-detection" content="telephone=no"><meta name="theme-color" content="#ffffff"><meta name="description" content="【MySQL 底层】表缓存与字典缓存深度解析面试官：一个 10 万张表的实例，Opened_tables 一直在涨，你把 table_open_cache 调大了，为什么更慢了？这个问题能同时考四件事：表缓存的分层结构、8.0 的数据字典改造、文件描述符上限、以及「缓存变大为什么反而更差」。 多数人只记得一个 table_open_cache，然后在参数表里把它从 4000 调到 40000 就交">
+<meta property="og:type" content="article">
+<meta property="og:title" content="【MySQL 底层】表缓存与字典缓存深度解析：table_open_cache、table_definition_cache 与十万表实例的治理">
+<meta property="og:url" content="https://jiweidong.github.io/2026/12/23/mysql-table-open-cache-dictionary-cache-deep-dive/index.html">
+<meta property="og:site_name" content="东哥的技术博客">
+<meta property="og:description" content="【MySQL 底层】表缓存与字典缓存深度解析面试官：一个 10 万张表的实例，Opened_tables 一直在涨，你把 table_open_cache 调大了，为什么更慢了？这个问题能同时考四件事：表缓存的分层结构、8.0 的数据字典改造、文件描述符上限、以及「缓存变大为什么反而更差」。 多数人只记得一个 table_open_cache，然后在参数表里把它从 4000 调到 40000 就交">
+<meta property="og:locale" content="zh_CN">
+<meta property="og:image" content="https://jiweidong.github.io/img/butterfly-icon.png">
+<meta property="article:published_time" content="2026-12-23T00:40:00.000Z">
+<meta property="article:modified_time" content="2026-12-23T00:03:45.178Z">
+<meta property="article:author" content="东哥">
+<meta property="article:tag" content="MySQL">
+<meta property="article:tag" content="性能优化">
+<meta property="article:tag" content="数据字典">
+<meta property="article:tag" content="表缓存">
+<meta property="article:tag" content="运维">
+<meta property="article:tag" content="面试">
+<meta name="twitter:card" content="summary">
+<meta name="twitter:image" content="https://jiweidong.github.io/img/butterfly-icon.png"><script type="application/ld+json">{
+  "@context": "https://schema.org",
+  "@type": "BlogPosting",
+  "headline": "【MySQL 底层】表缓存与字典缓存深度解析：table_open_cache、table_definition_cache 与十万表实例的治理",
+  "url": "https://jiweidong.github.io/2026/12/23/mysql-table-open-cache-dictionary-cache-deep-dive/",
+  "image": "https://jiweidong.github.io/img/butterfly-icon.png",
+  "datePublished": "2026-12-23T00:40:00.000Z",
+  "dateModified": "2026-12-23T00:03:45.178Z",
+  "author": [
+    {
+      "@type": "Person",
+      "name": "东哥",
+      "url": "https://jiweidong.github.io"
+    }
+  ]
+}</script><link rel="shortcut icon" href="/img/favicon.png"><link rel="canonical" href="https://jiweidong.github.io/2026/12/23/mysql-table-open-cache-dictionary-cache-deep-dive/index.html"><link rel="preconnect" href="//cdn.jsdelivr.net"/><link rel="preconnect" href="//busuanzi.ibruce.info"/><link rel="stylesheet" href="/css/index.css?v=5.6.1"><link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/@fortawesome/fontawesome-free@7.3.1/css/all.min.css"><script>
+    (() => {
+      
+    const saveToLocal = {
+      set: (key, value, ttl) => {
+        const data = { value }
+
+        if (ttl != null) {
+          data.expiry = Date.now() + ttl * 86400000
+        }
+
+        localStorage.setItem(key, JSON.stringify(data))
+      },
+      get: key => {
+        const itemStr = localStorage.getItem(key)
+        if (!itemStr) return
+
+        try {
+          const data = JSON.parse(itemStr)
+
+          if (data.expiry && Date.now() > data.expiry) {
+            localStorage.removeItem(key)
+            return
+          }
+
+          return data.value
+        } catch {
+          localStorage.removeItem(key)
+        }
+      }
+    }
+
+    const scriptCache = new Map()
+    const cssCache = new Map()
+    window.btf = {
+      saveToLocal,
+      getScript: (url, attr = {}) => {
+        if (scriptCache.has(url)) {
+          return scriptCache.get(url)
+        }
+
+        const promise = new Promise((resolve, reject) => {
+          const script = document.createElement('script')
+
+          script.src = url
+          script.async = true
+
+          for (const key in attr) {
+            script.setAttribute(key, attr[key])
+          }
+
+          script.onload = resolve
+          script.onerror = reject
+
+          document.head.appendChild(script)
+        })
+
+        scriptCache.set(url, promise)
+
+        return promise
+      },
+      getCSS: (url, id) => {
+        if (cssCache.has(url)) {
+          return cssCache.get(url)
+        }
+
+        const promise = new Promise((resolve, reject) => {
+          const link = document.createElement('link')
+
+          link.rel = 'stylesheet'
+          link.href = url
+
+          if (id) {
+            link.id = id
+          }
+
+          link.onload = resolve
+          link.onerror = reject
+
+          document.head.appendChild(link)
+        })
+
+        cssCache.set(url, promise)
+
+        return promise
+      },
+      addGlobalFn: (key, fn, name = false, parent = window) => {
+        if (!false && key.startsWith('pjax')) return
+        const globalFn = parent.globalFn || {}
+        globalFn[key] = globalFn[key] || {}
+        globalFn[key][name || Object.keys(globalFn[key]).length] = fn
+        parent.globalFn = globalFn
+      }
+    }
+  
+      
+      const metaThemeColor = document.querySelector('meta[name="theme-color"]')
+      const activateDarkMode = () => {
+        document.documentElement.dataset.theme = 'dark'
+        if (metaThemeColor !== null) {
+          metaThemeColor.setAttribute('content', '#0d0d0d')
+        }
+      }
+      const activateLightMode = () => {
+        document.documentElement.dataset.theme = 'light'
+        if (metaThemeColor !== null) {
+          metaThemeColor.setAttribute('content', '#ffffff')
+        }
+      }
+
+      btf.activateDarkMode = activateDarkMode
+      btf.activateLightMode = activateLightMode
+
+      const theme = saveToLocal.get('theme')
+    
+          theme === 'dark' ? activateDarkMode() : theme === 'light' ? activateLightMode() : null
+        
+      
+      const asideStatus = saveToLocal.get('aside-status')
+      if (asideStatus !== undefined) {
+        document.documentElement.classList.toggle('hide-aside', asideStatus === 'hide')
+      }
+    
+      
+    const detectApple = () => {
+      if (/iPad|iPhone|iPod|Macintosh/.test(navigator.userAgent)) {
+        document.documentElement.classList.add('apple')
+      }
+    }
+    detectApple()
+  
+    })()
+  </script><script>const GLOBAL_CONFIG = {
+  root: '/',
+  algolia: undefined,
+  localSearch: undefined,
+  translate: undefined,
+  highlight: {"plugin":"highlight.js","highlightCopy":true,"highlightLang":true,"highlightHeightLimit":false,"highlightFullpage":false,"highlightMacStyle":false},
+  copy: {
+    success: '复制成功',
+    error: '复制失败',
+    noSupport: '浏览器不支持'
+  },
+  relativeDate: {
+    homepage: false,
+    post: false
+  },
+  runtime: '',
+  dateSuffix: {
+    just: '刚刚',
+    min: '分钟前',
+    hour: '小时前',
+    day: '天前',
+    month: '个月前'
+  },
+  copyright: undefined,
+  lightbox: 'null',
+  Snackbar: undefined,
+  infinitegrid: {
+    js: 'https://cdn.jsdelivr.net/npm/@egjs/infinitegrid@4.13.0/dist/infinitegrid.min.js',
+    buttonText: '加载更多'
+  },
+  isPhotoFigcaption: false,
+  islazyloadPlugin: false,
+  isAnchor: false,
+  percent: {
+    toc: true,
+    rightside: false,
+  },
+  autoDarkmode: false
+}</script><script id="config-diff">var GLOBAL_CONFIG_SITE = {
+  title: '【MySQL 底层】表缓存与字典缓存深度解析：table_open_cache、table_definition_cache 与十万表实例的治理',
+  isHighlightShrink: false,
+  isToc: true,
+  pageType: 'post'
+}</script><link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/font-awesome/6.0.0-beta3/css/all.min.css"><meta name="generator" content="Hexo 8.1.2"></head><body><div id="sidebar"><div id="menu-mask"></div><div id="sidebar-menus"><div class="avatar-img text-center"><img src="/img/butterfly-icon.png" onerror="this.onerror=null;this.src='/img/friend_404.gif'" alt="avatar"/></div><div class="site-data text-center"><a href="/archives/"><div class="headline">文章</div><div class="length-num">1117</div></a><a href="/tags/"><div class="headline">标签</div><div class="length-num">1201</div></a><a href="/categories/"><div class="headline">分类</div><div class="length-num">266</div></a></div><div class="menus_items"><div class="menus_item"><a class="site-page" href="/"><i class="fa-fw fas fa-home"></i><span> 首页</span></a></div><div class="menus_item"><a class="site-page" href="/archives/"><i class="fa-fw fas fa-archive"></i><span> 归档</span></a></div><div class="menus_item"><a class="site-page" href="/categories/"><i class="fa-fw fas fa-folder-open"></i><span> 分类</span></a></div><div class="menus_item"><a class="site-page" href="/tags/"><i class="fa-fw fas fa-tags"></i><span> 标签</span></a></div><div class="menus_item"><a class="site-page" href="/about/"><i class="fa-fw fas fa-heart"></i><span> 关于</span></a></div></div></div></div><div class="post" id="body-wrap"><header class="post-bg" id="page-header"><nav id="nav"><span id="blog-info"><a class="nav-site-title" href="/"><span class="site-name">东哥的技术博客</span></a><a class="nav-page-title" href="/"><span class="site-name">【MySQL 底层】表缓存与字典缓存深度解析：table_open_cache、table_definition_cache 与十万表实例的治理</span><span class="site-name"><i class="fa-solid fa-circle-arrow-left"></i><span>  返回首页</span></span></a></span><div id="menus"><div class="menus_items"><div class="menus_item"><a class="site-page" href="/"><i class="fa-fw fas fa-home"></i><span> 首页</span></a></div><div class="menus_item"><a class="site-page" href="/archives/"><i class="fa-fw fas fa-archive"></i><span> 归档</span></a></div><div class="menus_item"><a class="site-page" href="/categories/"><i class="fa-fw fas fa-folder-open"></i><span> 分类</span></a></div><div class="menus_item"><a class="site-page" href="/tags/"><i class="fa-fw fas fa-tags"></i><span> 标签</span></a></div><div class="menus_item"><a class="site-page" href="/about/"><i class="fa-fw fas fa-heart"></i><span> 关于</span></a></div></div><div id="toggle-menu"><span class="site-page"><i class="fas fa-bars fa-fw"></i></span></div></div></nav><div id="post-info"><h1 class="post-title">【MySQL 底层】表缓存与字典缓存深度解析：table_open_cache、table_definition_cache 与十万表实例的治理</h1><div id="post-meta"><div class="meta-firstline"><span class="post-meta-date"><i class="far fa-calendar-alt fa-fw post-meta-icon"></i><span class="post-meta-label">发表于</span><time class="post-meta-date-created" datetime="2026-12-23T00:40:00.000Z" title="发表于 2026-12-23 08:40:00">2026-12-23</time><span class="post-meta-separator">|</span><i class="fas fa-history fa-fw post-meta-icon"></i><span class="post-meta-label">更新于</span><time class="post-meta-date-updated" datetime="2026-12-23T00:03:45.178Z" title="更新于 2026-12-23 08:03:45">2026-12-23</time></span><span class="post-meta-categories"><span class="post-meta-separator">|</span><i class="fas fa-inbox fa-fw post-meta-icon"></i><a class="post-meta-categories" href="/categories/MySQL/">MySQL</a><i class="fas fa-angle-right post-meta-separator"></i><i class="fas fa-inbox fa-fw post-meta-icon"></i><a class="post-meta-categories" href="/categories/MySQL/%E6%95%B0%E6%8D%AE%E5%BA%93%E5%BA%95%E5%B1%82/">数据库底层</a></span></div><div class="meta-secondline"><span class="post-meta-separator">|</span><span class="post-meta-pv-cv" id="" data-flag-title=""><i class="far fa-eye fa-fw post-meta-icon"></i><span class="post-meta-label">浏览量:</span><span id="busuanzi_value_page_pv"><i class="fa-solid fa-spinner fa-spin"></i></span></span></div></div></div></header><main class="layout" id="content-inner"><div id="post"><article class="container post-content" id="article-container"><h1 id="【MySQL-底层】表缓存与字典缓存深度解析"><a href="#【MySQL-底层】表缓存与字典缓存深度解析" class="headerlink" title="【MySQL 底层】表缓存与字典缓存深度解析"></a>【MySQL 底层】表缓存与字典缓存深度解析</h1><h2 id="面试官：一个-10-万张表的实例，Opened-tables-一直在涨，你把-table-open-cache-调大了，为什么更慢了？"><a href="#面试官：一个-10-万张表的实例，Opened-tables-一直在涨，你把-table-open-cache-调大了，为什么更慢了？" class="headerlink" title="面试官：一个 10 万张表的实例，Opened_tables 一直在涨，你把 table_open_cache 调大了，为什么更慢了？"></a>面试官：一个 10 万张表的实例，<code>Opened_tables</code> 一直在涨，你把 <code>table_open_cache</code> 调大了，为什么更慢了？</h2><p>这个问题能同时考四件事：<strong>表缓存的分层结构、8.0 的数据字典改造、文件描述符上限、以及「缓存变大为什么反而更差」</strong>。</p>
+<p>多数人只记得一个 <code>table_open_cache</code>，然后在参数表里把它从 4000 调到 40000 就交卷了。但在 MySQL 8.0 里，「打开一张表」这件事被拆成了至少四层：<strong>数据字典缓存 → TABLE_SHARE → TABLE 实例 → 存储引擎 handler &#x2F; 文件描述符</strong>。每一层都有自己的上限、自己的命中率指标，也都有自己的失败模式。</p>
+<p>这一篇把四层讲透，再给出一套可落地的诊断 SQL 与 Java 侧巡检方案。</p>
+<hr>
+<h2 id="一、四层结构：从一条-SQL-到-ibd-文件"><a href="#一、四层结构：从一条-SQL-到-ibd-文件" class="headerlink" title="一、四层结构：从一条 SQL 到 .ibd 文件"></a>一、四层结构：从一条 SQL 到 .ibd 文件</h2><figure class="highlight plaintext"><table><tr><td class="gutter"><pre><span class="line">1</span><br><span class="line">2</span><br><span class="line">3</span><br><span class="line">4</span><br><span class="line">5</span><br><span class="line">6</span><br><span class="line">7</span><br><span class="line">8</span><br><span class="line">9</span><br><span class="line">10</span><br><span class="line">11</span><br><span class="line">12</span><br><span class="line">13</span><br></pre></td><td class="code"><pre><span class="line">SQL 解析 ──► 数据字典缓存 (Data Dictionary Cache)</span><br><span class="line">                 │  命中 → 拿到表定义（列、索引、类型…）</span><br><span class="line">                 ▼</span><br><span class="line">            TABLE_SHARE（table_definition_cache 管这里）</span><br><span class="line">                 │  同一张表在实例内只有一份&quot;定义&quot;</span><br><span class="line">                 ▼</span><br><span class="line">            TABLE（table_open_cache 管这里：每个连接/每次查询的实例）</span><br><span class="line">                 │  持有 handler</span><br><span class="line">                 ▼</span><br><span class="line">            handler → 文件描述符（open_files_limit / innodb_open_files）</span><br><span class="line">                 │</span><br><span class="line">                 ▼</span><br><span class="line">              orders.ibd</span><br></pre></td></tr></table></figure>
+
+<p>关键区别：</p>
+<table>
+<thead>
+<tr>
+<th>层</th>
+<th>参数</th>
+<th>是什么</th>
+<th>冲突&#x2F;失败表现</th>
+</tr>
+</thead>
+<tbody><tr>
+<td>数据字典缓存</td>
+<td>无直接参数（8.0 由 <code>table_definition_cache</code> 间接约束）</td>
+<td>内存中的 DD 对象，描述表&#x2F;列&#x2F;索引&#x2F;外键</td>
+<td>10 万表时内存占用高，<code>information_schema</code> 查询慢</td>
+</tr>
+<tr>
+<td>TABLE_SHARE</td>
+<td><code>table_definition_cache</code></td>
+<td><strong>表定义</strong>，跨会话共享，谁都要用</td>
+<td>太小时反复 <code>dict_load_table</code>，<code>Opened_table_definitions</code> 飙升</td>
+</tr>
+<tr>
+<td>TABLE 实例</td>
+<td><code>table_open_cache</code></td>
+<td><strong>一个连接打开一张表的运行时对象</strong>，带 handler</td>
+<td>太小时反复 open&#x2F;close <code>.ibd</code>，<code>Opened_tables</code> 飙升</td>
+</tr>
+<tr>
+<td>文件描述符</td>
+<td><code>open_files_limit</code> &#x2F; <code>innodb_open_files</code></td>
+<td>真实 fd</td>
+<td>打满后 <code>Too many open files</code>，连 binlog 都写不了</td>
+</tr>
+</tbody></table>
+<blockquote>
+<p>5.7 时代还有 <code>.frm</code> 文件缓存（<code>table_definition_cache</code> 也管 .frm）。<strong>8.0 移除了 .frm，表定义进入数据字典（InnoDB 中的 <code>mysql.*</code> 表）</strong>，所以「表定义缓存」的含义从「缓存 .frm 文件」变成了「缓存字典对象」。理解这一点，才能理解为什么 8.0 里 <code>Opened_table_definitions</code> 的行为和 5.7 不太一样。</p>
+</blockquote>
+<hr>
+<h2 id="二、三个状态变量的真实语义"><a href="#二、三个状态变量的真实语义" class="headerlink" title="二、三个状态变量的真实语义"></a>二、三个状态变量的真实语义</h2><figure class="highlight sql"><table><tr><td class="gutter"><pre><span class="line">1</span><br></pre></td><td class="code"><pre><span class="line"><span class="keyword">SHOW</span> <span class="keyword">GLOBAL</span> STATUS <span class="keyword">LIKE</span> <span class="string">&#x27;Open%tables%&#x27;</span>;</span><br></pre></td></tr></table></figure>
+
+<table>
+<thead>
+<tr>
+<th>变量</th>
+<th>含义</th>
+<th>怎么用</th>
+</tr>
+</thead>
+<tbody><tr>
+<td><code>Open_tables</code></td>
+<td><strong>当前</strong>已打开的 TABLE 实例数</td>
+<td>与 <code>table_open_cache</code> 比，持续接近上限说明不够用</td>
+</tr>
+<tr>
+<td><code>Opened_tables</code></td>
+<td>累计打开次数（含重新打开）</td>
+<td><strong>单调递增是正常的</strong>，看的是「增速」</td>
+</tr>
+<tr>
+<td><code>Table_open_cache_hits</code></td>
+<td>在 table cache 中直接命中</td>
+<td>算命中率</td>
+</tr>
+<tr>
+<td><code>Table_open_cache_misses</code></td>
+<td>未命中，需要打开表</td>
+<td>算命中率</td>
+</tr>
+<tr>
+<td><code>Table_open_cache_overflows</code></td>
+<td>因 cache 满而淘汰</td>
+<td><strong>&gt; 0 且持续增长 &#x3D; 缓存太小</strong></td>
+</tr>
+<tr>
+<td><code>Open_table_definitions</code></td>
+<td>当前缓存的 TABLE_SHARE 数</td>
+<td>与 <code>table_definition_cache</code> 比</td>
+</tr>
+<tr>
+<td><code>Opened_table_definitions</code></td>
+<td>累计加载定义次数</td>
+<td>增速快 &#x3D; 定义缓存不足</td>
+</tr>
+</tbody></table>
+<p>命中率公式：</p>
+<figure class="highlight sql"><table><tr><td class="gutter"><pre><span class="line">1</span><br><span class="line">2</span><br><span class="line">3</span><br><span class="line">4</span><br><span class="line">5</span><br><span class="line">6</span><br><span class="line">7</span><br><span class="line">8</span><br><span class="line">9</span><br><span class="line">10</span><br></pre></td><td class="code"><pre><span class="line"><span class="keyword">SELECT</span></span><br><span class="line">  ROUND(<span class="number">100</span> <span class="operator">*</span> (<span class="number">1</span> <span class="operator">-</span> misses <span class="operator">/</span> GREATEST(hits <span class="operator">+</span> misses, <span class="number">1</span>)), <span class="number">2</span>) <span class="keyword">AS</span> hit_pct</span><br><span class="line"><span class="keyword">FROM</span> (</span><br><span class="line">  <span class="keyword">SELECT</span></span><br><span class="line">    VARIABLE_VALUE <span class="keyword">AS</span> hits   <span class="keyword">FROM</span> performance_schema.global_status <span class="keyword">WHERE</span> VARIABLE_NAME <span class="operator">=</span> <span class="string">&#x27;Table_open_cache_hits&#x27;</span></span><br><span class="line">) h,</span><br><span class="line">(</span><br><span class="line">  <span class="keyword">SELECT</span></span><br><span class="line">    VARIABLE_VALUE <span class="keyword">AS</span> misses <span class="keyword">FROM</span> performance_schema.global_status <span class="keyword">WHERE</span> VARIABLE_NAME <span class="operator">=</span> <span class="string">&#x27;Table_open_cache_misses&#x27;</span></span><br><span class="line">) m;</span><br></pre></td></tr></table></figure>
+
+<p>经验门槛：</p>
+<ul>
+<li>命中率 <strong>&lt; 95%</strong> 且 <code>Table_open_cache_overflows</code> 持续增长 → 优先调大 <code>table_open_cache</code>；</li>
+<li>命中率很高但 <code>Opened_tables</code> 依然涨 → 说明是<strong>业务在真的开新表</strong>（分表&#x2F;按天表），不是缓存问题；</li>
+<li><code>Opened_table_definitions</code> 暴涨但 <code>Opened_tables</code> 不涨 → 问题在 <code>table_definition_cache</code>（典型是 10 万表 + 默认 2000）。</li>
+</ul>
+<hr>
+<h2 id="三、为什么「调大了反而更慢」"><a href="#三、为什么「调大了反而更慢」" class="headerlink" title="三、为什么「调大了反而更慢」"></a>三、为什么「调大了反而更慢」</h2><p>这是那道面试题的正面回答。至少四个原因：</p>
+<h3 id="1-内存与-FLUSH-TABLES-的代价"><a href="#1-内存与-FLUSH-TABLES-的代价" class="headerlink" title="1. 内存与 FLUSH TABLES 的代价"></a>1. 内存与 <code>FLUSH TABLES</code> 的代价</h3><p>每打开一张表都要在 table cache 里占一个 TABLE 对象（含 handler、内存缓冲区、锁结构），MySQL 还会为表缓存维护 LRU。10 万表场景下，把 <code>table_open_cache</code> 从 4000 调到 40000，意味着<strong>一次 <code>FLUSH TABLES</code> 要遍历并关闭 4 万个对象</strong>；<code>FLUSH TABLES</code> 在备份、DDL 前后都会被触发，表现为「备份窗口里 DB 抖动」。</p>
+<h3 id="2-文件描述符打满"><a href="#2-文件描述符打满" class="headerlink" title="2. 文件描述符打满"></a>2. 文件描述符打满</h3><p><code>table_open_cache</code> 不是孤立的。MySQL 打开每个表通常需要 1 个（MyISAM 2 个）fd：</p>
+<figure class="highlight plaintext"><table><tr><td class="gutter"><pre><span class="line">1</span><br></pre></td><td class="code"><pre><span class="line">open_files_limit ≈ min(ulimit -n, max(open_files_limit, 10 + max_connections * 5, table_open_cache * 2 + ...))</span><br></pre></td></tr></table></figure>
+
+<p>（不同版本公式略有差异，以实际生效值为准。）</p>
+<p>如果你只调大了 <code>table_open_cache</code>，但系统 <code>ulimit -n</code> 还是 65535，MySQL 会在启动时把 <code>open_files_limit</code> 压回去，<strong>实际可用的表缓存就被截断了</strong>。更糟的是：达到 fd 上限后，不仅表打不开，<strong>binlog、relay log、redo log 也可能打不开</strong>——故障面瞬间扩大。</p>
+<h3 id="3-InnoDB-的独立-fd-预算"><a href="#3-InnoDB-的独立-fd-预算" class="headerlink" title="3. InnoDB 的独立 fd 预算"></a>3. InnoDB 的独立 fd 预算</h3><p>InnoDB 有自己的 fd 缓存 <code>innodb_open_files</code>，它管的是 <code>.ibd</code> 文件。老版本默认值偏低（常见 300 量级），<strong>这个参数和 <code>table_open_cache</code> 是两条独立的线</strong>：你把 table_open_cache 调大到 2 万，但 <code>innodb_open_files</code> 还是 300，InnoDB 层照样疯狂 open&#x2F;close。生产上建议显式设置，并与 <code>table_open_cache</code> 保持同量级（或直接调高到覆盖你的表数）。</p>
+<h3 id="4-table-open-cache-instances-的竞争放大"><a href="#4-table-open-cache-instances-的竞争放大" class="headerlink" title="4. table_open_cache_instances 的竞争放大"></a>4. <code>table_open_cache_instances</code> 的竞争放大</h3><p>table cache 在内部被拆成 <code>table_open_cache_instances</code> 个实例（默认 16）来降低全局锁竞争。这意味着：<strong>实际每个实例的容量是 <code>table_open_cache / instances</code></strong>。实例数越大，单个实例越小，越容易「局部淘汰」，表现为总缓存看着很大、但 <code>overflows</code> 还是涨。高并发 + 小表多的实例，需要把 <code>table_open_cache</code> 按实例数乘上去。</p>
+<hr>
+<h2 id="四、十万表实例的正确姿势"><a href="#四、十万表实例的正确姿势" class="headerlink" title="四、十万表实例的正确姿势"></a>四、十万表实例的正确姿势</h2><h3 id="4-1-先算账"><a href="#4-1-先算账" class="headerlink" title="4.1 先算账"></a>4.1 先算账</h3><p>十万张表，假设每张表定义 + 实例占几 KB：</p>
+<table>
+<thead>
+<tr>
+<th>项</th>
+<th>量级</th>
+</tr>
+</thead>
+<tbody><tr>
+<td>TABLE_SHARE（定义）</td>
+<td>单表约 1~2 KB（含列&#x2F;索引元数据，宽表更高）</td>
+</tr>
+<tr>
+<td>TABLE 实例（每次打开）</td>
+<td>单表约 1 KB 上下 + handler</td>
+</tr>
+<tr>
+<td>10 万表全部进 <code>table_definition_cache</code></td>
+<td>数百 MB 级</td>
+</tr>
+<tr>
+<td>10 万表全部进 <code>table_open_cache</code></td>
+<td>数百 MB ~ GB 级</td>
+</tr>
+<tr>
+<td>fd</td>
+<td>至少 10 万（若全被打开）</td>
+</tr>
+</tbody></table>
+<p>结论：<strong>十万表的实例，不能指望「全缓存」</strong>，要做的是「缓存热表 + 控制冷表冲击」。这是一个容量治理问题，不是参数调优问题。</p>
+<h3 id="4-2-推荐参数区间（示例，需压测验证）"><a href="#4-2-推荐参数区间（示例，需压测验证）" class="headerlink" title="4.2 推荐参数区间（示例，需压测验证）"></a>4.2 推荐参数区间（示例，需压测验证）</h3><figure class="highlight ini"><table><tr><td class="gutter"><pre><span class="line">1</span><br><span class="line">2</span><br><span class="line">3</span><br><span class="line">4</span><br><span class="line">5</span><br><span class="line">6</span><br><span class="line">7</span><br><span class="line">8</span><br><span class="line">9</span><br><span class="line">10</span><br></pre></td><td class="code"><pre><span class="line"><span class="comment"># 十万表、连接数 800、热表约 2 万</span></span><br><span class="line"><span class="attr">table_definition_cache</span>   = <span class="number">60000</span>      <span class="comment"># 覆盖全量定义，避免 dict_load 抖动</span></span><br><span class="line"><span class="attr">table_open_cache</span>         = <span class="number">40000</span>      <span class="comment"># 覆盖热表 + 余量，不必等于表数</span></span><br><span class="line"><span class="attr">table_open_cache_instances</span> = <span class="number">16</span></span><br><span class="line"><span class="attr">open_files_limit</span>         = <span class="number">200000</span>     <span class="comment"># 同时要放开 systemd LimitNOFILE</span></span><br><span class="line"><span class="attr">innodb_open_files</span>        = <span class="number">40000</span></span><br><span class="line"><span class="attr">max_connections</span>          = <span class="number">800</span></span><br><span class="line"></span><br><span class="line"><span class="comment"># 关键：控制元数据查询的&quot;自动刷新统计&quot;开销</span></span><br><span class="line"><span class="attr">information_schema_stats_expiry</span> = <span class="number">86400</span></span><br></pre></td></tr></table></figure>
+
+<h3 id="4-3-一个必须知道的坑：information-schema-stats-expiry"><a href="#4-3-一个必须知道的坑：information-schema-stats-expiry" class="headerlink" title="4.3 一个必须知道的坑：information_schema_stats_expiry"></a>4.3 一个必须知道的坑：<code>information_schema_stats_expiry</code></h3><p>8.0 起 InnoDB 的表统计（<code>TABLE_ROWS</code>、<code>DATA_LENGTH</code>、<code>INDEX_LENGTH</code>）<strong>不再实时计算</strong>，而是缓存在 <code>mysql.index_stats</code> &#x2F; <code>table_stats</code> 里，由 <code>information_schema_stats_expiry</code>（默认 <strong>86400 秒 &#x3D; 24 小时</strong>）控制过期。</p>
+<p>这意味着：</p>
+<ul>
+<li>你查 <code>information_schema.tables</code> 看到的行数<strong>可能是 24 小时前的</strong>；</li>
+<li>把它设成 0 可以强制实时，但<strong>每次查询都要重新采样统计信息</strong>，十万表场景下一次元数据查询能跑几分钟，还会打爆 buffer pool。</li>
+</ul>
+<p>正确做法：监控、容量类查询接受这个过期时间；需要精确行数的场景走 <code>SELECT COUNT(*)</code>（大表用近似）或读 InnoDB 监控，别把 <code>stats_expiry</code> 设成 0。</p>
+<h3 id="4-4-分表-按天表场景的额外建议"><a href="#4-4-分表-按天表场景的额外建议" class="headerlink" title="4.4 分表&#x2F;按天表场景的额外建议"></a>4.4 分表&#x2F;按天表场景的额外建议</h3><ul>
+<li><strong><code>Opened_tables</code> 增长是设计的结果</strong>：按天分表意味着每天有新表，缓存必然 miss。不要为此无限加大 cache；</li>
+<li>热表（最近 7 天）会被自然留在 LRU 里，冷表被淘汰是<strong>期望行为</strong>；</li>
+<li>慎用「按天建表 + 全表 union」的查询模式，那会一次打开 N 张表，直接顶穿 <code>table_open_cache</code>。</li>
+</ul>
+<hr>
+<h2 id="五、诊断四步法"><a href="#五、诊断四步法" class="headerlink" title="五、诊断四步法"></a>五、诊断四步法</h2><figure class="highlight sql"><table><tr><td class="gutter"><pre><span class="line">1</span><br><span class="line">2</span><br><span class="line">3</span><br><span class="line">4</span><br><span class="line">5</span><br><span class="line">6</span><br><span class="line">7</span><br><span class="line">8</span><br><span class="line">9</span><br><span class="line">10</span><br><span class="line">11</span><br><span class="line">12</span><br><span class="line">13</span><br><span class="line">14</span><br><span class="line">15</span><br><span class="line">16</span><br><span class="line">17</span><br></pre></td><td class="code"><pre><span class="line"><span class="comment">-- 1. 看缓存三兄弟</span></span><br><span class="line"><span class="keyword">SHOW</span> <span class="keyword">GLOBAL</span> STATUS <span class="keyword">WHERE</span> Variable_name <span class="keyword">IN</span></span><br><span class="line"> (<span class="string">&#x27;Open_tables&#x27;</span>,<span class="string">&#x27;Opened_tables&#x27;</span>,<span class="string">&#x27;Table_open_cache_hits&#x27;</span>,</span><br><span class="line">  <span class="string">&#x27;Table_open_cache_misses&#x27;</span>,<span class="string">&#x27;Table_open_cache_overflows&#x27;</span>,</span><br><span class="line">  <span class="string">&#x27;Open_table_definitions&#x27;</span>,<span class="string">&#x27;Opened_table_definitions&#x27;</span>);</span><br><span class="line"></span><br><span class="line"><span class="comment">-- 2. 看参数与实例数</span></span><br><span class="line"><span class="keyword">SHOW</span> VARIABLES <span class="keyword">WHERE</span> Variable_name <span class="keyword">IN</span></span><br><span class="line"> (<span class="string">&#x27;table_open_cache&#x27;</span>,<span class="string">&#x27;table_definition_cache&#x27;</span>,<span class="string">&#x27;table_open_cache_instances&#x27;</span>,</span><br><span class="line">  <span class="string">&#x27;open_files_limit&#x27;</span>,<span class="string">&#x27;innodb_open_files&#x27;</span>,<span class="string">&#x27;max_connections&#x27;</span>);</span><br><span class="line"></span><br><span class="line"><span class="comment">-- 3. 看当前到底打开了多少表（8.0 可用）</span></span><br><span class="line"><span class="keyword">SELECT</span> <span class="built_in">COUNT</span>(<span class="operator">*</span>) <span class="keyword">FROM</span> information_schema.open_table_definitions;  <span class="comment">-- 部分版本/权限受限</span></span><br><span class="line"><span class="keyword">SHOW</span> <span class="keyword">OPEN</span> TABLES <span class="keyword">WHERE</span> In_use <span class="operator">&gt;</span> <span class="number">0</span>;</span><br><span class="line"></span><br><span class="line"><span class="comment">-- 4. 看 fd 有没有逼近上限</span></span><br><span class="line"><span class="keyword">SELECT</span> <span class="built_in">COUNT</span>(<span class="operator">*</span>) <span class="keyword">AS</span> mysqld_fds <span class="keyword">FROM</span> performance_schema.file_instances;</span><br></pre></td></tr></table></figure>
+
+<blockquote>
+<p>第 4 步的数据源是 <code>performance_schema.file_instances</code>（8.0 可用，不用登宿主机 <code>lsof</code>）。如果它接近 <code>open_files_limit</code>，就算缓存命中率好看，也已经在悬崖边上。</p>
+</blockquote>
+<h3 id="常见的「假象」"><a href="#常见的「假象」" class="headerlink" title="常见的「假象」"></a>常见的「假象」</h3><table>
+<thead>
+<tr>
+<th>现象</th>
+<th>误判</th>
+<th>真相</th>
+</tr>
+</thead>
+<tbody><tr>
+<td><code>Opened_tables</code> 一直涨</td>
+<td>缓存太小</td>
+<td>可能是业务在创建&#x2F;访问大量新表（按天表），或有人在跑 <code>SELECT * FROM information_schema.tables</code></td>
+</tr>
+<tr>
+<td><code>Table_open_cache_misses</code> 高但 <code>overflows</code> &#x3D; 0</td>
+<td>缓存够用</td>
+<td>说明 miss 的对象没被淘汰，是被 <code>FLUSH TABLES</code>&#x2F;DDL 主动失效的</td>
+</tr>
+<tr>
+<td>调大 cache 后 QPS 反而降</td>
+<td>参数没用</td>
+<td>内存&#x2F;锁竞争&#x2F;fd 上限；先看 <code>iostat</code>、<code>Innodb_buffer_pool_reads</code> 与 <code>overflows</code></td>
+</tr>
+</tbody></table>
+<hr>
+<h2 id="六、Java-侧巡检：把状态变量接进-Micrometer"><a href="#六、Java-侧巡检：把状态变量接进-Micrometer" class="headerlink" title="六、Java 侧巡检：把状态变量接进 Micrometer"></a>六、Java 侧巡检：把状态变量接进 Micrometer</h2><figure class="highlight java"><table><tr><td class="gutter"><pre><span class="line">1</span><br><span class="line">2</span><br><span class="line">3</span><br><span class="line">4</span><br><span class="line">5</span><br><span class="line">6</span><br><span class="line">7</span><br><span class="line">8</span><br><span class="line">9</span><br><span class="line">10</span><br><span class="line">11</span><br><span class="line">12</span><br><span class="line">13</span><br><span class="line">14</span><br><span class="line">15</span><br><span class="line">16</span><br><span class="line">17</span><br><span class="line">18</span><br><span class="line">19</span><br><span class="line">20</span><br><span class="line">21</span><br><span class="line">22</span><br><span class="line">23</span><br><span class="line">24</span><br><span class="line">25</span><br><span class="line">26</span><br><span class="line">27</span><br><span class="line">28</span><br><span class="line">29</span><br><span class="line">30</span><br><span class="line">31</span><br></pre></td><td class="code"><pre><span class="line"><span class="meta">@Component</span></span><br><span class="line"><span class="keyword">public</span> <span class="keyword">class</span> <span class="title class_">MysqlTableCacheMetrics</span> &#123;</span><br><span class="line"></span><br><span class="line">    <span class="keyword">private</span> <span class="keyword">final</span> JdbcTemplate jdbc;</span><br><span class="line"></span><br><span class="line">    <span class="keyword">public</span> <span class="title function_">MysqlTableCacheMetrics</span><span class="params">(JdbcTemplate jdbc)</span> &#123;</span><br><span class="line">        <span class="built_in">this</span>.jdbc = jdbc;</span><br><span class="line">    &#125;</span><br><span class="line"></span><br><span class="line">    <span class="meta">@Scheduled(fixedDelay = 30_000)</span></span><br><span class="line">    <span class="keyword">public</span> <span class="keyword">void</span> <span class="title function_">collect</span><span class="params">()</span> &#123;</span><br><span class="line">        Map&lt;String, Long&gt; status = <span class="keyword">new</span> <span class="title class_">HashMap</span>&lt;&gt;();</span><br><span class="line">        jdbc.query(<span class="string">&quot;SHOW GLOBAL STATUS WHERE Variable_name IN (&#x27;Open_tables&#x27;,&quot;</span> +</span><br><span class="line">                   <span class="string">&quot;&#x27;Opened_tables&#x27;,&#x27;Table_open_cache_hits&#x27;,&#x27;Table_open_cache_misses&#x27;,&quot;</span> +</span><br><span class="line">                   <span class="string">&quot;&#x27;Table_open_cache_overflows&#x27;,&#x27;Open_table_definitions&#x27;,&quot;</span> +</span><br><span class="line">                   <span class="string">&quot;&#x27;Opened_table_definitions&#x27;)&quot;</span>,</span><br><span class="line">            rs -&gt; &#123;</span><br><span class="line">                status.put(rs.getString(<span class="number">1</span>), rs.getLong(<span class="number">2</span>));</span><br><span class="line">            &#125;);</span><br><span class="line"></span><br><span class="line">        <span class="type">long</span> <span class="variable">hits</span>   <span class="operator">=</span> status.getOrDefault(<span class="string">&quot;Table_open_cache_hits&quot;</span>, <span class="number">0L</span>);</span><br><span class="line">        <span class="type">long</span> <span class="variable">misses</span> <span class="operator">=</span> status.getOrDefault(<span class="string">&quot;Table_open_cache_misses&quot;</span>, <span class="number">0L</span>);</span><br><span class="line">        <span class="type">double</span> <span class="variable">hitRate</span> <span class="operator">=</span> (hits + misses) == <span class="number">0</span> ? <span class="number">1.0</span> : hits * <span class="number">1.0</span> / (hits + misses);</span><br><span class="line"></span><br><span class="line">        meterRegistry.gauge(<span class="string">&quot;mysql.table_open_cache.hit_rate&quot;</span>, hitRate);</span><br><span class="line">        meterRegistry.gauge(<span class="string">&quot;mysql.table_open_cache.overflows&quot;</span>,</span><br><span class="line">            status.getOrDefault(<span class="string">&quot;Table_open_cache_overflows&quot;</span>, <span class="number">0L</span>));</span><br><span class="line">        meterRegistry.gauge(<span class="string">&quot;mysql.open_tables&quot;</span>,</span><br><span class="line">            status.getOrDefault(<span class="string">&quot;Open_tables&quot;</span>, <span class="number">0L</span>));</span><br><span class="line">    &#125;</span><br><span class="line">&#125;</span><br></pre></td></tr></table></figure>
+
+<p>告警规则建议两条：</p>
+<ol>
+<li><code>hit_rate &lt; 0.90</code> 持续 5 分钟（低缓存命中率，但不一定是 cache 太小，先看 overflows）；</li>
+<li><code>open_tables / table_open_cache &gt; 0.9</code> 且 <code>overflows</code> 单调增长 → 调大缓存或分流冷表。</li>
+</ol>
+<p><strong>注意</strong>：不要在巡检 SQL 里查 <code>information_schema.tables</code> 做行数统计——在十万表实例上，这条查询本身就是故障源。只读 <code>SHOW GLOBAL STATUS</code> 这种 O(1) 的数据。</p>
+<hr>
+<h2 id="七、面试追问三连"><a href="#七、面试追问三连" class="headerlink" title="七、面试追问三连"></a>七、面试追问三连</h2><p><strong>Q1：<code>table_open_cache</code> 和 <code>table_definition_cache</code> 到底差在哪？</strong><br><code>table_definition_cache</code> 缓存的是<strong>表定义</strong>（TABLE_SHARE，跨会话共享，一张表一份）；<code>table_open_cache</code> 缓存的是<strong>打开的表实例</strong>（TABLE，跟会话&#x2F;查询相关，一张表可能被多个连接同时持有多个实例）。前者解决「反复读字典」的问题，后者解决「反复 open .ibd」的问题。</p>
+<p><strong>Q2：为什么 <code>Opened_tables</code> 一直涨我却不建议你一直加缓存？</strong><br>因为增长可能不是缓存不足，而是<strong>表数量本身在增长</strong>（分表&#x2F;按天表&#x2F;多租户一模一样的表结构、不同库）。此时加缓存只能推迟淘汰，最终还是要靠 fd&#x2F;内存预算封顶，甚至引发 <code>FLUSH TABLES</code> 变慢和 fd 打满。正确动作是先看 <code>overflows</code> 与 <code>misses</code> 的比例，再看 <code>performance_schema.file_instances</code> 的 fd 水位。</p>
+<p><strong>Q3：<code>information_schema.tables</code> 查出来的行数不准，为什么？</strong><br>8.0 起 InnoDB 表统计有缓存，<code>information_schema_stats_expiry</code> 默认 86400 秒，超过才重新采样。设 0 可以强制实时，但代价是每次都采样，十万表场景下不可接受。准确行数用 <code>COUNT(*)</code> 或 InnoDB 统计视图，容量评估接受这个延迟。</p>
+<hr>
+<h2 id="八、小结"><a href="#八、小结" class="headerlink" title="八、小结"></a>八、小结</h2><ul>
+<li>8.0 的「打开一张表」是四层：<strong>字典缓存 → TABLE_SHARE → TABLE 实例 → fd</strong>，对应 <code>table_definition_cache</code>、<code>table_open_cache</code>、<code>open_files_limit</code>&#x2F;<code>innodb_open_files</code>；</li>
+<li>判断缓存够不够看 <strong>命中率 + <code>Table_open_cache_overflows</code></strong>，别看 <code>Opened_tables</code> 的绝对值；</li>
+<li>调大缓存的三条硬约束：<strong>fd 上限（含 systemd LimitNOFILE）、内存、<code>FLUSH TABLES</code> 成本</strong>；<code>innodb_open_files</code> 不能忘；</li>
+<li>十万表实例的正确答案是<strong>容量治理</strong>：覆盖热表、控制元数据查询、理解 <code>information_schema_stats_expiry</code>，而不是把参数顶到天。</li>
+</ul>
+</article><div class="post-copyright"><div class="post-copyright__author"><span class="post-copyright-meta"><i class="fas fa-circle-user fa-fw"></i>文章作者: </span><span class="post-copyright-info"><a href="https://jiweidong.github.io">东哥</a></span></div><div class="post-copyright__type"><span class="post-copyright-meta"><i class="fas fa-square-arrow-up-right fa-fw"></i>文章链接: </span><span class="post-copyright-info"><a href="https://jiweidong.github.io/2026/12/23/mysql-table-open-cache-dictionary-cache-deep-dive/">https://jiweidong.github.io/2026/12/23/mysql-table-open-cache-dictionary-cache-deep-dive/</a></span></div><div class="post-copyright__notice"><span class="post-copyright-meta"><i class="fas fa-circle-exclamation fa-fw"></i>版权声明: </span><span class="post-copyright-info">本博客所有文章除特别声明外，均采用 <a href="https://creativecommons.org/licenses/by-nc-sa/4.0/" target="_blank">CC BY-NC-SA 4.0</a> 许可协议。转载请注明来源 <a href="https://jiweidong.github.io" target="_blank">东哥的技术博客</a>！</span></div></div><div class="tag_share"><div class="post-meta__tag-list"><a class="post-meta__tags" href="/tags/%E9%9D%A2%E8%AF%95/">面试</a><a class="post-meta__tags" href="/tags/%E6%80%A7%E8%83%BD%E4%BC%98%E5%8C%96/">性能优化</a><a class="post-meta__tags" href="/tags/MySQL/">MySQL</a><a class="post-meta__tags" href="/tags/%E8%BF%90%E7%BB%B4/">运维</a><a class="post-meta__tags" href="/tags/%E6%95%B0%E6%8D%AE%E5%AD%97%E5%85%B8/">数据字典</a><a class="post-meta__tags" href="/tags/%E8%A1%A8%E7%BC%93%E5%AD%98/">表缓存</a></div><div class="post-share"><div class="social-share" data-image="/img/butterfly-icon.png" data-sites="facebook,x,wechat,weibo,qq"></div><link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/butterfly-extsrc@1.1.6/sharejs/dist/css/share.min.css" media="print" onload="this.media='all'"><script src="https://cdn.jsdelivr.net/npm/butterfly-extsrc@1.1.6/sharejs/dist/js/social-share.min.js" defer></script></div></div><nav class="pagination-post" id="pagination"><a class="pagination-related" href="/2026/12/23/java-agent-tool-result-cache-freshness-deep-practice/" title="【Java AI】Agent 工具结果缓存与新鲜度治理深度实战：哪些能缓存、什么时候必须重取、怎么让模型知道数据几点的"><div class="cover" style="background: var(--default-bg-color)"></div><div class="info"><div class="info-1"><div class="info-item-1">上一篇</div><div class="info-item-2">【Java AI】Agent 工具结果缓存与新鲜度治理深度实战：哪些能缓存、什么时候必须重取、怎么让模型知道数据几点的</div></div><div class="info-2"><div class="info-item-1">【Java AI】Agent 工具结果缓存与新鲜度治理深度实战一、先看一个「省钱省出事故」的缓存一个客服 Agent 有 12 个工具：查订单、查库存、查物流、查优惠券、查用户画像、查发票……上线后账单很漂亮：工具调用 P95 从 1.2s 降到 180ms，日均调用量降了 62%。 然后出事了。用户问「我昨天买的这台机器还有货吗」，Agent 返回了「有货，还剩 3 台」，实际库存 0，已经卖完两天——因为「库存查询」这个工具的结果被缓存了 72 小时。 事后复盘发现三件事，全都指向同一个根因：  缓存的粒度错了：按「工具名 + 参数 JSON 字符串」做 key，但参数里带了 user_id 之外的会话上下文，命中率虚高； 缓存的对象错了：库存这种「价格&#x2F;数量」类数据，天生是高波动的，被当成了「用户画像」类的慢变数据； 缓存对模型不可见：模型拿到的是和实时数据完全一样的 JSON，根本不知道自己看到的是 2 天前的快照，于是它用「确定」的语气回答了一个不确定的事实。  所以这一篇要解决的问题不是「怎么加缓存」，而是三家事：哪些工具能缓存、key 怎么设计才不越权、缓...</div></div></div></a><a class="pagination-related" href="/2026/12/23/nginx-mirror-module-traffic-replay-deep-practice/" title="【Nginx 实战】mirror 模块与流量回放深度实战：把生产流量复制一份给新版本，怎么配才不出事"><div class="cover" style="background: var(--default-bg-color)"></div><div class="info text-right"><div class="info-1"><div class="info-item-1">下一篇</div><div class="info-item-2">【Nginx 实战】mirror 模块与流量回放深度实战：把生产流量复制一份给新版本，怎么配才不出事</div></div><div class="info-2"><div class="info-item-1">【Nginx 实战】mirror 模块与流量回放深度实战面试官：新版本上线前，你怎么验证「行为一致」？单元测试覆盖的是分支，脚手架压测覆盖的是容量，但有一类问题它们都测不出来：  新版本把某个字段的四舍五入从 HALF_UP 改成了 HALF_EVEN，上游没感知，报表对不上； 重构后某个边界条件返回了 200，但业务码从 A0000 变成了 A0001； 依赖升级导致序列化字段顺序变了，下游按字符串 hash 做幂等，全部判重失败。  这类「同输入是否同输出」的问题，最有效的验证手段是：拿真实流量回放，对比新旧两个版本的响应。 而最省事、对业务代码零侵入的采集&#x2F;分发点，就是 Nginx 的 mirror 模块。这一篇讲清楚它的机制、配置、隔离设计和对比验证方法。  一、mirror 模块：一个「顺手复制一份」的子请求ngx_http_mirror_module 从 nginx 1.13.4 开始内置（默认编译，不需要额外 module）。它做的事： 12客户端请求 ──► nginx ──► 生产 upstream（正常返回，客户端拿到的是它的响应）         ...</div></div></div></a></nav><div class="relatedPosts"><div class="headline"><i class="fas fa-thumbs-up fa-fw"></i><span>相关推荐</span></div><div class="relatedPosts-list"><a class="pagination-related" href="/2026/10/21/mysql-invisible-index-governance-deep-practice/" title="【MySQL 运维】不可见索引（Invisible Index）与索引治理实战：冗余索引检测、灰度下线与上线前验证"><div class="cover" style="background: var(--default-bg-color)"></div><div class="info text-center"><div class="info-1"><div class="info-item-1"><i class="far fa-calendar-alt fa-fw"></i> 2026-10-21</div><div class="info-item-2">【MySQL 运维】不可见索引（Invisible Index）与索引治理实战：冗余索引检测、灰度下线与上线前验证</div></div><div class="info-2"><div class="info-item-1">【MySQL 运维】不可见索引（Invisible Index）与索引治理实战前言「索引加得越多，查询越快」——这是我在面试里最常听到、也最想纠正的一句话。 索引不是免费的。每一个二级索引在写入路径上都要付出代价：  INSERT：每多一个索引，就多一次 B+ 树定位插入，多一份 redo&#x2F;undo； UPDATE：只要被索引的列发生变化，就要删除旧记录 + 插入新记录（delete-mark + insert），而不是原地更新； DELETE：所有索引都要打删除标记； 优化器：候选索引越多，range 评估的组合越多，执行计划越容易走偏； 存储：一个千万级表的二级索引，随随便便几十 GB。  一个跑了三五年的业务库，SHOW INDEX 出来十几二十个索引是常态，其中至少三分之一是历史遗留：早期为了某个报表加的、某次慢查询临时加的、开发觉得「加了总没坏处」加的。问题是——你敢直接 DROP INDEX 吗？ 不敢。因为线上没人能保证这个索引真的没人用。白天不敢动，晚上动了出问题没人背。于是索引越堆越多，写入越来越慢，形成死循环。 MySQL 8.0 给的答案叫 不可见...</div></div></div></a><a class="pagination-related" href="/2026/09/15/mysql-internal-temporary-table-deep-dive/" title="【MySQL 原理】内部临时表深度解析：从内存临时表到磁盘落地的完整链路与优化实战"><div class="cover" style="background: var(--default-bg-color)"></div><div class="info text-center"><div class="info-1"><div class="info-item-1"><i class="far fa-calendar-alt fa-fw"></i> 2026-09-15</div><div class="info-item-2">【MySQL 原理】内部临时表深度解析：从内存临时表到磁盘落地的完整链路与优化实战</div></div><div class="info-2"><div class="info-item-1">【MySQL 原理】内部临时表深度解析：从内存临时表到磁盘落地的完整链路与优化实战面试官：我这条 SQL 只查了 3 万行，为什么磁盘 IO 打了 800MB？这是线上非常经典的一幕：一条看起来「不复杂」的 SQL，执行时间 4 秒，iostat 显示写盘量飙到几百 MB，而表本身只有几十万行，结果集也不大。 排查到最后，元凶往往是同一个东西：内部临时表（Internal Temporary Table）落盘。 这篇文章把内部临时表从「什么时候产生 → 放在哪 → 怎么一步步被逼到磁盘 → 怎么监控 → 怎么根治」整条链路讲透。这部分内容在面试里属于典型的「区分度考点」——能背 tmp_table_size 的人很多，能说清 TempTable 引擎、temptable_max_mmap 和派生表物化的人很少。  一、先搞清楚：什么是内部临时表MySQL 中「临时表」分两种，很多人混着说：    类型 创建方式 生命周期 典型用途    用户临时表 CREATE TEMPORARY TABLE 会话级，SESSION 断开即删 业务临时存中间结果、复杂报表   内部临时表 优化器...</div></div></div></a><a class="pagination-related" href="/2026/09/11/mysql-json-type-functional-index-deep-practice/" title="【MySQL 实战】MySQL JSON 数据类型深度实战：二进制存储、JSON 函数、虚拟列与函数索引"><div class="cover" style="background: var(--default-bg-color)"></div><div class="info text-center"><div class="info-1"><div class="info-item-1"><i class="far fa-calendar-alt fa-fw"></i> 2026-09-11</div><div class="info-item-2">【MySQL 实战】MySQL JSON 数据类型深度实战：二进制存储、JSON 函数、虚拟列与函数索引</div></div><div class="info-2"><div class="info-item-1">【MySQL 实战】MySQL JSON 数据类型深度实战：二进制存储、JSON 函数、虚拟列与函数索引面试官：你们表里有 JSON 字段吗？为什么要用 JSON？很多人第一反应是”扩展字段用 TEXT 存一段 JSON 字符串不就行了”。这就是典型的把 JSON 当成字符串。MySQL 5.7 引入的 JSON 类型和 TEXT 存 JSON 完全是两种东西：    维度 TEXT 存 JSON JSON 类型    合法性校验 无，脏数据随便进 写入即校验，非法直接报 3130   存储格式 原样字符串 二进制格式（BINARY JSON）   读写效率 每次全量解析 解析一次，按路径定位   中文&#x2F;转义 需要处理转义字符 不需转义   路径查询 LIKE &#39;%xxx%&#39; 全表扫 -&gt; &#x2F; JSON_EXTRACT 走路径   索引 只能靠生成列 生成列 + 索引 &#x2F; 函数索引   部分更新 整行重写 满足条件可只改片段   所以 JSON 类型的价值在于：半结构化数据的动态扩展（比如商品的多变属性、风控事件的上下文、埋点参...</div></div></div></a><a class="pagination-related" href="/2026/08/15/mysql-back-to-table-covering-index-deep-dive/" title="【MySQL 优化】回表与覆盖索引深度解析：从 InnoDB 索引结构到 SQL 优化实战"><div class="cover" style="background: var(--default-bg-color)"></div><div class="info text-center"><div class="info-1"><div class="info-item-1"><i class="far fa-calendar-alt fa-fw"></i> 2026-08-15</div><div class="info-item-2">【MySQL 优化】回表与覆盖索引深度解析：从 InnoDB 索引结构到 SQL 优化实战</div></div><div class="info-2"><div class="info-item-1">【MySQL 优化】回表与覆盖索引深度解析：从 InnoDB 索引结构到 SQL 优化实战面试官：什么是回表？什么是覆盖索引？为什么 select * 和 select 指定字段性能差这么多？“回表”和”覆盖索引”是 MySQL 索引面试中最核心的两个概念，也是 SQL 优化的基本功。很多同学知道”要建联合索引、不要 select *”，但说不清背后的原理——为什么覆盖索引能避免回表？为什么联合索引能覆盖更多查询？ 本文从 InnoDB 索引结构出发，把回表、覆盖索引、索引下推（ICP）的关系一次讲透，最后给出可直接落地的优化 checklist。 一、先从 InnoDB 索引结构说起1.1 聚簇索引（Clustered Index）InnoDB 的表本身就是一棵 B+ 树，主键索引就是聚簇索引：  叶子节点直接存放整行数据（包括所有字段）； 每张表只有一个聚簇索引（通常是主键，没有主键就用第一个非空唯一索引，再没有就隐藏的 rowid）； 数据行按照主键顺序物理排列（逻辑顺序）。  123456789聚簇索引 B+ 树（主键 id）┌─────────┐│  根节点   │  ...</div></div></div></a><a class="pagination-related" href="/2026/09/26/mysql-histogram-statistics-deep-dive/" title="【MySQL 优化】直方图（Histogram）深度解析：优化器基数估算、统计信息与执行计划稳定性"><div class="cover" style="background: var(--default-bg-color)"></div><div class="info text-center"><div class="info-1"><div class="info-item-1"><i class="far fa-calendar-alt fa-fw"></i> 2026-09-26</div><div class="info-item-2">【MySQL 优化】直方图（Histogram）深度解析：优化器基数估算、统计信息与执行计划稳定性</div></div><div class="info-2"><div class="info-item-1">【MySQL 优化】直方图（Histogram）深度解析：优化器基数估算、统计信息与执行计划稳定性面试官：数据分布倾斜导致选错索引，你有什么办法？这是 MySQL 优化里一个非常”内行”的问题。很多人第一反应是”加索引””强制索引””改写 SQL”，但真正切入本质的回答是：  问题可能不在索引本身，而在于优化器对基数的估算不准。 MySQL 8.0 引入的**直方图统计（Histogram Statistics）**就是专门用来解决”数据分布倾斜导致的估算失真”的。  下面从优化器成本模型讲到直方图的实现细节、使用限制和线上实践。 一、先搞懂优化器”选错”的根源MySQL 的 CBO（Cost-Based Optimizer）在选择执行计划时，核心输入是每个条件的过滤后行数估算（estimated rows）。它需要知道：  这个表大概有多少行； 某个条件能过滤掉多少（选择性 selectivity &#x3D; 匹配行数 &#x2F; 总行数）。  而传统 InnoDB 统计信息只有一个 cardinality（基数，即不同值的数量），估算选择性时用的是： 1selectivi...</div></div></div></a><a class="pagination-related" href="/2026/12/23/mysql-clone-plugin-physical-clone-deep-practice/" title="【MySQL 运维】Clone 插件深度实战：一条命令克隆实例搭从库，比 Xtrabackup 少踩哪几个坑"><div class="cover" style="background: var(--default-bg-color)"></div><div class="info text-center"><div class="info-1"><div class="info-item-1"><i class="far fa-calendar-alt fa-fw"></i> 2026-12-23</div><div class="info-item-2">【MySQL 运维】Clone 插件深度实战：一条命令克隆实例搭从库，比 Xtrabackup 少踩哪几个坑</div></div><div class="info-2"><div class="info-item-1">【MySQL 运维】Clone 插件深度实战：一条命令克隆实例搭从库面试官：线上要新加一台从库，实例 2TB，你怎么做？标准答案往往有两套：  ** mysqldump &#x2F; mydumper**：逻辑备份，2TB 要导几个小时，导完还要回放 binlog，I&#x2F;O 和网络双杀； Percona XtraBackup：物理备份，快，但要装第三方工具、要 xtrabackup --copy-back、要处理 xtrabackup_binlog_info 里那一行 binlog 位点，还得保证版本严格匹配、权限给对。  如果我说：MySQL 8.0 自带一个插件，执行一条 SQL 就能把源实例的数据目录完整克隆过来，并且天然支持 GTID 自动定位，搭从库全程不需要登到源库宿主机上动文件——这就是 Clone 插件。 它不是备份工具，但它在「快速拉起一个同版本、数据一致的实例」这个场景上，几乎是官方给的最短路径。今天把它的机制、实操、限制和坑一次讲清。  一、Clone 插件到底是什么Clone 插件由 MySQL 官方提供（mysql_clone.so），从 8.0...</div></div></div></a></div></div></div><div class="aside-content" id="aside-content"><div class="card-widget card-info text-center"><div class="avatar-img"><img src="/img/butterfly-icon.png" onerror="this.onerror=null;this.src='/img/friend_404.gif'" alt="avatar"/></div><div class="author-info-name">东哥</div><div class="author-info-description">Java、SpringBoot、后端技术分享</div><div class="site-data"><a href="/archives/"><div class="headline">文章</div><div class="length-num">1117</div></a><a href="/tags/"><div class="headline">标签</div><div class="length-num">1201</div></a><a href="/categories/"><div class="headline">分类</div><div class="length-num">266</div></a></div><a id="card-info-btn" target="_blank" rel="noopener" href="https://github.com/jiweidong"><i class="fab fa-github"></i><span>关注我</span></a><div class="card-info-social-icons"><a class="social-icon" href="https://github.com/jiweidong" target="_blank" title="GitHub"><i class="fab fa-github" style="color: #24292e;"></i></a></div></div><div class="card-widget card-announcement"><div class="item-headline"><i class="fas fa-bullhorn fa-shake"></i><span>公告</span></div><div class="announcement_content">欢迎来到我的博客！分享技术和生活。</div></div><div class="sticky_layout"><div class="card-widget" id="card-toc"><div class="item-headline"><i class="fas fa-stream"></i><span>目录</span><span class="toc-percentage"></span></div><div class="toc-content"><ol class="toc"><li class="toc-item toc-level-1"><a class="toc-link" href="#%E3%80%90MySQL-%E5%BA%95%E5%B1%82%E3%80%91%E8%A1%A8%E7%BC%93%E5%AD%98%E4%B8%8E%E5%AD%97%E5%85%B8%E7%BC%93%E5%AD%98%E6%B7%B1%E5%BA%A6%E8%A7%A3%E6%9E%90"><span class="toc-number">1.</span> <span class="toc-text">【MySQL 底层】表缓存与字典缓存深度解析</span></a><ol class="toc-child"><li class="toc-item toc-level-2"><a class="toc-link" href="#%E9%9D%A2%E8%AF%95%E5%AE%98%EF%BC%9A%E4%B8%80%E4%B8%AA-10-%E4%B8%87%E5%BC%A0%E8%A1%A8%E7%9A%84%E5%AE%9E%E4%BE%8B%EF%BC%8COpened-tables-%E4%B8%80%E7%9B%B4%E5%9C%A8%E6%B6%A8%EF%BC%8C%E4%BD%A0%E6%8A%8A-table-open-cache-%E8%B0%83%E5%A4%A7%E4%BA%86%EF%BC%8C%E4%B8%BA%E4%BB%80%E4%B9%88%E6%9B%B4%E6%85%A2%E4%BA%86%EF%BC%9F"><span class="toc-number">1.1.</span> <span class="toc-text">面试官：一个 10 万张表的实例，Opened_tables 一直在涨，你把 table_open_cache 调大了，为什么更慢了？</span></a></li><li class="toc-item toc-level-2"><a class="toc-link" href="#%E4%B8%80%E3%80%81%E5%9B%9B%E5%B1%82%E7%BB%93%E6%9E%84%EF%BC%9A%E4%BB%8E%E4%B8%80%E6%9D%A1-SQL-%E5%88%B0-ibd-%E6%96%87%E4%BB%B6"><span class="toc-number">1.2.</span> <span class="toc-text">一、四层结构：从一条 SQL 到 .ibd 文件</span></a></li><li class="toc-item toc-level-2"><a class="toc-link" href="#%E4%BA%8C%E3%80%81%E4%B8%89%E4%B8%AA%E7%8A%B6%E6%80%81%E5%8F%98%E9%87%8F%E7%9A%84%E7%9C%9F%E5%AE%9E%E8%AF%AD%E4%B9%89"><span class="toc-number">1.3.</span> <span class="toc-text">二、三个状态变量的真实语义</span></a></li><li class="toc-item toc-level-2"><a class="toc-link" href="#%E4%B8%89%E3%80%81%E4%B8%BA%E4%BB%80%E4%B9%88%E3%80%8C%E8%B0%83%E5%A4%A7%E4%BA%86%E5%8F%8D%E8%80%8C%E6%9B%B4%E6%85%A2%E3%80%8D"><span class="toc-number">1.4.</span> <span class="toc-text">三、为什么「调大了反而更慢」</span></a><ol class="toc-child"><li class="toc-item toc-level-3"><a class="toc-link" href="#1-%E5%86%85%E5%AD%98%E4%B8%8E-FLUSH-TABLES-%E7%9A%84%E4%BB%A3%E4%BB%B7"><span class="toc-number">1.4.1.</span> <span class="toc-text">1. 内存与 FLUSH TABLES 的代价</span></a></li><li class="toc-item toc-level-3"><a class="toc-link" href="#2-%E6%96%87%E4%BB%B6%E6%8F%8F%E8%BF%B0%E7%AC%A6%E6%89%93%E6%BB%A1"><span class="toc-number">1.4.2.</span> <span class="toc-text">2. 文件描述符打满</span></a></li><li class="toc-item toc-level-3"><a class="toc-link" href="#3-InnoDB-%E7%9A%84%E7%8B%AC%E7%AB%8B-fd-%E9%A2%84%E7%AE%97"><span class="toc-number">1.4.3.</span> <span class="toc-text">3. InnoDB 的独立 fd 预算</span></a></li><li class="toc-item toc-level-3"><a class="toc-link" href="#4-table-open-cache-instances-%E7%9A%84%E7%AB%9E%E4%BA%89%E6%94%BE%E5%A4%A7"><span class="toc-number">1.4.4.</span> <span class="toc-text">4. table_open_cache_instances 的竞争放大</span></a></li></ol></li><li class="toc-item toc-level-2"><a class="toc-link" href="#%E5%9B%9B%E3%80%81%E5%8D%81%E4%B8%87%E8%A1%A8%E5%AE%9E%E4%BE%8B%E7%9A%84%E6%AD%A3%E7%A1%AE%E5%A7%BF%E5%8A%BF"><span class="toc-number">1.5.</span> <span class="toc-text">四、十万表实例的正确姿势</span></a><ol class="toc-child"><li class="toc-item toc-level-3"><a class="toc-link" href="#4-1-%E5%85%88%E7%AE%97%E8%B4%A6"><span class="toc-number">1.5.1.</span> <span class="toc-text">4.1 先算账</span></a></li><li class="toc-item toc-level-3"><a class="toc-link" href="#4-2-%E6%8E%A8%E8%8D%90%E5%8F%82%E6%95%B0%E5%8C%BA%E9%97%B4%EF%BC%88%E7%A4%BA%E4%BE%8B%EF%BC%8C%E9%9C%80%E5%8E%8B%E6%B5%8B%E9%AA%8C%E8%AF%81%EF%BC%89"><span class="toc-number">1.5.2.</span> <span class="toc-text">4.2 推荐参数区间（示例，需压测验证）</span></a></li><li class="toc-item toc-level-3"><a class="toc-link" href="#4-3-%E4%B8%80%E4%B8%AA%E5%BF%85%E9%A1%BB%E7%9F%A5%E9%81%93%E7%9A%84%E5%9D%91%EF%BC%9Ainformation-schema-stats-expiry"><span class="toc-number">1.5.3.</span> <span class="toc-text">4.3 一个必须知道的坑：information_schema_stats_expiry</span></a></li><li class="toc-item toc-level-3"><a class="toc-link" href="#4-4-%E5%88%86%E8%A1%A8-%E6%8C%89%E5%A4%A9%E8%A1%A8%E5%9C%BA%E6%99%AF%E7%9A%84%E9%A2%9D%E5%A4%96%E5%BB%BA%E8%AE%AE"><span class="toc-number">1.5.4.</span> <span class="toc-text">4.4 分表&#x2F;按天表场景的额外建议</span></a></li></ol></li><li class="toc-item toc-level-2"><a class="toc-link" href="#%E4%BA%94%E3%80%81%E8%AF%8A%E6%96%AD%E5%9B%9B%E6%AD%A5%E6%B3%95"><span class="toc-number">1.6.</span> <span class="toc-text">五、诊断四步法</span></a><ol class="toc-child"><li class="toc-item toc-level-3"><a class="toc-link" href="#%E5%B8%B8%E8%A7%81%E7%9A%84%E3%80%8C%E5%81%87%E8%B1%A1%E3%80%8D"><span class="toc-number">1.6.1.</span> <span class="toc-text">常见的「假象」</span></a></li></ol></li><li class="toc-item toc-level-2"><a class="toc-link" href="#%E5%85%AD%E3%80%81Java-%E4%BE%A7%E5%B7%A1%E6%A3%80%EF%BC%9A%E6%8A%8A%E7%8A%B6%E6%80%81%E5%8F%98%E9%87%8F%E6%8E%A5%E8%BF%9B-Micrometer"><span class="toc-number">1.7.</span> <span class="toc-text">六、Java 侧巡检：把状态变量接进 Micrometer</span></a></li><li class="toc-item toc-level-2"><a class="toc-link" href="#%E4%B8%83%E3%80%81%E9%9D%A2%E8%AF%95%E8%BF%BD%E9%97%AE%E4%B8%89%E8%BF%9E"><span class="toc-number">1.8.</span> <span class="toc-text">七、面试追问三连</span></a></li><li class="toc-item toc-level-2"><a class="toc-link" href="#%E5%85%AB%E3%80%81%E5%B0%8F%E7%BB%93"><span class="toc-number">1.9.</span> <span class="toc-text">八、小结</span></a></li></ol></li></ol></div></div><div class="card-widget card-recent-post"><div class="item-headline"><i class="fas fa-history"></i><span>最新文章</span></div><div class="aside-list"><div class="aside-list-item no-cover"><div class="content"><a class="title" href="/2026/12/23/agent-temporal-constraints-scheduling-planning-deep-dive/" title="【AI Agent】Agent 的时间约束与调度规划深度解析：STN、截止时间与时区夏令时，别让模型心算「周三下午三点前」">【AI Agent】Agent 的时间约束与调度规划深度解析：STN、截止时间与时区夏令时，别让模型心算「周三下午三点前」</a><time datetime="2026-12-23T01:20:00.000Z" title="发表于 2026-12-23 09:20:00">2026-12-23</time></div></div><div class="aside-list-item no-cover"><div class="content"><a class="title" href="/2026/12/23/java-agent-tool-result-cache-freshness-deep-practice/" title="【Java AI】Agent 工具结果缓存与新鲜度治理深度实战：哪些能缓存、什么时候必须重取、怎么让模型知道数据几点的">【Java AI】Agent 工具结果缓存与新鲜度治理深度实战：哪些能缓存、什么时候必须重取、怎么让模型知道数据几点的</a><time datetime="2026-12-23T01:00:00.000Z" title="发表于 2026-12-23 09:00:00">2026-12-23</time></div></div><div class="aside-list-item no-cover"><div class="content"><a class="title" href="/2026/12/23/mysql-table-open-cache-dictionary-cache-deep-dive/" title="【MySQL 底层】表缓存与字典缓存深度解析：table_open_cache、table_definition_cache 与十万表实例的治理">【MySQL 底层】表缓存与字典缓存深度解析：table_open_cache、table_definition_cache 与十万表实例的治理</a><time datetime="2026-12-23T00:40:00.000Z" title="发表于 2026-12-23 08:40:00">2026-12-23</time></div></div><div class="aside-list-item no-cover"><div class="content"><a class="title" href="/2026/12/23/nginx-mirror-module-traffic-replay-deep-practice/" title="【Nginx 实战】mirror 模块与流量回放深度实战：把生产流量复制一份给新版本，怎么配才不出事">【Nginx 实战】mirror 模块与流量回放深度实战：把生产流量复制一份给新版本，怎么配才不出事</a><time datetime="2026-12-23T00:20:00.000Z" title="发表于 2026-12-23 08:20:00">2026-12-23</time></div></div><div class="aside-list-item no-cover"><div class="content"><a class="title" href="/2026/12/23/mysql-clone-plugin-physical-clone-deep-practice/" title="【MySQL 运维】Clone 插件深度实战：一条命令克隆实例搭从库，比 Xtrabackup 少踩哪几个坑">【MySQL 运维】Clone 插件深度实战：一条命令克隆实例搭从库，比 Xtrabackup 少踩哪几个坑</a><time datetime="2026-12-23T00:00:00.000Z" title="发表于 2026-12-23 08:00:00">2026-12-23</time></div></div></div></div></div></div></main><footer id="footer"><div class="footer-other"><div class="footer-copyright"><span class="copyright">&copy;&nbsp;2025 - 2026 By 东哥</span></div><div class="footer_custom_text"><div style="line-height: 1.8;">
+  <span>❤️ 分享Java、SpringBoot、后端技术</span><br>
+  <span><a href="https://github.com/jiweidong/" target="_blank" rel="noopener">京ICP备2026000001号</a></span><br>
+  <span><a href="https://github.com/jiweidong" target="_blank" rel="noopener">GitHub</a> | 
+  <a href="/sitemap.xml" target="_blank">站点地图</a></span>
+</div>
+</div></div></footer></div><div id="rightside"><div id="rightside-config-hide"><button id="readmode" type="button" title="阅读模式"><i class="fas fa-book-open"></i></button><button id="darkmode" type="button" title="日间和夜间模式切换"><i class="fas fa-adjust"></i></button><button id="hide-aside-btn" type="button" title="单栏和双栏切换"><i class="fas fa-arrows-alt-h"></i></button></div><div id="rightside-config-show"><button id="rightside-config" type="button" title="设置"><i class="fas fa-cog fa-spin"></i></button><button class="close" id="mobile-toc-button" type="button" title="目录"><i class="fas fa-list-ul"></i></button><button id="go-up" type="button" title="回到顶部"><span class="scroll-percent"></span><i class="fas fa-arrow-up"></i></button></div></div><div><script src="/js/utils.js?v=5.6.1"></script><script src="/js/main.js?v=5.6.1"></script><div class="js-pjax"></div><script async data-pjax src="//busuanzi.ibruce.info/busuanzi/2.3/busuanzi.pure.mini.js"></script></div></body></html>
