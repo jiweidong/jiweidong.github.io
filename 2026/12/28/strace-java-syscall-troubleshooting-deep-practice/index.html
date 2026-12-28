@@ -1,0 +1,468 @@
+<!DOCTYPE html><html lang="zh-CN" data-theme="light"><head><meta charset="UTF-8"><meta http-equiv="X-UA-Compatible" content="IE=edge"><meta name="viewport" content="width=device-width, initial-scale=1.0,viewport-fit=cover"><title>【性能调优】strace 诊断 Java 应用深度实战：ptrace 语义、-c 汇总、-y 看 fd，以及什么时候不该用它 | 东哥的技术博客</title><meta name="author" content="东哥"><meta name="copyright" content="东哥"><meta name="format-detection" content="telephone=no"><meta name="theme-color" content="#ffffff"><meta name="description" content="【性能调优】strace 诊断 Java 应用深度实战前言有些问题的答案不在 Java 里。比如：  接口偶发超时 3 秒，日志里没有任何异常，线程 dump 只显示 SocketInputStream.socketRead0； 容器 CPU 不高、也没 Full GC，但 jstack 有一堆线程卡着； 磁盘使用率不高，但写日志偶发 No space left on device； 一个线程一直">
+<meta property="og:type" content="article">
+<meta property="og:title" content="【性能调优】strace 诊断 Java 应用深度实战：ptrace 语义、-c 汇总、-y 看 fd，以及什么时候不该用它">
+<meta property="og:url" content="https://jiweidong.github.io/2026/12/28/strace-java-syscall-troubleshooting-deep-practice/index.html">
+<meta property="og:site_name" content="东哥的技术博客">
+<meta property="og:description" content="【性能调优】strace 诊断 Java 应用深度实战前言有些问题的答案不在 Java 里。比如：  接口偶发超时 3 秒，日志里没有任何异常，线程 dump 只显示 SocketInputStream.socketRead0； 容器 CPU 不高、也没 Full GC，但 jstack 有一堆线程卡着； 磁盘使用率不高，但写日志偶发 No space left on device； 一个线程一直">
+<meta property="og:locale" content="zh_CN">
+<meta property="og:image" content="https://jiweidong.github.io/img/butterfly-icon.png">
+<meta property="article:published_time" content="2026-12-28T00:00:00.000Z">
+<meta property="article:modified_time" content="2026-12-28T00:05:33.284Z">
+<meta property="article:author" content="东哥">
+<meta property="article:tag" content="Java">
+<meta property="article:tag" content="Linux">
+<meta property="article:tag" content="ptrace">
+<meta property="article:tag" content="strace">
+<meta property="article:tag" content="性能调优">
+<meta property="article:tag" content="排障">
+<meta property="article:tag" content="系统调用">
+<meta name="twitter:card" content="summary">
+<meta name="twitter:image" content="https://jiweidong.github.io/img/butterfly-icon.png"><script type="application/ld+json">{
+  "@context": "https://schema.org",
+  "@type": "BlogPosting",
+  "headline": "【性能调优】strace 诊断 Java 应用深度实战：ptrace 语义、-c 汇总、-y 看 fd，以及什么时候不该用它",
+  "url": "https://jiweidong.github.io/2026/12/28/strace-java-syscall-troubleshooting-deep-practice/",
+  "image": "https://jiweidong.github.io/img/butterfly-icon.png",
+  "datePublished": "2026-12-28T00:00:00.000Z",
+  "dateModified": "2026-12-28T00:05:33.284Z",
+  "author": [
+    {
+      "@type": "Person",
+      "name": "东哥",
+      "url": "https://jiweidong.github.io"
+    }
+  ]
+}</script><link rel="shortcut icon" href="/img/favicon.png"><link rel="canonical" href="https://jiweidong.github.io/2026/12/28/strace-java-syscall-troubleshooting-deep-practice/index.html"><link rel="preconnect" href="//cdn.jsdelivr.net"/><link rel="preconnect" href="//busuanzi.ibruce.info"/><link rel="stylesheet" href="/css/index.css?v=5.6.1"><link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/@fortawesome/fontawesome-free@7.3.1/css/all.min.css"><script>
+    (() => {
+      
+    const saveToLocal = {
+      set: (key, value, ttl) => {
+        const data = { value }
+
+        if (ttl != null) {
+          data.expiry = Date.now() + ttl * 86400000
+        }
+
+        localStorage.setItem(key, JSON.stringify(data))
+      },
+      get: key => {
+        const itemStr = localStorage.getItem(key)
+        if (!itemStr) return
+
+        try {
+          const data = JSON.parse(itemStr)
+
+          if (data.expiry && Date.now() > data.expiry) {
+            localStorage.removeItem(key)
+            return
+          }
+
+          return data.value
+        } catch {
+          localStorage.removeItem(key)
+        }
+      }
+    }
+
+    const scriptCache = new Map()
+    const cssCache = new Map()
+    window.btf = {
+      saveToLocal,
+      getScript: (url, attr = {}) => {
+        if (scriptCache.has(url)) {
+          return scriptCache.get(url)
+        }
+
+        const promise = new Promise((resolve, reject) => {
+          const script = document.createElement('script')
+
+          script.src = url
+          script.async = true
+
+          for (const key in attr) {
+            script.setAttribute(key, attr[key])
+          }
+
+          script.onload = resolve
+          script.onerror = reject
+
+          document.head.appendChild(script)
+        })
+
+        scriptCache.set(url, promise)
+
+        return promise
+      },
+      getCSS: (url, id) => {
+        if (cssCache.has(url)) {
+          return cssCache.get(url)
+        }
+
+        const promise = new Promise((resolve, reject) => {
+          const link = document.createElement('link')
+
+          link.rel = 'stylesheet'
+          link.href = url
+
+          if (id) {
+            link.id = id
+          }
+
+          link.onload = resolve
+          link.onerror = reject
+
+          document.head.appendChild(link)
+        })
+
+        cssCache.set(url, promise)
+
+        return promise
+      },
+      addGlobalFn: (key, fn, name = false, parent = window) => {
+        if (!false && key.startsWith('pjax')) return
+        const globalFn = parent.globalFn || {}
+        globalFn[key] = globalFn[key] || {}
+        globalFn[key][name || Object.keys(globalFn[key]).length] = fn
+        parent.globalFn = globalFn
+      }
+    }
+  
+      
+      const metaThemeColor = document.querySelector('meta[name="theme-color"]')
+      const activateDarkMode = () => {
+        document.documentElement.dataset.theme = 'dark'
+        if (metaThemeColor !== null) {
+          metaThemeColor.setAttribute('content', '#0d0d0d')
+        }
+      }
+      const activateLightMode = () => {
+        document.documentElement.dataset.theme = 'light'
+        if (metaThemeColor !== null) {
+          metaThemeColor.setAttribute('content', '#ffffff')
+        }
+      }
+
+      btf.activateDarkMode = activateDarkMode
+      btf.activateLightMode = activateLightMode
+
+      const theme = saveToLocal.get('theme')
+    
+          theme === 'dark' ? activateDarkMode() : theme === 'light' ? activateLightMode() : null
+        
+      
+      const asideStatus = saveToLocal.get('aside-status')
+      if (asideStatus !== undefined) {
+        document.documentElement.classList.toggle('hide-aside', asideStatus === 'hide')
+      }
+    
+      
+    const detectApple = () => {
+      if (/iPad|iPhone|iPod|Macintosh/.test(navigator.userAgent)) {
+        document.documentElement.classList.add('apple')
+      }
+    }
+    detectApple()
+  
+    })()
+  </script><script>const GLOBAL_CONFIG = {
+  root: '/',
+  algolia: undefined,
+  localSearch: undefined,
+  translate: undefined,
+  highlight: {"plugin":"highlight.js","highlightCopy":true,"highlightLang":true,"highlightHeightLimit":false,"highlightFullpage":false,"highlightMacStyle":false},
+  copy: {
+    success: '复制成功',
+    error: '复制失败',
+    noSupport: '浏览器不支持'
+  },
+  relativeDate: {
+    homepage: false,
+    post: false
+  },
+  runtime: '',
+  dateSuffix: {
+    just: '刚刚',
+    min: '分钟前',
+    hour: '小时前',
+    day: '天前',
+    month: '个月前'
+  },
+  copyright: undefined,
+  lightbox: 'null',
+  Snackbar: undefined,
+  infinitegrid: {
+    js: 'https://cdn.jsdelivr.net/npm/@egjs/infinitegrid@4.13.0/dist/infinitegrid.min.js',
+    buttonText: '加载更多'
+  },
+  isPhotoFigcaption: false,
+  islazyloadPlugin: false,
+  isAnchor: false,
+  percent: {
+    toc: true,
+    rightside: false,
+  },
+  autoDarkmode: false
+}</script><script id="config-diff">var GLOBAL_CONFIG_SITE = {
+  title: '【性能调优】strace 诊断 Java 应用深度实战：ptrace 语义、-c 汇总、-y 看 fd，以及什么时候不该用它',
+  isHighlightShrink: false,
+  isToc: true,
+  pageType: 'post'
+}</script><link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/font-awesome/6.0.0-beta3/css/all.min.css"><meta name="generator" content="Hexo 8.1.2"></head><body><div id="sidebar"><div id="menu-mask"></div><div id="sidebar-menus"><div class="avatar-img text-center"><img src="/img/butterfly-icon.png" onerror="this.onerror=null;this.src='/img/friend_404.gif'" alt="avatar"/></div><div class="site-data text-center"><a href="/archives/"><div class="headline">文章</div><div class="length-num">1142</div></a><a href="/tags/"><div class="headline">标签</div><div class="length-num">1255</div></a><a href="/categories/"><div class="headline">分类</div><div class="length-num">279</div></a></div><div class="menus_items"><div class="menus_item"><a class="site-page" href="/"><i class="fa-fw fas fa-home"></i><span> 首页</span></a></div><div class="menus_item"><a class="site-page" href="/archives/"><i class="fa-fw fas fa-archive"></i><span> 归档</span></a></div><div class="menus_item"><a class="site-page" href="/categories/"><i class="fa-fw fas fa-folder-open"></i><span> 分类</span></a></div><div class="menus_item"><a class="site-page" href="/tags/"><i class="fa-fw fas fa-tags"></i><span> 标签</span></a></div><div class="menus_item"><a class="site-page" href="/about/"><i class="fa-fw fas fa-heart"></i><span> 关于</span></a></div></div></div></div><div class="post" id="body-wrap"><header class="post-bg" id="page-header"><nav id="nav"><span id="blog-info"><a class="nav-site-title" href="/"><span class="site-name">东哥的技术博客</span></a><a class="nav-page-title" href="/"><span class="site-name">【性能调优】strace 诊断 Java 应用深度实战：ptrace 语义、-c 汇总、-y 看 fd，以及什么时候不该用它</span><span class="site-name"><i class="fa-solid fa-circle-arrow-left"></i><span>  返回首页</span></span></a></span><div id="menus"><div class="menus_items"><div class="menus_item"><a class="site-page" href="/"><i class="fa-fw fas fa-home"></i><span> 首页</span></a></div><div class="menus_item"><a class="site-page" href="/archives/"><i class="fa-fw fas fa-archive"></i><span> 归档</span></a></div><div class="menus_item"><a class="site-page" href="/categories/"><i class="fa-fw fas fa-folder-open"></i><span> 分类</span></a></div><div class="menus_item"><a class="site-page" href="/tags/"><i class="fa-fw fas fa-tags"></i><span> 标签</span></a></div><div class="menus_item"><a class="site-page" href="/about/"><i class="fa-fw fas fa-heart"></i><span> 关于</span></a></div></div><div id="toggle-menu"><span class="site-page"><i class="fas fa-bars fa-fw"></i></span></div></div></nav><div id="post-info"><h1 class="post-title">【性能调优】strace 诊断 Java 应用深度实战：ptrace 语义、-c 汇总、-y 看 fd，以及什么时候不该用它</h1><div id="post-meta"><div class="meta-firstline"><span class="post-meta-date"><i class="far fa-calendar-alt fa-fw post-meta-icon"></i><span class="post-meta-label">发表于</span><time class="post-meta-date-created" datetime="2026-12-28T00:00:00.000Z" title="发表于 2026-12-28 08:00:00">2026-12-28</time><span class="post-meta-separator">|</span><i class="fas fa-history fa-fw post-meta-icon"></i><span class="post-meta-label">更新于</span><time class="post-meta-date-updated" datetime="2026-12-28T00:05:33.284Z" title="更新于 2026-12-28 08:05:33">2026-12-28</time></span><span class="post-meta-categories"><span class="post-meta-separator">|</span><i class="fas fa-inbox fa-fw post-meta-icon"></i><a class="post-meta-categories" href="/categories/%E6%80%A7%E8%83%BD%E8%B0%83%E4%BC%98/">性能调优</a></span></div><div class="meta-secondline"><span class="post-meta-separator">|</span><span class="post-meta-pv-cv" id="" data-flag-title=""><i class="far fa-eye fa-fw post-meta-icon"></i><span class="post-meta-label">浏览量:</span><span id="busuanzi_value_page_pv"><i class="fa-solid fa-spinner fa-spin"></i></span></span></div></div></div></header><main class="layout" id="content-inner"><div id="post"><article class="container post-content" id="article-container"><h1 id="【性能调优】strace-诊断-Java-应用深度实战"><a href="#【性能调优】strace-诊断-Java-应用深度实战" class="headerlink" title="【性能调优】strace 诊断 Java 应用深度实战"></a>【性能调优】strace 诊断 Java 应用深度实战</h1><h2 id="前言"><a href="#前言" class="headerlink" title="前言"></a>前言</h2><p>有些问题的答案不在 Java 里。比如：</p>
+<ul>
+<li>接口偶发超时 3 秒，日志里没有任何异常，线程 dump 只显示 <code>SocketInputStream.socketRead0</code>；</li>
+<li>容器 CPU 不高、也没 Full GC，但 <code>jstack</code> 有一堆线程卡着；</li>
+<li>磁盘使用率不高，但写日志偶发 <code>No space left on device</code>；</li>
+<li>一个线程一直处于 <code>D</code> 状态，<code>jstack</code>、<code>kill -3</code> 都拿不到栈。</li>
+</ul>
+<p>这些问题的共同点是：<strong>请求已经从 JVM 走到了内核，JVM 侧的观测手段（JFR、jstack、async-profiler）看不到「卡在哪个系统调用上」</strong>。<code>strace</code> 就是回答这个问题的最直接工具：它把进程的每一次系统调用、参数、返回值、耗时都打出来。</p>
+<p>但它也是最容易被误用的工具：<strong>ptrace 的注入开销可能让性能问题变形</strong>、<strong><code>-f</code> 抓 Java 会产生几十万行输出</strong>、<strong>在容器里经常直接报 <code>Operation not permitted</code></strong>。这篇讲清楚：</p>
+<ol>
+<li><code>strace</code> 到底做了什么（ptrace 语义与开销来源）；</li>
+<li>Java 进程里最值得看的几类系统调用；</li>
+<li>三个参数组合（<code>-c</code> &#x2F; <code>-y</code> &#x2F; <code>-T</code>）的实战用法；</li>
+<li>怎么把 <code>strace</code> 的结果和 <code>jstack</code> 的线程对上（tid 对齐）；</li>
+<li>什么时候该换 <code>perf trace</code> &#x2F; eBPF &#x2F; JFR，而不是硬上 <code>strace</code>。</li>
+</ol>
+<blockquote>
+<p>与既有文章的分工：<code>linux-futex-java-lock-contention-deep-dive.md</code> 讲 futex 的内核原理与锁竞争归因；<code>ebpf-java-application-observability-deep-practice.md</code> 讲 eBPF 的观测体系；<code>jfr-event-streaming-online-observability-deep-practice.md</code> 讲 JFR 的在线消费；<code>linux-perf-lock-rwsem-contention-deep-dive.md</code> 讲 perf lock。本篇讲的是<strong>最「重」的那种手工工具</strong>的语义与边界。</p>
+</blockquote>
+<hr>
+<h2 id="一、ptrace：为什么-strace-会改变程序的行为"><a href="#一、ptrace：为什么-strace-会改变程序的行为" class="headerlink" title="一、ptrace：为什么 strace 会改变程序的行为"></a>一、ptrace：为什么 strace 会改变程序的行为</h2><p><code>strace</code> 的机制是 <code>ptrace(PTRACE_ATTACH, pid)</code>，然后每一条系统调用都会经历：</p>
+<figure class="highlight plaintext"><table><tr><td class="gutter"><pre><span class="line">1</span><br><span class="line">2</span><br></pre></td><td class="code"><pre><span class="line">tracee: syscall → 陷入内核 → 通知 tracer → tracer 读取寄存器/参数 → tracee 恢复 → 系统调用真正执行</span><br><span class="line">                              ↑ 一次完整的调度往返（两次上下文切换）</span><br></pre></td></tr></table></figure>
+
+<p>因此：</p>
+<ul>
+<li><strong>每条系统调用都会被拦两次</strong>（entry&#x2F;exit），即使你只关心某几个；</li>
+<li>每次拦截都是一次调度，<strong>延迟是微秒级起步</strong>；系统调用越密集，放大越明显；</li>
+<li>对 Java 这种「大量短 syscall」（<code>futex</code>、<code>epoll_ctl</code>、<code>read</code>）的应用，<code>strace</code> 可能把 QPS 打掉一半以上，甚至让超时问题「看起来更严重」；</li>
+<li>对「本来就要等很久」的阻塞调用（<code>connect</code> 卡 3 秒、<code>read</code> 等数据），<code>strace</code> 的额外开销可以忽略——<strong>这才是它的主战场</strong>。</li>
+</ul>
+<p>现代 <code>strace</code> 提供了 <code>--seccomp-bpf</code>：把过滤下推到内核的 seccomp 层，只有匹配的系统调用才会被 ptrace 拦截，能显著降低开销。但<strong>它不是免费的</strong>，也仍不适合长时间挂生产。</p>
+<h3 id="1-权限与容器"><a href="#1-权限与容器" class="headerlink" title="1. 权限与容器"></a>1. 权限与容器</h3><ul>
+<li>同用户 attach 自己子进程通常可以；attach 任意进程需要 <code>CAP_SYS_PTRACE</code> 或 <code>ptrace_scope</code> 放宽：</li>
+</ul>
+<figure class="highlight bash"><table><tr><td class="gutter"><pre><span class="line">1</span><br><span class="line">2</span><br></pre></td><td class="code"><pre><span class="line"><span class="built_in">cat</span> /proc/sys/kernel/yama/ptrace_scope</span><br><span class="line"><span class="comment"># 0: 无限制；1: 仅允许父子/同 uid + CAP_SYS_PTRACE；2: 仅 CAP_SYS_PTRACE；3: 完全禁止</span></span><br></pre></td></tr></table></figure>
+
+<ul>
+<li>Docker：需要 <code>--cap-add=SYS_PTRACE</code>（较新的 default seccomp 已允许 ptrace，但 capability 仍要加）；</li>
+<li>Kubernetes：</li>
+</ul>
+<figure class="highlight yaml"><table><tr><td class="gutter"><pre><span class="line">1</span><br><span class="line">2</span><br><span class="line">3</span><br><span class="line">4</span><br></pre></td><td class="code"><pre><span class="line"><span class="attr">securityContext:</span></span><br><span class="line">  <span class="attr">capabilities:</span></span><br><span class="line">    <span class="attr">add:</span> [<span class="string">&quot;SYS_PTRACE&quot;</span>]</span><br><span class="line"><span class="comment"># 如果要看同一 Pod 里其他容器的进程，还需要 shareProcessNamespace: true</span></span><br></pre></td></tr></table></figure>
+
+<ul>
+<li><strong><code>ptrace_scope=1</code> + 非 root 的典型报错</strong>：</li>
+</ul>
+<figure class="highlight plaintext"><table><tr><td class="gutter"><pre><span class="line">1</span><br></pre></td><td class="code"><pre><span class="line">strace: attach: ptrace(PTRACE_SEIZE, 12345): Operation not permitted</span><br></pre></td></tr></table></figure>
+
+<ul>
+<li>另一个常见报错是 <code>strace: Process 12345 not found</code>，多数是 PID 命名空间&#x2F;进程已退出，不是权限问题。</li>
+</ul>
+<h3 id="2-线程在-D-状态时，strace-会卡住"><a href="#2-线程在-D-状态时，strace-会卡住" class="headerlink" title="2. 线程在 D 状态时，strace 会卡住"></a>2. 线程在 D 状态时，strace 会卡住</h3><p>进程处于 <code>D</code>（uninterruptible sleep，通常是块设备 IO 或某些内核锁）时，<strong>不能响应 ptrace stop</strong>。你会看到 <code>strace</code> 挂住不动，但这并不代表它坏了。这时该看的是：</p>
+<figure class="highlight bash"><table><tr><td class="gutter"><pre><span class="line">1</span><br><span class="line">2</span><br></pre></td><td class="code"><pre><span class="line"><span class="built_in">cat</span> /proc/&lt;pid&gt;/task/&lt;tid&gt;/wchan      <span class="comment"># 内核里卡在哪个函数</span></span><br><span class="line"><span class="built_in">cat</span> /proc/&lt;pid&gt;/task/&lt;tid&gt;/stack      <span class="comment"># 内核栈（root）</span></span><br></pre></td></tr></table></figure>
+
+<p>以及 <code>iostat</code>、<code>/proc/fs/...</code>、块层指标。<code>strace</code> 对 D 状态无能为力。</p>
+<hr>
+<h2 id="二、Java-进程里，哪些系统调用值得看"><a href="#二、Java-进程里，哪些系统调用值得看" class="headerlink" title="二、Java 进程里，哪些系统调用值得看"></a>二、Java 进程里，哪些系统调用值得看</h2><table>
+<thead>
+<tr>
+<th>场景</th>
+<th>典型 syscall</th>
+<th>说明</th>
+</tr>
+</thead>
+<tbody><tr>
+<td>线程在等锁 &#x2F; 等 <code>park</code></td>
+<td><code>futex(FUTEX_WAIT_PRIVATE, ...)</code></td>
+<td>数量巨大是常态；<strong>不能只看 <code>futex</code> 就下结论</strong></td>
+</tr>
+<tr>
+<td>空闲事件循环</td>
+<td><code>epoll_wait(..., -1)</code></td>
+<td>正常空闲；如果一直 <code>epoll_wait</code> 但业务没响应，看是不是没人往队列里放事件</td>
+</tr>
+<tr>
+<td>网络读</td>
+<td><code>read(..., 8192)</code> &#x2F; <code>recvfrom</code></td>
+<td>读到 0 &#x3D; 对端关闭；<code>EAGAIN</code> &#x3D; 非阻塞没数据</td>
+</tr>
+<tr>
+<td>网络写</td>
+<td><code>writev</code> &#x2F; <code>write</code></td>
+<td>日志打满 pipe、下游不读时，这里会阻塞</td>
+</tr>
+<tr>
+<td>建立连接</td>
+<td><code>connect(..., -1 EINPROGRESS)</code></td>
+<td>非阻塞 connect；之后由 <code>epoll_wait</code> 等可写</td>
+</tr>
+<tr>
+<td>DNS</td>
+<td><code>sendto(..., 53)</code> &#x2F; <code>connect</code> to 53</td>
+<td>解析慢&#x2F;超时的直接证据（注意 <code>sendto</code> 参数里是二进制 DNS 报文）</td>
+</tr>
+<tr>
+<td>类加载&#x2F;读配置</td>
+<td><code>openat(AT_FDCWD, &quot;...&quot;, O_RDONLY)</code></td>
+<td>大量 <code>openat</code> + <code>ENOENT</code> &#x3D; classpath 扫得太宽或资源查找失败</td>
+</tr>
+<tr>
+<td>内存&#x2F;代码缓存</td>
+<td><code>mmap</code>、<code>mprotect</code></td>
+<td>JIT 申请 code cache；<strong>短时间大量 <code>mprotect</code> 说明 JIT 在频繁生成代码</strong></td>
+</tr>
+<tr>
+<td>线程创建</td>
+<td><code>clone3</code> &#x2F; <code>clone</code></td>
+<td>新建线程；大量 clone 可能是线程泄漏&#x2F;每次请求建线程</td>
+</tr>
+<tr>
+<td>文件写</td>
+<td><code>write(fd, ..., n)</code></td>
+<td>fd 带路径时（<code>-y</code>）可看到具体文件；<code>EMFILE</code>&#x2F;<code>ENOSPC</code> 在这里暴露</td>
+</tr>
+</tbody></table>
+<p><strong>一个反直觉的点</strong>：<code>futex</code> 次数多不代表锁竞争严重。线程池里线程 <code>park</code>&#x2F;<code>unpark</code> 一次就是一对 <code>FUTEX_WAIT</code>&#x2F;<code>FUTEX_WAKE</code>，这是正常的调度行为。判断锁竞争要看 <strong><code>FUTEX_WAIT</code> 的等待时长分布</strong>（<code>-T</code>）和 Java 侧 <code>jstack</code>&#x2F;JFR <code>JavaMonitorEnter</code>，而不是次数。</p>
+<hr>
+<h2 id="三、三个必备组合"><a href="#三、三个必备组合" class="headerlink" title="三、三个必备组合"></a>三、三个必备组合</h2><h3 id="1-c：先看总量，再看单条"><a href="#1-c：先看总量，再看单条" class="headerlink" title="1. -c：先看总量，再看单条"></a>1. <code>-c</code>：先看总量，再看单条</h3><figure class="highlight bash"><table><tr><td class="gutter"><pre><span class="line">1</span><br><span class="line">2</span><br></pre></td><td class="code"><pre><span class="line"><span class="built_in">timeout</span> 20 strace -f -c -p 12345 -o /tmp/strace.sum</span><br><span class="line"><span class="built_in">cat</span> /tmp/strace.sum</span><br></pre></td></tr></table></figure>
+
+<p>输出形如：</p>
+<figure class="highlight plaintext"><table><tr><td class="gutter"><pre><span class="line">1</span><br><span class="line">2</span><br><span class="line">3</span><br><span class="line">4</span><br><span class="line">5</span><br><span class="line">6</span><br><span class="line">7</span><br></pre></td><td class="code"><pre><span class="line">% time     seconds  usecs/call     calls    errors syscall</span><br><span class="line">------ ----------- ----------- --------- --------- ----------------</span><br><span class="line"> 45.23    3.234512         210     15392           futex</span><br><span class="line"> 22.10    1.580120          98     16123           epoll_wait</span><br><span class="line"> 12.86    0.919330         512      1796           read</span><br><span class="line">  8.10    0.579120        1043       555           write</span><br><span class="line">  4.02    0.287120         512       561           openat</span><br></pre></td></tr></table></figure>
+
+<p>注意三件事：</p>
+<ul>
+<li><strong><code>% time</code> 是「花在 syscall 上的时间占比」</strong>，不是 CPU 占比；一个 3 秒的 <code>connect</code> 会独占一行；</li>
+<li><strong><code>errors</code> 列</strong>是关键：大量 <code>ENOENT</code>（<code>openat</code>）、<code>EAGAIN</code>（<code>read</code>）、<code>ETIMEDOUT</code>（<code>connect</code>）各有含义；</li>
+<li>先用 <code>-c</code> 定位「哪一类调用值得细看」，再换 <code>-e trace=</code> 精确抓——<strong>不要一开始就 <code>-f</code> 全量输出</strong>。</li>
+</ul>
+<h3 id="2-y：让-fd-说出它是谁"><a href="#2-y：让-fd-说出它是谁" class="headerlink" title="2. -y：让 fd 说出它是谁"></a>2. <code>-y</code>：让 fd 说出它是谁</h3><figure class="highlight bash"><table><tr><td class="gutter"><pre><span class="line">1</span><br></pre></td><td class="code"><pre><span class="line">strace -f -yy -e trace=openat,<span class="built_in">read</span>,write,close -p 12345</span><br></pre></td></tr></table></figure>
+
+<p><code>-y</code> 会把文件描述符替换成 <code>fd&lt;路径&gt;</code>，<code>-yy</code> 对 socket 还会打出协议与对端（下面就是 <code>-yy</code> 的效果）：</p>
+<figure class="highlight plaintext"><table><tr><td class="gutter"><pre><span class="line">1</span><br><span class="line">2</span><br><span class="line">3</span><br></pre></td><td class="code"><pre><span class="line">write(1&lt;/var/log/app/application.log&gt;, &quot;2026-12-28 ...&quot;, 118) = 118</span><br><span class="line">read(85&lt;TCP:[10.0.3.12:6379]&gt;, ..., 8192)  = 0</span><br><span class="line">openat(AT_FDCWD, &quot;/app/conf/application.yml&quot;, O_RDONLY) = 42&lt;/app/conf/application.yml&gt;</span><br></pre></td></tr></table></figure>
+
+<p>这一步的价值极大：</p>
+<ul>
+<li>fd 泄漏（<code>EMFILE</code>）时，能看到<strong>到底是哪个文件&#x2F;连接没关</strong>；</li>
+<li>写日志阻塞时，能看到是 <strong>stdout（容器日志管道）</strong> 还是某个文件；</li>
+<li>Redis&#x2F;MySQL 连接超时，能看到具体对端 <code>ip:port</code>。</li>
+</ul>
+<p>注意：<code>-y</code> 对匿名 socket 通常只能给出 <code>socket:[inode]</code>，要看到 <code>TCP:[ip:port]</code> 必须用 <code>-yy</code>。</p>
+<h3 id="3-T-tt：时间线"><a href="#3-T-tt：时间线" class="headerlink" title="3. -T &#x2F; -tt：时间线"></a>3. <code>-T</code> &#x2F; <code>-tt</code>：时间线</h3><figure class="highlight bash"><table><tr><td class="gutter"><pre><span class="line">1</span><br></pre></td><td class="code"><pre><span class="line">strace -f -tt -T -e trace=connect -p 12345</span><br></pre></td></tr></table></figure>
+
+<figure class="highlight plaintext"><table><tr><td class="gutter"><pre><span class="line">1</span><br><span class="line">2</span><br></pre></td><td class="code"><pre><span class="line">08:12:31.102345 connect(91&lt;TCP:[10.0.3.12:3306]&gt;, &#123;sa_family=AF_INET, ...&#125;, 16) = -1 EINPROGRESS (Operation now in progress) &lt;0.000021&gt;</span><br><span class="line">08:12:34.109872 connect(95&lt;TCP:[10.0.3.12:3306]&gt;, &#123;sa_family=AF_INET, ...&#125;, 16) = -1 ETIMEDOUT (Connection timed out) &lt;3.007512&gt;</span><br></pre></td></tr></table></figure>
+
+<p><code>&lt;3.007512&gt;</code> 就是这次系统调用的耗时。<strong>看到 <code>ETIMEDOUT</code> 且耗时正好是 3 秒&#x2F;10 秒&#x2F;60 秒这种整数</strong>，基本可以确定是某一层的连接超时，而不是业务逻辑慢。</p>
+<p><strong>注意</strong>：<code>-T</code> 测的是「系统调用在内核里的时间」，不包含线程在 Java 队列里排队的时间。<code>-tt</code> 加时间戳是为了和日志、GC 日志、jstack 时间对齐。</p>
+<hr>
+<h2 id="四、把-strace-和-jstack-对上：tid-是唯一的桥"><a href="#四、把-strace-和-jstack-对上：tid-是唯一的桥" class="headerlink" title="四、把 strace 和 jstack 对上：tid 是唯一的桥"></a>四、把 strace 和 jstack 对上：tid 是唯一的桥</h2><p>Java 线程在 Linux 上是一个 task，<code>jstack</code> 里每个线程有一段：</p>
+<figure class="highlight plaintext"><table><tr><td class="gutter"><pre><span class="line">1</span><br><span class="line">2</span><br><span class="line">3</span><br></pre></td><td class="code"><pre><span class="line">&quot;http-nio-8080-exec-12&quot; #87 daemon prio=5 os_prio=0 tid=0x00007f3c1c0f8000 nid=0x1a2f waiting on condition [0x00007f3be4fdd000]</span><br><span class="line">   java.lang.Thread.State: WAITING (parking)</span><br><span class="line">        at jdk.internal.misc.Unsafe.park(Native Method)</span><br></pre></td></tr></table></figure>
+
+<p>这里的 <code>nid=0x1a2f</code> 就是 <strong>Linux tid（十六进制）</strong>。<code>ps -T</code>：</p>
+<figure class="highlight bash"><table><tr><td class="gutter"><pre><span class="line">1</span><br></pre></td><td class="code"><pre><span class="line">ps -T -p 12345 -o tid,spid,<span class="built_in">stat</span>,pcpu,<span class="built_in">comm</span> | <span class="built_in">head</span></span><br></pre></td></tr></table></figure>
+
+<p><code>strace -f</code> 的输出里每条 syscall 前面是 <code>[pid 12345]</code> 或 <code>[pid 66959]</code>，这个 pid 正是 tid。</p>
+<p><strong>排查套路</strong>（一个真实场景）：</p>
+<ol>
+<li>业务报「下单接口偶发 3 秒超时」；</li>
+<li><code>jstack</code> 发现 20 个 <code>http-nio-8080-exec-*</code> 都卡在 <code>SocketInputStream.socketRead0</code>（等 DB 响应）→ 以为是 DB 慢；</li>
+<li><code>strace -f -e trace=network -T</code> 抓到 3.007 秒的 <code>connect(...ETIMEDOUT)</code> → <strong>不是 DB 慢，是连不上&#x2F;建连超时</strong>；</li>
+<li><code>-y</code> 看到对端是 <code>10.0.3.12:3306</code>，<code>-c</code> 看到 <code>connect</code> 有几百次 <code>ETIMEDOUT</code>；</li>
+<li>继续查：连接池 <code>maxLifetime</code> 配置比 LB&#x2F;cron 的 5 分钟空闲超时更长 → 长连接被中间设备静默丢弃，应用拿到「半死连接」后 <code>read</code> 才超时；</li>
+<li>修：<code>maxLifetime</code> &lt; 空闲超时，开 <code>validationQuery</code> &#x2F; <code>testWhileIdle</code>。</li>
+</ol>
+<p>如果只停在 <code>jstack</code>，你会得到「DB 慢」的错误结论。</p>
+<hr>
+<h2 id="五、Java-侧封装：strace-汇总-解析"><a href="#五、Java-侧封装：strace-汇总-解析" class="headerlink" title="五、Java 侧封装：strace 汇总 + 解析"></a>五、Java 侧封装：strace 汇总 + 解析</h2><p>生产中不要手工敲几百次。可以先做一个「按需采样」的小工具：拿到 <code>strace -c</code> 的输出，解析成结构化指标，落到日志&#x2F;监控。</p>
+<figure class="highlight java"><table><tr><td class="gutter"><pre><span class="line">1</span><br><span class="line">2</span><br><span class="line">3</span><br><span class="line">4</span><br><span class="line">5</span><br><span class="line">6</span><br><span class="line">7</span><br><span class="line">8</span><br><span class="line">9</span><br><span class="line">10</span><br><span class="line">11</span><br><span class="line">12</span><br><span class="line">13</span><br><span class="line">14</span><br><span class="line">15</span><br><span class="line">16</span><br><span class="line">17</span><br><span class="line">18</span><br><span class="line">19</span><br><span class="line">20</span><br><span class="line">21</span><br><span class="line">22</span><br><span class="line">23</span><br><span class="line">24</span><br><span class="line">25</span><br><span class="line">26</span><br><span class="line">27</span><br><span class="line">28</span><br><span class="line">29</span><br><span class="line">30</span><br><span class="line">31</span><br><span class="line">32</span><br><span class="line">33</span><br><span class="line">34</span><br><span class="line">35</span><br><span class="line">36</span><br><span class="line">37</span><br><span class="line">38</span><br><span class="line">39</span><br><span class="line">40</span><br><span class="line">41</span><br><span class="line">42</span><br><span class="line">43</span><br><span class="line">44</span><br><span class="line">45</span><br><span class="line">46</span><br><span class="line">47</span><br><span class="line">48</span><br><span class="line">49</span><br><span class="line">50</span><br></pre></td><td class="code"><pre><span class="line"><span class="keyword">import</span> java.io.*;</span><br><span class="line"><span class="keyword">import</span> java.nio.charset.StandardCharsets;</span><br><span class="line"><span class="keyword">import</span> java.nio.file.Files;</span><br><span class="line"><span class="keyword">import</span> java.nio.file.Path;</span><br><span class="line"><span class="keyword">import</span> java.time.Duration;</span><br><span class="line"><span class="keyword">import</span> java.util.*;</span><br><span class="line"><span class="keyword">import</span> java.util.regex.*;</span><br><span class="line"></span><br><span class="line"><span class="keyword">public</span> <span class="keyword">final</span> <span class="keyword">class</span> <span class="title class_">SyscallDigestReader</span> &#123;</span><br><span class="line"></span><br><span class="line">    <span class="keyword">private</span> <span class="keyword">static</span> <span class="keyword">final</span> <span class="type">Pattern</span> <span class="variable">ROW</span> <span class="operator">=</span> Pattern.compile(</span><br><span class="line">            <span class="string">&quot;\\s*([\\d.]+)\\s+([\\d.]+)\\s+(\\d+)\\s+(\\d+)\\s+(\\d+)\\s*(\\d*)\\s+([a-zA-Z0-9_]+)\\s*$&quot;</span>);</span><br><span class="line"></span><br><span class="line">    <span class="keyword">public</span> <span class="keyword">record</span> <span class="title class_">Row</span><span class="params">(<span class="type">double</span> pct, <span class="type">double</span> seconds, <span class="type">long</span> usecsPerCall, <span class="type">long</span> calls,</span></span><br><span class="line"><span class="params">                      <span class="type">long</span> errors, String syscall)</span> &#123;&#125;</span><br><span class="line"></span><br><span class="line">    <span class="keyword">public</span> <span class="keyword">static</span> List&lt;Row&gt; <span class="title function_">parse</span><span class="params">(Path file)</span> <span class="keyword">throws</span> IOException &#123;</span><br><span class="line">        List&lt;Row&gt; rows = <span class="keyword">new</span> <span class="title class_">ArrayList</span>&lt;&gt;();</span><br><span class="line">        <span class="keyword">for</span> (String line : Files.readAllLines(file, StandardCharsets.UTF_8)) &#123;</span><br><span class="line">            <span class="type">Matcher</span> <span class="variable">m</span> <span class="operator">=</span> ROW.matcher(line);</span><br><span class="line">            <span class="keyword">if</span> (m.matches()) &#123;</span><br><span class="line">                rows.add(<span class="keyword">new</span> <span class="title class_">Row</span>(</span><br><span class="line">                        Double.parseDouble(m.group(<span class="number">1</span>)),</span><br><span class="line">                        Double.parseDouble(m.group(<span class="number">2</span>)),</span><br><span class="line">                        Long.parseLong(m.group(<span class="number">3</span>)),</span><br><span class="line">                        Long.parseLong(m.group(<span class="number">4</span>)),</span><br><span class="line">                        m.group(<span class="number">5</span>).isEmpty() ? <span class="number">0L</span> : Long.parseLong(m.group(<span class="number">5</span>)),</span><br><span class="line">                        m.group(<span class="number">7</span>)));</span><br><span class="line">            &#125;</span><br><span class="line">        &#125;</span><br><span class="line">        rows.sort(Comparator.comparingLong(Row::calls).reversed());</span><br><span class="line">        <span class="keyword">return</span> rows;</span><br><span class="line">    &#125;</span><br><span class="line"></span><br><span class="line">    <span class="comment">/** 只报告「可疑」的行：错误率高 或 单次耗时异常（&gt;50ms） */</span></span><br><span class="line">    <span class="keyword">public</span> <span class="keyword">static</span> List&lt;String&gt; <span class="title function_">suspicious</span><span class="params">(List&lt;Row&gt; rows)</span> &#123;</span><br><span class="line">        List&lt;String&gt; out = <span class="keyword">new</span> <span class="title class_">ArrayList</span>&lt;&gt;();</span><br><span class="line">        <span class="keyword">for</span> (Row r : rows) &#123;</span><br><span class="line">            <span class="keyword">if</span> (r.calls() == <span class="number">0</span>) <span class="keyword">continue</span>;</span><br><span class="line">            <span class="type">double</span> <span class="variable">errRate</span> <span class="operator">=</span> (<span class="type">double</span>) r.errors() / r.calls();</span><br><span class="line">            <span class="keyword">if</span> (r.errors() &gt; <span class="number">100</span> &amp;&amp; errRate &gt; <span class="number">0.05</span>) &#123;</span><br><span class="line">                out.add(<span class="string">&quot;%s errors=%d (%.1f%%)&quot;</span>.formatted(r.syscall(), r.errors(), errRate * <span class="number">100</span>));</span><br><span class="line">            &#125;</span><br><span class="line">            <span class="keyword">if</span> (r.usecsPerCall() &gt; <span class="number">50_000</span>) &#123;   <span class="comment">// 平均每次 &gt; 50ms</span></span><br><span class="line">                out.add(<span class="string">&quot;%s avg=%dus calls=%d&quot;</span>.formatted(r.syscall(), r.usecsPerCall(), r.calls()));</span><br><span class="line">            &#125;</span><br><span class="line">        &#125;</span><br><span class="line">        <span class="keyword">return</span> out;</span><br><span class="line">    &#125;</span><br><span class="line">&#125;</span><br></pre></td></tr></table></figure>
+
+<p>采集侧的注意点：</p>
+<ul>
+<li><strong>加超时</strong>：<code>timeout 15 strace ...</code>，否则一次忘关可能让进程慢一小时；</li>
+<li><strong>落在独立目录</strong>：<code>/tmp/strace-&lt;pid&gt;-&lt;timestamp&gt;.sum</code>，避免塞爆容器日志；</li>
+<li><strong>先 <code>-c</code>，不要默认全量 <code>-f</code></strong>：Java 线程多，全量输出一分钟就是几百 MB（<strong>用 <code>-ff -o</code> 会按 tid 拆成几百个文件</strong>，更容易打满 <code>/tmp</code>）；</li>
+<li><strong>采样前后记录 QPS&#x2F;P99</strong>：如果 QPS 明显下降，说明这次的观测本身影响了业务，结论要打折扣。</li>
+</ul>
+<hr>
+<h2 id="六、什么时候不该用-strace"><a href="#六、什么时候不该用-strace" class="headerlink" title="六、什么时候不该用 strace"></a>六、什么时候不该用 strace</h2><table>
+<thead>
+<tr>
+<th>目标</th>
+<th>更合适的工具</th>
+<th>原因</th>
+</tr>
+</thead>
+<tbody><tr>
+<td>长期观测系统调用分布</td>
+<td>eBPF（<code>bpftrace</code> &#x2F; <code>bcc</code> 的 <code>syscount</code>）</td>
+<td>内核态聚合，开销远小于 ptrace</td>
+</tr>
+<tr>
+<td>Java 方法级热点</td>
+<td>async-profiler &#x2F; JFR</td>
+<td>能看到 Java 栈，<code>strace</code> 只有 native 栈</td>
+</tr>
+<tr>
+<td>网络延迟、重传、队列</td>
+<td><code>ss -ti</code>、<code>nstat</code>、<code>/proc/net/snmp</code>、eBPF</td>
+<td><code>strace</code> 只看到 <code>read/write</code> 的阻塞时间</td>
+</tr>
+<tr>
+<td>锁竞争（JVM 内）</td>
+<td>JFR <code>JavaMonitorEnter</code> &#x2F; <code>jstack</code> &#x2F; <code>jcmd Thread.print</code></td>
+<td><code>futex</code> 地址无法映射到 Java 对象</td>
+</tr>
+<tr>
+<td>文件系统延迟</td>
+<td><code>biolatency</code>、<code>iostat -x</code>、<code>/proc/diskstats</code></td>
+<td><code>strace</code> 的 <code>-T</code> 是 syscall 时间，不代表介质延迟</td>
+</tr>
+<tr>
+<td>生产环境不能停的进程</td>
+<td><code>perf trace</code>（更低开销，可采样）或 eBPF</td>
+<td>ptrace 会 stop 整个 task，且每条 syscall 两次切换</td>
+</tr>
+</tbody></table>
+<p><strong>一个常见误判</strong>：<code>strace -c</code> 显示 <code>write</code> 花了 3 秒，就认为「磁盘慢」。实际可能是：</p>
+<ul>
+<li><code>write</code> 到 socket，对端不读，发送缓冲区满（内核等对端窗口）；</li>
+<li><code>write</code> 到 stdout 管道，容器日志驱动消费慢（K8s 下很常见）；</li>
+<li>文件写走了 page cache 但 dirty page 触发了 balance_dirty_pages 的限流。</li>
+</ul>
+<p>这时 <code>-y</code> 看清 fd 是<strong>第一步</strong>，<code>iostat</code>&#x2F;<code>ss</code>&#x2F;<code>nstat</code> 才是<strong>第二步</strong>。</p>
+<hr>
+<h2 id="七、几个真实排障片段"><a href="#七、几个真实排障片段" class="headerlink" title="七、几个真实排障片段"></a>七、几个真实排障片段</h2><h3 id="片段-1：EMFILE-到底是谁没关"><a href="#片段-1：EMFILE-到底是谁没关" class="headerlink" title="片段 1：EMFILE 到底是谁没关"></a>片段 1：<code>EMFILE</code> 到底是谁没关</h3><figure class="highlight bash"><table><tr><td class="gutter"><pre><span class="line">1</span><br><span class="line">2</span><br><span class="line">3</span><br><span class="line">4</span><br></pre></td><td class="code"><pre><span class="line">strace -f -y -e trace=openat,close -p 12345 2&gt;&amp;1 | <span class="built_in">tail</span> -50</span><br><span class="line"><span class="comment"># 也可以直接看进程当前 fd：</span></span><br><span class="line"><span class="built_in">ls</span> -l /proc/12345/fd | <span class="built_in">wc</span> -l</span><br><span class="line"><span class="built_in">ls</span> -l /proc/12345/fd | awk <span class="string">&#x27;&#123;print $NF&#125;&#x27;</span> | <span class="built_in">sort</span> | <span class="built_in">uniq</span> -c | <span class="built_in">sort</span> -rn | <span class="built_in">head</span></span><br></pre></td></tr></table></figure>
+
+<p><code>strace</code> 的价值在于<strong>看到「打开」和「关闭」的配对</strong>：大量 <code>openat(&quot;/tmp/xxx&quot;, ...) = 42</code> 却找不到对应 <code>close(42)</code>，基本可以确认泄漏点。注意 <code>-y</code> 的路径解析本身有开销。</p>
+<h3 id="片段-2：日志写不进去了"><a href="#片段-2：日志写不进去了" class="headerlink" title="片段 2：日志写不进去了"></a>片段 2：日志写不进去了</h3><figure class="highlight plaintext"><table><tr><td class="gutter"><pre><span class="line">1</span><br></pre></td><td class="code"><pre><span class="line">write(1&lt;/var/log/app/out.log&gt;, &quot;...&quot;, 4096) = -1 ENOSPC (No space left on device)</span><br></pre></td></tr></table></figure>
+
+<p><code>-y</code> 一眼定位到是日志文件所在分区满了，而不是业务逻辑抛异常。配合 <code>lsof +L1</code> 还能看到「已删除但仍被占用的文件」——这是磁盘满最常见的隐藏原因。</p>
+<h3 id="片段-3：应用启动慢"><a href="#片段-3：应用启动慢" class="headerlink" title="片段 3：应用启动慢"></a>片段 3：应用启动慢</h3><figure class="highlight bash"><table><tr><td class="gutter"><pre><span class="line">1</span><br></pre></td><td class="code"><pre><span class="line">strace -f -c -tt -o /tmp/start.sum -e trace=openat,mmap,mprotect,clone3 java -jar app.jar</span><br></pre></td></tr></table></figure>
+
+<ul>
+<li><code>openat</code> 大量 <code>ENOENT</code>：classpath 扫描宽（<code>@ComponentScan(&quot;com.xxx&quot;)</code> 太大）或依赖冲突；</li>
+<li><code>mprotect</code>&#x2F;<code>mmap</code> 集中在前 10 秒：JIT 编译 + 类加载，属正常；</li>
+<li><code>clone3</code> 数量异常：线程池初始化过多线程（<code>Executors.newCachedThreadPool</code> 激进扩容）。</li>
+</ul>
+<p>启动慢要看「时间线」，不是只看 <code>-c</code> 的百分比。<code>-tt</code> 加时间戳才能知道「卡在哪一秒」。</p>
+<hr>
+<h2 id="八、面试-复盘追问"><a href="#八、面试-复盘追问" class="headerlink" title="八、面试&#x2F;复盘追问"></a>八、面试&#x2F;复盘追问</h2><p><strong>Q1：strace 为什么比 jstack「重」？</strong><br>因为每条 syscall 都要通过 ptrace 让 tracer 介入两次（entry&#x2F;exit），伴随两次上下文切换与调度；系统调用密集时开销可达数倍到数十倍。<code>jstack</code> 只是让目标进程在 safepoint 停一下并输出线程栈，不逐条拦截。</p>
+<p><strong>Q2：<code>strace -c</code> 里 <code>futex</code> 占比很高，说明锁竞争严重吗？</strong><br>不能。<code>futex</code> 同时也承担线程 <code>park/unpark</code>（线程池空闲、<code>wait/notify</code>、<code>LockSupport</code>），大量等待&#x2F;唤醒是正常的线程调度行为。要看「等待时长」和 Java 侧监控；真正锁竞争的证据是 JFR <code>JavaMonitorEnter</code> 的阻塞时间、<code>jstack</code> 里 <code>BLOCKED</code> 状态的线程，或者 <code>perf lock</code>。</p>
+<p><strong>Q3：容器里 strace 报 <code>Operation not permitted</code> 怎么办？</strong><br>三处检查：<code>kernel.yama.ptrace_scope</code>；容器是否有 <code>CAP_SYS_PTRACE</code>；是否跨 PID namespace（看别的容器需要 <code>shareProcessNamespace</code>）。K8s 里加 capability 与 <code>securityContext</code>；生产建议用临时 pod&#x2F;nodes 上的副本，别在主力 Pod 上动。</p>
+<p><strong>Q4：为什么 <code>strace</code> 抓不到 Java 方法栈？<code>-k</code> 能给出什么？</strong><br><code>strace</code> 是内核视角，Java 方法被 JIT 编译成机器码，没有可用的 libunwind 元数据，<code>-k</code> 只能给出 native 帧（libjvm 的 <code>JavaCalls</code>、<code>Interpreter</code>、<code>dlsym</code> 等），JIT 帧通常显示为未知地址。要做 Java 栈：async-profiler（<code>-e wall</code>&#x2F;<code>-e cpu</code>，<code>--cstack</code>）或 JFR；要 perf 里看 Java 帧，用 <code>-XX:+PreserveFramePointer</code> + <code>perf-map-agent</code> 生成 <code>/tmp/perf-&lt;pid&gt;.map</code>。</p>
+<p><strong>Q5：<code>-T</code> 的耗时能当「接口延迟」用吗？</strong><br>不能。它只覆盖「一次系统调用在内核里的时间」，不包含排队、序列化、GC、锁等 JVM 内时间。尤其对非阻塞 IO，<code>read</code> 返回 <code>EAGAIN</code> 只要几微秒，真正的等待发生在 <code>epoll_wait</code> 里，而 <code>epoll_wait</code> 又可能同时等几十个连接。</p>
+<hr>
+<h2 id="结语"><a href="#结语" class="headerlink" title="结语"></a>结语</h2><p><code>strace</code> 的定位很清楚：<strong>当「JVM 里的证据链断了，而问题表现为『线程不动了、连接不断了、文件不写了』时，它是把内核那一半真相取回来的最直接工具</strong>。用它的正确姿势是：</p>
+<ol>
+<li><code>-c</code> 先看整体分布，锁定可疑 syscall；</li>
+<li><code>-y</code> 把 fd 变成路径，定位「是谁」；</li>
+<li><code>-T</code> + <code>-tt</code> 看「多久、什么时候」；</li>
+<li><code>-e trace=</code> 精确过滤 + <code>timeout</code> 限时，采样后立刻关；</li>
+<li>需要 Java 栈&#x2F;长期观测时，换 JFR、async-profiler、eBPF。</li>
+</ol>
+<p>最后记住一句：<strong>strace 给出的是「内核里发生了什么」，不是「业务为什么慢」</strong>。把 <code>strace</code> 的输出和 <code>jstack</code>&#x2F;JFR&#x2F;<code>iostat</code>&#x2F;<code>ss</code> 的指标拼起来，才算完成一次归因。</p>
+</article><div class="post-copyright"><div class="post-copyright__author"><span class="post-copyright-meta"><i class="fas fa-circle-user fa-fw"></i>文章作者: </span><span class="post-copyright-info"><a href="https://jiweidong.github.io">东哥</a></span></div><div class="post-copyright__type"><span class="post-copyright-meta"><i class="fas fa-square-arrow-up-right fa-fw"></i>文章链接: </span><span class="post-copyright-info"><a href="https://jiweidong.github.io/2026/12/28/strace-java-syscall-troubleshooting-deep-practice/">https://jiweidong.github.io/2026/12/28/strace-java-syscall-troubleshooting-deep-practice/</a></span></div><div class="post-copyright__notice"><span class="post-copyright-meta"><i class="fas fa-circle-exclamation fa-fw"></i>版权声明: </span><span class="post-copyright-info">本博客所有文章除特别声明外，均采用 <a href="https://creativecommons.org/licenses/by-nc-sa/4.0/" target="_blank">CC BY-NC-SA 4.0</a> 许可协议。转载请注明来源 <a href="https://jiweidong.github.io" target="_blank">东哥的技术博客</a>！</span></div></div><div class="tag_share"><div class="post-meta__tag-list"><a class="post-meta__tags" href="/tags/Java/">Java</a><a class="post-meta__tags" href="/tags/%E6%80%A7%E8%83%BD%E8%B0%83%E4%BC%98/">性能调优</a><a class="post-meta__tags" href="/tags/Linux/">Linux</a><a class="post-meta__tags" href="/tags/%E6%8E%92%E9%9A%9C/">排障</a><a class="post-meta__tags" href="/tags/strace/">strace</a><a class="post-meta__tags" href="/tags/ptrace/">ptrace</a><a class="post-meta__tags" href="/tags/%E7%B3%BB%E7%BB%9F%E8%B0%83%E7%94%A8/">系统调用</a></div><div class="post-share"><div class="social-share" data-image="/img/butterfly-icon.png" data-sites="facebook,x,wechat,weibo,qq"></div><link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/butterfly-extsrc@1.1.6/sharejs/dist/css/share.min.css" media="print" onload="this.media='all'"><script src="https://cdn.jsdelivr.net/npm/butterfly-extsrc@1.1.6/sharejs/dist/js/social-share.min.js" defer></script></div></div><nav class="pagination-post" id="pagination"><a class="pagination-related full-width" href="/2026/12/28/spring-scoped-proxy-custom-scope-aop-boundary-deep-dive/" title="【Spring 源码】@Scope、scoped-proxy 与自定义作用域深度解析：代理模式、AOP 叠加边界与「request scope 在异步线程失效」的根因"><div class="cover" style="background: var(--default-bg-color)"></div><div class="info text-right"><div class="info-1"><div class="info-item-1">下一篇</div><div class="info-item-2">【Spring 源码】@Scope、scoped-proxy 与自定义作用域深度解析：代理模式、AOP 叠加边界与「request scope 在异步线程失效」的根因</div></div><div class="info-2"><div class="info-item-1">【Spring 源码】@Scope、scoped-proxy 与自定义作用域深度解析前言@Scope(&quot;request&quot;) 写在 @Component 上是很多人学 Spring 时背过的句子，但一放到真实项目里，问题就来了：  注入 request 作用域的 Bean 到单例 Service 里，为什么不报错，反而每次都能拿到当前请求的数据？ 为什么在 @Async 方法里、在定时任务里、在 Kafka 消费线程里访问它，就抛 Scope &#39;request&#39; is not active for the current thread？ proxyMode = TARGET_CLASS 与 INTERFACES 到底差什么？为什么把 Bean 标成 final 就炸？ 这个「作用域代理」和我自己写的 @Transactional AOP 代理，是两层还是一层？谁先谁后？ 我想实现「按租户隔离」「按批次隔离」的作用域，Scope 接口那几个方法各自什么时候被调用？  这些问题的答案都在 ScopedProxyFactoryBean、Abstract...</div></div></div></a></nav><div class="relatedPosts"><div class="headline"><i class="fas fa-thumbs-up fa-fw"></i><span>相关推荐</span></div><div class="relatedPosts-list"><a class="pagination-related" href="/2026/12/18/linux-futex-java-lock-contention-deep-dive/" title="【Linux 底层】futex 深度解析：从用户态原子操作到 Java 锁竞争的归因链路"><div class="cover" style="background: var(--default-bg-color)"></div><div class="info text-center"><div class="info-1"><div class="info-item-1"><i class="far fa-calendar-alt fa-fw"></i> 2026-12-18</div><div class="info-item-2">【Linux 底层】futex 深度解析：从用户态原子操作到 Java 锁竞争的归因链路</div></div><div class="info-2"><div class="info-item-1">【Linux 底层】futex 深度解析前言线上一个 Java 服务 CPU 不高、QPS 上不去，jstack 里一堆线程停在 BLOCKED (on object monitor) 或 WAITING (parking)。你把栈打出来，只能看到 Object.wait、ReentrantLock.lock、LockSupport.park——再往下就是 JVM 的 native 代码，Java 层的信息到这里断了。 想知道线程在操作系统层面到底在等什么，就必须看 futex。 很多人对它的认知只停留在「strace 里能看到 FUTEX_WAIT_PRIVATE」。但面试或排障时，真正有用的是这条链： 12345synchronized / ReentrantLock  → HotSpot ObjectMonitor / ParkEvent    → pthread mutex + condvar      → futex syscall        → 内核 futex hash bucket 等待队列  这篇文章把这条链讲清楚：futex 的设计、状态机、glibc 怎...</div></div></div></a><a class="pagination-related" href="/2026/11/13/cgroup-v2-io-throttling-java-deep-dive/" title="【性能调优】cgroup v2 IO 控制深度解析：io.max、io.latency 与 Java 应用的磁盘争抢治理"><div class="cover" style="background: var(--default-bg-color)"></div><div class="info text-center"><div class="info-1"><div class="info-item-1"><i class="far fa-calendar-alt fa-fw"></i> 2026-11-13</div><div class="info-item-2">【性能调优】cgroup v2 IO 控制深度解析：io.max、io.latency 与 Java 应用的磁盘争抢治理</div></div><div class="info-2"><div class="info-item-1">【性能调优】cgroup v2 IO 控制深度解析：io.max、io.latency 与 Java 应用的磁盘争抢治理前言一个很典型的线上现象：某个 Java 服务部署到 K8s 之后，CPU 用了 limit 的 40%，堆内存稳定，GC 也正常，但接口 P99 从 80ms 涨到 900ms。查 iostat -x 发现磁盘 %util 接近 100%，aqu-sz 排队深度飙到几十。最后一查，同节点上另一个服务的日志疯狂刷盘，把本地盘的 IOPS 吃干净了。 CPU 有 cpu.max，内存有 memory.max，磁盘却没有天然的隔离——这是很多团队容器化踩得最深的一个坑。cgroup v1 时代的 blkio 控制器只做「权重」，v2 把 IO 控制重做成 io 控制器，提供了 io.max（硬上限）、io.latency（延迟保障）、io.weight（权重）、io.stat（用量统计）、io.pressure（压力失速）五件套，但默认一个都不生效，而且有几个反直觉的语义陷阱。 这篇文章按「原理 → 参数语义 → Java 落地 → 排查手册 → 面试追问」的顺序，...</div></div></div></a><a class="pagination-related" href="/2026/12/08/linux-cpufreq-pstate-cstate-java-latency-deep-dive/" title="【性能调优】CPU 频率与 C-state 如何制造 Java 的 P99 抖动：P-state、idle 唤醒与云上 steal"><div class="cover" style="background: var(--default-bg-color)"></div><div class="info text-center"><div class="info-1"><div class="info-item-1"><i class="far fa-calendar-alt fa-fw"></i> 2026-12-08</div><div class="info-item-2">【性能调优】CPU 频率与 C-state 如何制造 Java 的 P99 抖动：P-state、idle 唤醒与云上 steal</div></div><div class="info-2"><div class="info-item-1">【性能调优】CPU 频率与 C-state 如何制造 Java 的 P99 抖动前言有一个非常折磨人的问题类型：吞吐正常、CPU 使用率不高、GC 正常、慢 SQL 没有、依赖 RT 正常，但 P99 就是有规律地抖。 监控上看不到任何”资源不足”的迹象，于是最后往往落在两个词上：机器抖动 &#x2F; 网络抖动。 但如果你把 turbostat 打开看一眼，很可能会发现另一件事： 123CPU    Bzy_MHz   TSC_MHz   CPU%c1   CPU%c6   PkgWatt  0      800       2400      2.1     94.6      12.3  1      800       2400      3.4     92.8  核心有 90% 的时间在 C6（深度睡眠），运行频率只有 800MHz 而不是基频 2.4GHz。 这就是 P99 抖动的隐形来源：请求稀疏的那几十毫秒里，CPU 降频、进深度睡眠；下一个请求到达时，它要先把频率拉起来、把核心唤醒，这段几十微秒到几百微秒的延迟，会全额加在请求的处理时间上。对 3ms 的接口来...</div></div></div></a><a class="pagination-related" href="/2026/11/10/linux-file-descriptor-exhaustion-java-deep-dive/" title="【性能调优】文件描述符耗尽深度治理：Too many open files 的 Java 根因定位、fd 泄漏排查与容量估算"><div class="cover" style="background: var(--default-bg-color)"></div><div class="info text-center"><div class="info-1"><div class="info-item-1"><i class="far fa-calendar-alt fa-fw"></i> 2026-11-10</div><div class="info-item-2">【性能调优】文件描述符耗尽深度治理：Too many open files 的 Java 根因定位、fd 泄漏排查与容量估算</div></div><div class="info-2"><div class="info-item-1">【性能调优】文件描述符耗尽深度治理前言java.io.IOException: Too many open files 这个异常，几乎每个 Java 工程师都在某次深夜告警里见过。它的迷惑性在于：代码看起来没问题，连接池也配了上限，但 fd 就是一直涨。 更麻烦的是，它的表现形式千奇百怪：  接口偶发 500，重启就好，过几天再犯 accept 失败但 connect 正常（新连接进不来，老连接还在用） 日志突然不写了（logback 打不开新文件） 明明 lsof 只有 3000 个 fd，ulimit -n 是 65535，却还是报错  这篇把 fd 从内核数据结构讲到 Java 侧泄漏点，给一套能在 5 分钟内定位到具体泄漏源的排查方法论，最后给容量估算公式。  一、fd 到底是什么：三层配额先建立一个模型。一个进程能打开多少文件，受三层限制，任何一层撞墙都会报 EMFILE 或 ENFILE：    层级 限制项 查看方式 超出后果    进程级（soft） RLIMIT_NOFILE ulimit -Sn &#x2F; cat /proc/&lt;pid&gt;/lim...</div></div></div></a><a class="pagination-related" href="/2026/11/16/java-block-layer-blk-mq-io-scheduler-deep-dive/" title="【性能调优】Linux 块层 blk-mq 与 IO 调度器深度解析：从 mq-deadline 到 Java 落盘延迟"><div class="cover" style="background: var(--default-bg-color)"></div><div class="info text-center"><div class="info-1"><div class="info-item-1"><i class="far fa-calendar-alt fa-fw"></i> 2026-11-16</div><div class="info-item-2">【性能调优】Linux 块层 blk-mq 与 IO 调度器深度解析：从 mq-deadline 到 Java 落盘延迟</div></div><div class="info-2"><div class="info-item-1">【性能调优】Linux 块层 blk-mq 与 IO 调度器深度解析一、前言Java 应用「写日志慢」「刷盘抖动」「数据库 fsync 延迟高」，很多人第一反应是换 SSD、加 IOPS。但一块 NVMe 在 fio 里能跑 50 万 IOPS，业务侧 fsync 的 P99 却是 80ms —— 差距往往不在硬件，而在块层的排队方式。 从 FileChannel.force() 返回到数据真正落到介质，中间要穿过：page cache → 文件系统 → 块层 blk-mq → 设备队列 → 控制器缓存 → 介质。blk-mq 是 Linux 4.x 之后的重写，把「每 CPU 一个软件队列 + 多硬件队列」变成了默认模型；IO 调度器（none&#x2F;mq-deadline&#x2F;kyber&#x2F;bfq）则决定了请求怎么合并、排序、限流。 本文把这层拆开，讲清楚三件事：请求怎么排队、调度器怎么选、Java 侧怎么量。   二、IO 路径全景12345678910write(2)  └─ VFS → page cache（脏页）       └─ writeback...</div></div></div></a><a class="pagination-related" href="/2026/12/24/linux-perf-lock-rwsem-contention-deep-dive/" title="【性能调优】Linux 内核锁竞争深度解析：perf lock、lock_stat 与 rwsem 读写语义，Java 线程为什么卡在 D 状态"><div class="cover" style="background: var(--default-bg-color)"></div><div class="info text-center"><div class="info-1"><div class="info-item-1"><i class="far fa-calendar-alt fa-fw"></i> 2026-12-24</div><div class="info-item-2">【性能调优】Linux 内核锁竞争深度解析：perf lock、lock_stat 与 rwsem 读写语义，Java 线程为什么卡在 D 状态</div></div><div class="info-2"><div class="info-item-1">【性能调优】Linux 内核锁竞争深度解析：perf lock、lock_stat 与 rwsem 读写语义面试官：CPU 利用率 40%，Java 线程全在 RUNNABLE，为什么 P99 还是抖？这个问题在面试里经常被当作「压轴题」，因为它把候选人分成两拨：  只会看应用层的人：觉得 RUNNABLE 就是有 CPU，CPU 有富余就不该慢，于是怀疑 GC、怀疑下游、怀疑网络； 真的拿过 perf 的人：会先问一句——线程在 RUNNABLE 和 RUNNING 之间，是不是卡在某个系统调用里等内核锁？  因为 Java 线程的状态字段和操作系统线程状态根本不是一回事。Thread.State.RUNNABLE 只代表「可运行」，它对应的可能是内核的 R（正在跑或在 runqueue 里），也可能是 D（不可中断睡眠，典型是等 IO 或等内核锁）。jstack 里那一片 RUNNABLE 里，藏着相当一部分正在 rwsem_down_read_slowpath 里排队的线程。 分工说明：linux-futex-java-lock-contention-deep-dive.m...</div></div></div></a></div></div></div><div class="aside-content" id="aside-content"><div class="card-widget card-info text-center"><div class="avatar-img"><img src="/img/butterfly-icon.png" onerror="this.onerror=null;this.src='/img/friend_404.gif'" alt="avatar"/></div><div class="author-info-name">东哥</div><div class="author-info-description">Java、SpringBoot、后端技术分享</div><div class="site-data"><a href="/archives/"><div class="headline">文章</div><div class="length-num">1142</div></a><a href="/tags/"><div class="headline">标签</div><div class="length-num">1255</div></a><a href="/categories/"><div class="headline">分类</div><div class="length-num">279</div></a></div><a id="card-info-btn" target="_blank" rel="noopener" href="https://github.com/jiweidong"><i class="fab fa-github"></i><span>关注我</span></a><div class="card-info-social-icons"><a class="social-icon" href="https://github.com/jiweidong" target="_blank" title="GitHub"><i class="fab fa-github" style="color: #24292e;"></i></a></div></div><div class="card-widget card-announcement"><div class="item-headline"><i class="fas fa-bullhorn fa-shake"></i><span>公告</span></div><div class="announcement_content">欢迎来到我的博客！分享技术和生活。</div></div><div class="sticky_layout"><div class="card-widget" id="card-toc"><div class="item-headline"><i class="fas fa-stream"></i><span>目录</span><span class="toc-percentage"></span></div><div class="toc-content"><ol class="toc"><li class="toc-item toc-level-1"><a class="toc-link" href="#%E3%80%90%E6%80%A7%E8%83%BD%E8%B0%83%E4%BC%98%E3%80%91strace-%E8%AF%8A%E6%96%AD-Java-%E5%BA%94%E7%94%A8%E6%B7%B1%E5%BA%A6%E5%AE%9E%E6%88%98"><span class="toc-number">1.</span> <span class="toc-text">【性能调优】strace 诊断 Java 应用深度实战</span></a><ol class="toc-child"><li class="toc-item toc-level-2"><a class="toc-link" href="#%E5%89%8D%E8%A8%80"><span class="toc-number">1.1.</span> <span class="toc-text">前言</span></a></li><li class="toc-item toc-level-2"><a class="toc-link" href="#%E4%B8%80%E3%80%81ptrace%EF%BC%9A%E4%B8%BA%E4%BB%80%E4%B9%88-strace-%E4%BC%9A%E6%94%B9%E5%8F%98%E7%A8%8B%E5%BA%8F%E7%9A%84%E8%A1%8C%E4%B8%BA"><span class="toc-number">1.2.</span> <span class="toc-text">一、ptrace：为什么 strace 会改变程序的行为</span></a><ol class="toc-child"><li class="toc-item toc-level-3"><a class="toc-link" href="#1-%E6%9D%83%E9%99%90%E4%B8%8E%E5%AE%B9%E5%99%A8"><span class="toc-number">1.2.1.</span> <span class="toc-text">1. 权限与容器</span></a></li><li class="toc-item toc-level-3"><a class="toc-link" href="#2-%E7%BA%BF%E7%A8%8B%E5%9C%A8-D-%E7%8A%B6%E6%80%81%E6%97%B6%EF%BC%8Cstrace-%E4%BC%9A%E5%8D%A1%E4%BD%8F"><span class="toc-number">1.2.2.</span> <span class="toc-text">2. 线程在 D 状态时，strace 会卡住</span></a></li></ol></li><li class="toc-item toc-level-2"><a class="toc-link" href="#%E4%BA%8C%E3%80%81Java-%E8%BF%9B%E7%A8%8B%E9%87%8C%EF%BC%8C%E5%93%AA%E4%BA%9B%E7%B3%BB%E7%BB%9F%E8%B0%83%E7%94%A8%E5%80%BC%E5%BE%97%E7%9C%8B"><span class="toc-number">1.3.</span> <span class="toc-text">二、Java 进程里，哪些系统调用值得看</span></a></li><li class="toc-item toc-level-2"><a class="toc-link" href="#%E4%B8%89%E3%80%81%E4%B8%89%E4%B8%AA%E5%BF%85%E5%A4%87%E7%BB%84%E5%90%88"><span class="toc-number">1.4.</span> <span class="toc-text">三、三个必备组合</span></a><ol class="toc-child"><li class="toc-item toc-level-3"><a class="toc-link" href="#1-c%EF%BC%9A%E5%85%88%E7%9C%8B%E6%80%BB%E9%87%8F%EF%BC%8C%E5%86%8D%E7%9C%8B%E5%8D%95%E6%9D%A1"><span class="toc-number">1.4.1.</span> <span class="toc-text">1. -c：先看总量，再看单条</span></a></li><li class="toc-item toc-level-3"><a class="toc-link" href="#2-y%EF%BC%9A%E8%AE%A9-fd-%E8%AF%B4%E5%87%BA%E5%AE%83%E6%98%AF%E8%B0%81"><span class="toc-number">1.4.2.</span> <span class="toc-text">2. -y：让 fd 说出它是谁</span></a></li><li class="toc-item toc-level-3"><a class="toc-link" href="#3-T-tt%EF%BC%9A%E6%97%B6%E9%97%B4%E7%BA%BF"><span class="toc-number">1.4.3.</span> <span class="toc-text">3. -T &#x2F; -tt：时间线</span></a></li></ol></li><li class="toc-item toc-level-2"><a class="toc-link" href="#%E5%9B%9B%E3%80%81%E6%8A%8A-strace-%E5%92%8C-jstack-%E5%AF%B9%E4%B8%8A%EF%BC%9Atid-%E6%98%AF%E5%94%AF%E4%B8%80%E7%9A%84%E6%A1%A5"><span class="toc-number">1.5.</span> <span class="toc-text">四、把 strace 和 jstack 对上：tid 是唯一的桥</span></a></li><li class="toc-item toc-level-2"><a class="toc-link" href="#%E4%BA%94%E3%80%81Java-%E4%BE%A7%E5%B0%81%E8%A3%85%EF%BC%9Astrace-%E6%B1%87%E6%80%BB-%E8%A7%A3%E6%9E%90"><span class="toc-number">1.6.</span> <span class="toc-text">五、Java 侧封装：strace 汇总 + 解析</span></a></li><li class="toc-item toc-level-2"><a class="toc-link" href="#%E5%85%AD%E3%80%81%E4%BB%80%E4%B9%88%E6%97%B6%E5%80%99%E4%B8%8D%E8%AF%A5%E7%94%A8-strace"><span class="toc-number">1.7.</span> <span class="toc-text">六、什么时候不该用 strace</span></a></li><li class="toc-item toc-level-2"><a class="toc-link" href="#%E4%B8%83%E3%80%81%E5%87%A0%E4%B8%AA%E7%9C%9F%E5%AE%9E%E6%8E%92%E9%9A%9C%E7%89%87%E6%AE%B5"><span class="toc-number">1.8.</span> <span class="toc-text">七、几个真实排障片段</span></a><ol class="toc-child"><li class="toc-item toc-level-3"><a class="toc-link" href="#%E7%89%87%E6%AE%B5-1%EF%BC%9AEMFILE-%E5%88%B0%E5%BA%95%E6%98%AF%E8%B0%81%E6%B2%A1%E5%85%B3"><span class="toc-number">1.8.1.</span> <span class="toc-text">片段 1：EMFILE 到底是谁没关</span></a></li><li class="toc-item toc-level-3"><a class="toc-link" href="#%E7%89%87%E6%AE%B5-2%EF%BC%9A%E6%97%A5%E5%BF%97%E5%86%99%E4%B8%8D%E8%BF%9B%E5%8E%BB%E4%BA%86"><span class="toc-number">1.8.2.</span> <span class="toc-text">片段 2：日志写不进去了</span></a></li><li class="toc-item toc-level-3"><a class="toc-link" href="#%E7%89%87%E6%AE%B5-3%EF%BC%9A%E5%BA%94%E7%94%A8%E5%90%AF%E5%8A%A8%E6%85%A2"><span class="toc-number">1.8.3.</span> <span class="toc-text">片段 3：应用启动慢</span></a></li></ol></li><li class="toc-item toc-level-2"><a class="toc-link" href="#%E5%85%AB%E3%80%81%E9%9D%A2%E8%AF%95-%E5%A4%8D%E7%9B%98%E8%BF%BD%E9%97%AE"><span class="toc-number">1.9.</span> <span class="toc-text">八、面试&#x2F;复盘追问</span></a></li><li class="toc-item toc-level-2"><a class="toc-link" href="#%E7%BB%93%E8%AF%AD"><span class="toc-number">1.10.</span> <span class="toc-text">结语</span></a></li></ol></li></ol></div></div><div class="card-widget card-recent-post"><div class="item-headline"><i class="fas fa-history"></i><span>最新文章</span></div><div class="aside-list"><div class="aside-list-item no-cover"><div class="content"><a class="title" href="/2026/12/28/ai-feature-product-design-copilot-to-agent-deep-dive/" title="【AI 产品】AI 功能产品化深度解析：从 Copilot 到 Agent 的信任阶梯、可撤销性与失败呈现">【AI 产品】AI 功能产品化深度解析：从 Copilot 到 Agent 的信任阶梯、可撤销性与失败呈现</a><time datetime="2026-12-28T00:00:00.000Z" title="发表于 2026-12-28 08:00:00">2026-12-28</time></div></div><div class="aside-list-item no-cover"><div class="content"><a class="title" href="/2026/12/28/java-agent-user-simulator-multi-turn-eval-deep-practice/" title="【Java AI】Agent 用户模拟器与多轮评测深度实战：Persona、目标状态机与「假成功」的识别">【Java AI】Agent 用户模拟器与多轮评测深度实战：Persona、目标状态机与「假成功」的识别</a><time datetime="2026-12-28T00:00:00.000Z" title="发表于 2026-12-28 08:00:00">2026-12-28</time></div></div><div class="aside-list-item no-cover"><div class="content"><a class="title" href="/2026/12/28/mysql-show-engine-innodb-status-semaphore-deep-dive/" title="【MySQL 运维】SHOW ENGINE INNODB STATUS 深度解析：SEMAPHORES 段、TRANSACTIONS 字段与「到底卡在哪」的判读体系">【MySQL 运维】SHOW ENGINE INNODB STATUS 深度解析：SEMAPHORES 段、TRANSACTIONS 字段与「到底卡在哪」的判读体系</a><time datetime="2026-12-28T00:00:00.000Z" title="发表于 2026-12-28 08:00:00">2026-12-28</time></div></div><div class="aside-list-item no-cover"><div class="content"><a class="title" href="/2026/12/28/spring-scoped-proxy-custom-scope-aop-boundary-deep-dive/" title="【Spring 源码】@Scope、scoped-proxy 与自定义作用域深度解析：代理模式、AOP 叠加边界与「request scope 在异步线程失效」的根因">【Spring 源码】@Scope、scoped-proxy 与自定义作用域深度解析：代理模式、AOP 叠加边界与「request scope 在异步线程失效」的根因</a><time datetime="2026-12-28T00:00:00.000Z" title="发表于 2026-12-28 08:00:00">2026-12-28</time></div></div><div class="aside-list-item no-cover"><div class="content"><a class="title" href="/2026/12/28/strace-java-syscall-troubleshooting-deep-practice/" title="【性能调优】strace 诊断 Java 应用深度实战：ptrace 语义、-c 汇总、-y 看 fd，以及什么时候不该用它">【性能调优】strace 诊断 Java 应用深度实战：ptrace 语义、-c 汇总、-y 看 fd，以及什么时候不该用它</a><time datetime="2026-12-28T00:00:00.000Z" title="发表于 2026-12-28 08:00:00">2026-12-28</time></div></div></div></div></div></div></main><footer id="footer"><div class="footer-other"><div class="footer-copyright"><span class="copyright">&copy;&nbsp;2025 - 2026 By 东哥</span></div><div class="footer_custom_text"><div style="line-height: 1.8;">
+  <span>❤️ 分享Java、SpringBoot、后端技术</span><br>
+  <span><a href="https://github.com/jiweidong/" target="_blank" rel="noopener">京ICP备2026000001号</a></span><br>
+  <span><a href="https://github.com/jiweidong" target="_blank" rel="noopener">GitHub</a> | 
+  <a href="/sitemap.xml" target="_blank">站点地图</a></span>
+</div>
+</div></div></footer></div><div id="rightside"><div id="rightside-config-hide"><button id="readmode" type="button" title="阅读模式"><i class="fas fa-book-open"></i></button><button id="darkmode" type="button" title="日间和夜间模式切换"><i class="fas fa-adjust"></i></button><button id="hide-aside-btn" type="button" title="单栏和双栏切换"><i class="fas fa-arrows-alt-h"></i></button></div><div id="rightside-config-show"><button id="rightside-config" type="button" title="设置"><i class="fas fa-cog fa-spin"></i></button><button class="close" id="mobile-toc-button" type="button" title="目录"><i class="fas fa-list-ul"></i></button><button id="go-up" type="button" title="回到顶部"><span class="scroll-percent"></span><i class="fas fa-arrow-up"></i></button></div></div><div><script src="/js/utils.js?v=5.6.1"></script><script src="/js/main.js?v=5.6.1"></script><div class="js-pjax"></div><script async data-pjax src="//busuanzi.ibruce.info/busuanzi/2.3/busuanzi.pure.mini.js"></script></div></body></html>
