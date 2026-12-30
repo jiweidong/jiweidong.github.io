@@ -1,0 +1,368 @@
+<!DOCTYPE html><html lang="zh-CN" data-theme="light"><head><meta charset="UTF-8"><meta http-equiv="X-UA-Compatible" content="IE=edge"><meta name="viewport" content="width=device-width, initial-scale=1.0,viewport-fit=cover"><title>【MySQL 底层】binlog_stmt_cache 深度解析：非事务语句的语句级缓存、临时文件落盘与大语句拆批 | 东哥的技术博客</title><meta name="author" content="东哥"><meta name="copyright" content="东哥"><meta name="format-detection" content="telephone=no"><meta name="theme-color" content="#ffffff"><meta name="description" content="【MySQL 底层】binlog_stmt_cache 深度解析：非事务语句的语句级缓存、临时文件落盘与大语句拆批前言：一台从库延迟 40 分钟，最后查到了一张 MyISAM 表去年帮一个团队查主从延迟，现象很怪：  主库 QPS 不高，写入量也不大； 从库 Seconds_Behind_Master 却持续爬到 2000 秒以上； 主库 iostat 上 data 盘正常，反而 tmp 所在盘一">
+<meta property="og:type" content="article">
+<meta property="og:title" content="【MySQL 底层】binlog_stmt_cache 深度解析：非事务语句的语句级缓存、临时文件落盘与大语句拆批">
+<meta property="og:url" content="https://jiweidong.github.io/2026/12/30/mysql-binlog-stmt-cache-large-statement-deep-dive/index.html">
+<meta property="og:site_name" content="东哥的技术博客">
+<meta property="og:description" content="【MySQL 底层】binlog_stmt_cache 深度解析：非事务语句的语句级缓存、临时文件落盘与大语句拆批前言：一台从库延迟 40 分钟，最后查到了一张 MyISAM 表去年帮一个团队查主从延迟，现象很怪：  主库 QPS 不高，写入量也不大； 从库 Seconds_Behind_Master 却持续爬到 2000 秒以上； 主库 iostat 上 data 盘正常，反而 tmp 所在盘一">
+<meta property="og:locale" content="zh_CN">
+<meta property="og:image" content="https://jiweidong.github.io/img/butterfly-icon.png">
+<meta property="article:published_time" content="2026-12-30T00:00:00.000Z">
+<meta property="article:modified_time" content="2026-12-30T00:01:42.740Z">
+<meta property="article:author" content="东哥">
+<meta property="article:tag" content="Java">
+<meta property="article:tag" content="MySQL">
+<meta property="article:tag" content="binlog">
+<meta property="article:tag" content="binlog_stmt_cache">
+<meta property="article:tag" content="复制">
+<meta property="article:tag" content="大事务">
+<meta name="twitter:card" content="summary">
+<meta name="twitter:image" content="https://jiweidong.github.io/img/butterfly-icon.png"><script type="application/ld+json">{
+  "@context": "https://schema.org",
+  "@type": "BlogPosting",
+  "headline": "【MySQL 底层】binlog_stmt_cache 深度解析：非事务语句的语句级缓存、临时文件落盘与大语句拆批",
+  "url": "https://jiweidong.github.io/2026/12/30/mysql-binlog-stmt-cache-large-statement-deep-dive/",
+  "image": "https://jiweidong.github.io/img/butterfly-icon.png",
+  "datePublished": "2026-12-30T00:00:00.000Z",
+  "dateModified": "2026-12-30T00:01:42.740Z",
+  "author": [
+    {
+      "@type": "Person",
+      "name": "东哥",
+      "url": "https://jiweidong.github.io"
+    }
+  ]
+}</script><link rel="shortcut icon" href="/img/favicon.png"><link rel="canonical" href="https://jiweidong.github.io/2026/12/30/mysql-binlog-stmt-cache-large-statement-deep-dive/index.html"><link rel="preconnect" href="//cdn.jsdelivr.net"/><link rel="preconnect" href="//busuanzi.ibruce.info"/><link rel="stylesheet" href="/css/index.css?v=5.6.1"><link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/@fortawesome/fontawesome-free@7.3.1/css/all.min.css"><script>
+    (() => {
+      
+    const saveToLocal = {
+      set: (key, value, ttl) => {
+        const data = { value }
+
+        if (ttl != null) {
+          data.expiry = Date.now() + ttl * 86400000
+        }
+
+        localStorage.setItem(key, JSON.stringify(data))
+      },
+      get: key => {
+        const itemStr = localStorage.getItem(key)
+        if (!itemStr) return
+
+        try {
+          const data = JSON.parse(itemStr)
+
+          if (data.expiry && Date.now() > data.expiry) {
+            localStorage.removeItem(key)
+            return
+          }
+
+          return data.value
+        } catch {
+          localStorage.removeItem(key)
+        }
+      }
+    }
+
+    const scriptCache = new Map()
+    const cssCache = new Map()
+    window.btf = {
+      saveToLocal,
+      getScript: (url, attr = {}) => {
+        if (scriptCache.has(url)) {
+          return scriptCache.get(url)
+        }
+
+        const promise = new Promise((resolve, reject) => {
+          const script = document.createElement('script')
+
+          script.src = url
+          script.async = true
+
+          for (const key in attr) {
+            script.setAttribute(key, attr[key])
+          }
+
+          script.onload = resolve
+          script.onerror = reject
+
+          document.head.appendChild(script)
+        })
+
+        scriptCache.set(url, promise)
+
+        return promise
+      },
+      getCSS: (url, id) => {
+        if (cssCache.has(url)) {
+          return cssCache.get(url)
+        }
+
+        const promise = new Promise((resolve, reject) => {
+          const link = document.createElement('link')
+
+          link.rel = 'stylesheet'
+          link.href = url
+
+          if (id) {
+            link.id = id
+          }
+
+          link.onload = resolve
+          link.onerror = reject
+
+          document.head.appendChild(link)
+        })
+
+        cssCache.set(url, promise)
+
+        return promise
+      },
+      addGlobalFn: (key, fn, name = false, parent = window) => {
+        if (!false && key.startsWith('pjax')) return
+        const globalFn = parent.globalFn || {}
+        globalFn[key] = globalFn[key] || {}
+        globalFn[key][name || Object.keys(globalFn[key]).length] = fn
+        parent.globalFn = globalFn
+      }
+    }
+  
+      
+      const metaThemeColor = document.querySelector('meta[name="theme-color"]')
+      const activateDarkMode = () => {
+        document.documentElement.dataset.theme = 'dark'
+        if (metaThemeColor !== null) {
+          metaThemeColor.setAttribute('content', '#0d0d0d')
+        }
+      }
+      const activateLightMode = () => {
+        document.documentElement.dataset.theme = 'light'
+        if (metaThemeColor !== null) {
+          metaThemeColor.setAttribute('content', '#ffffff')
+        }
+      }
+
+      btf.activateDarkMode = activateDarkMode
+      btf.activateLightMode = activateLightMode
+
+      const theme = saveToLocal.get('theme')
+    
+          theme === 'dark' ? activateDarkMode() : theme === 'light' ? activateLightMode() : null
+        
+      
+      const asideStatus = saveToLocal.get('aside-status')
+      if (asideStatus !== undefined) {
+        document.documentElement.classList.toggle('hide-aside', asideStatus === 'hide')
+      }
+    
+      
+    const detectApple = () => {
+      if (/iPad|iPhone|iPod|Macintosh/.test(navigator.userAgent)) {
+        document.documentElement.classList.add('apple')
+      }
+    }
+    detectApple()
+  
+    })()
+  </script><script>const GLOBAL_CONFIG = {
+  root: '/',
+  algolia: undefined,
+  localSearch: undefined,
+  translate: undefined,
+  highlight: {"plugin":"highlight.js","highlightCopy":true,"highlightLang":true,"highlightHeightLimit":false,"highlightFullpage":false,"highlightMacStyle":false},
+  copy: {
+    success: '复制成功',
+    error: '复制失败',
+    noSupport: '浏览器不支持'
+  },
+  relativeDate: {
+    homepage: false,
+    post: false
+  },
+  runtime: '',
+  dateSuffix: {
+    just: '刚刚',
+    min: '分钟前',
+    hour: '小时前',
+    day: '天前',
+    month: '个月前'
+  },
+  copyright: undefined,
+  lightbox: 'null',
+  Snackbar: undefined,
+  infinitegrid: {
+    js: 'https://cdn.jsdelivr.net/npm/@egjs/infinitegrid@4.13.0/dist/infinitegrid.min.js',
+    buttonText: '加载更多'
+  },
+  isPhotoFigcaption: false,
+  islazyloadPlugin: false,
+  isAnchor: false,
+  percent: {
+    toc: true,
+    rightside: false,
+  },
+  autoDarkmode: false
+}</script><script id="config-diff">var GLOBAL_CONFIG_SITE = {
+  title: '【MySQL 底层】binlog_stmt_cache 深度解析：非事务语句的语句级缓存、临时文件落盘与大语句拆批',
+  isHighlightShrink: false,
+  isToc: true,
+  pageType: 'post'
+}</script><link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/font-awesome/6.0.0-beta3/css/all.min.css"><meta name="generator" content="Hexo 8.1.2"></head><body><div id="sidebar"><div id="menu-mask"></div><div id="sidebar-menus"><div class="avatar-img text-center"><img src="/img/butterfly-icon.png" onerror="this.onerror=null;this.src='/img/friend_404.gif'" alt="avatar"/></div><div class="site-data text-center"><a href="/archives/"><div class="headline">文章</div><div class="length-num">1152</div></a><a href="/tags/"><div class="headline">标签</div><div class="length-num">1286</div></a><a href="/categories/"><div class="headline">分类</div><div class="length-num">280</div></a></div><div class="menus_items"><div class="menus_item"><a class="site-page" href="/"><i class="fa-fw fas fa-home"></i><span> 首页</span></a></div><div class="menus_item"><a class="site-page" href="/archives/"><i class="fa-fw fas fa-archive"></i><span> 归档</span></a></div><div class="menus_item"><a class="site-page" href="/categories/"><i class="fa-fw fas fa-folder-open"></i><span> 分类</span></a></div><div class="menus_item"><a class="site-page" href="/tags/"><i class="fa-fw fas fa-tags"></i><span> 标签</span></a></div><div class="menus_item"><a class="site-page" href="/about/"><i class="fa-fw fas fa-heart"></i><span> 关于</span></a></div></div></div></div><div class="post" id="body-wrap"><header class="post-bg" id="page-header"><nav id="nav"><span id="blog-info"><a class="nav-site-title" href="/"><span class="site-name">东哥的技术博客</span></a><a class="nav-page-title" href="/"><span class="site-name">【MySQL 底层】binlog_stmt_cache 深度解析：非事务语句的语句级缓存、临时文件落盘与大语句拆批</span><span class="site-name"><i class="fa-solid fa-circle-arrow-left"></i><span>  返回首页</span></span></a></span><div id="menus"><div class="menus_items"><div class="menus_item"><a class="site-page" href="/"><i class="fa-fw fas fa-home"></i><span> 首页</span></a></div><div class="menus_item"><a class="site-page" href="/archives/"><i class="fa-fw fas fa-archive"></i><span> 归档</span></a></div><div class="menus_item"><a class="site-page" href="/categories/"><i class="fa-fw fas fa-folder-open"></i><span> 分类</span></a></div><div class="menus_item"><a class="site-page" href="/tags/"><i class="fa-fw fas fa-tags"></i><span> 标签</span></a></div><div class="menus_item"><a class="site-page" href="/about/"><i class="fa-fw fas fa-heart"></i><span> 关于</span></a></div></div><div id="toggle-menu"><span class="site-page"><i class="fas fa-bars fa-fw"></i></span></div></div></nav><div id="post-info"><h1 class="post-title">【MySQL 底层】binlog_stmt_cache 深度解析：非事务语句的语句级缓存、临时文件落盘与大语句拆批</h1><div id="post-meta"><div class="meta-firstline"><span class="post-meta-date"><i class="far fa-calendar-alt fa-fw post-meta-icon"></i><span class="post-meta-label">发表于</span><time class="post-meta-date-created" datetime="2026-12-30T00:00:00.000Z" title="发表于 2026-12-30 08:00:00">2026-12-30</time><span class="post-meta-separator">|</span><i class="fas fa-history fa-fw post-meta-icon"></i><span class="post-meta-label">更新于</span><time class="post-meta-date-updated" datetime="2026-12-30T00:01:42.740Z" title="更新于 2026-12-30 08:01:42">2026-12-30</time></span><span class="post-meta-categories"><span class="post-meta-separator">|</span><i class="fas fa-inbox fa-fw post-meta-icon"></i><a class="post-meta-categories" href="/categories/MySQL/">MySQL</a></span></div><div class="meta-secondline"><span class="post-meta-separator">|</span><span class="post-meta-pv-cv" id="" data-flag-title=""><i class="far fa-eye fa-fw post-meta-icon"></i><span class="post-meta-label">浏览量:</span><span id="busuanzi_value_page_pv"><i class="fa-solid fa-spinner fa-spin"></i></span></span></div></div></div></header><main class="layout" id="content-inner"><div id="post"><article class="container post-content" id="article-container"><h1 id="【MySQL-底层】binlog-stmt-cache-深度解析：非事务语句的语句级缓存、临时文件落盘与大语句拆批"><a href="#【MySQL-底层】binlog-stmt-cache-深度解析：非事务语句的语句级缓存、临时文件落盘与大语句拆批" class="headerlink" title="【MySQL 底层】binlog_stmt_cache 深度解析：非事务语句的语句级缓存、临时文件落盘与大语句拆批"></a>【MySQL 底层】binlog_stmt_cache 深度解析：非事务语句的语句级缓存、临时文件落盘与大语句拆批</h1><h2 id="前言：一台从库延迟-40-分钟，最后查到了一张-MyISAM-表"><a href="#前言：一台从库延迟-40-分钟，最后查到了一张-MyISAM-表" class="headerlink" title="前言：一台从库延迟 40 分钟，最后查到了一张 MyISAM 表"></a>前言：一台从库延迟 40 分钟，最后查到了一张 MyISAM 表</h2><p>去年帮一个团队查主从延迟，现象很怪：</p>
+<ul>
+<li>主库 QPS 不高，写入量也不大；</li>
+<li>从库 <code>Seconds_Behind_Master</code> 却持续爬到 2000 秒以上；</li>
+<li>主库 <code>iostat</code> 上 <code>data</code> 盘正常，反而 <code>tmp</code> 所在盘一直在写；</li>
+<li><code>SHOW GLOBAL STATUS LIKE &#39;Binlog%cache%&#39;</code> 出来两个数字很扎眼：</li>
+</ul>
+<figure class="highlight text"><table><tr><td class="gutter"><pre><span class="line">1</span><br><span class="line">2</span><br><span class="line">3</span><br><span class="line">4</span><br></pre></td><td class="code"><pre><span class="line">Binlog_cache_use            182391</span><br><span class="line">Binlog_cache_disk_use          112</span><br><span class="line">Binlog_stmt_cache_use       992014</span><br><span class="line">Binlog_stmt_cache_disk_use  887311</span><br></pre></td></tr></table></figure>
+
+<p><code>Binlog_stmt_cache_disk_use</code> 和 <code>Binlog_stmt_cache_use</code> 几乎 1:1。也就是说：<strong>几乎每一条走「语句缓存」的语句，都因为装不下而落盘了</strong>。</p>
+<p>最后定位到：有个老业务模块还在用 MyISAM（历史遗留的日志表），每条 <code>INSERT ... SELECT</code> 一次写几万行，又在同一个「看起来像事务」的连接里执行。MySQL 的 binlog 缓存其实有<strong>两套</strong>，很多人只知道 <code>binlog_cache_size</code>，不知道旁边还有一个 <code>binlog_stmt_cache_size</code>——而后者才是这类问题的现场。</p>
+<p>这篇文章把这件事讲透：两套缓存各自的边界、非事务语句为什么必须「立刻写」、临时文件怎么落盘、怎么观测、Java 侧怎么从根上拆批。</p>
+<hr>
+<h2 id="一、先分清：binlog-的两套缓存"><a href="#一、先分清：binlog-的两套缓存" class="headerlink" title="一、先分清：binlog 的两套缓存"></a>一、先分清：binlog 的两套缓存</h2><p>MySQL 在写 binlog 之前，不会每条事件都直接写文件，而是先在<strong>每连接</strong>的内存缓存里攒着，等事务提交时再整体刷出去（这就是常说的「binlog 先写缓存，提交时落盘」）。这个缓存实际上有两套，按「语句是否能回滚」分流：</p>
+<table>
+<thead>
+<tr>
+<th></th>
+<th>事务缓存</th>
+<th>语句缓存</th>
+</tr>
+</thead>
+<tbody><tr>
+<td>参数</td>
+<td><code>binlog_cache_size</code></td>
+<td><code>binlog_stmt_cache_size</code></td>
+</tr>
+<tr>
+<td>默认值</td>
+<td>32KB</td>
+<td>32KB</td>
+</tr>
+<tr>
+<td>存什么</td>
+<td>事务内所有可回滚语句的 binlog 事件（InnoDB 的 DML&#x2F;DDL…）</td>
+<td>事务内<strong>非事务性语句</strong>的 binlog 事件</td>
+</tr>
+<tr>
+<td>典型语句</td>
+<td><code>INSERT/UPDATE/DELETE</code>（InnoDB）</td>
+<td>对 MyISAM、MEMORY、ARCHIVE、CSV 表的写入；某些 <code>CREATE/DROP TEMPORARY TABLE</code> 语义</td>
+</tr>
+<tr>
+<td>写入时机</td>
+<td>事务 <strong>COMMIT</strong> 时一次写出</td>
+<td><strong>语句结束就写</strong>（不等提交）</td>
+</tr>
+<tr>
+<td>上限参数</td>
+<td><code>max_binlog_cache_size</code></td>
+<td><code>max_binlog_stmt_cache_size</code></td>
+</tr>
+<tr>
+<td>相关计数</td>
+<td><code>Binlog_cache_use</code> &#x2F; <code>Binlog_cache_disk_use</code></td>
+<td><code>Binlog_stmt_cache_use</code> &#x2F; <code>Binlog_stmt_cache_disk_use</code></td>
+</tr>
+</tbody></table>
+<p>两者都是<strong>按连接懒分配</strong>：会话第一次产生对应类型的 binlog 事件时才去申请这块内存，所以 <code>max_connections=2000</code> 的实例，理论上可以把 2000 × (32KB + 32KB) 都吃进去——这是「缓存参数不能乱调大」的第一个原因。</p>
+<p>还有一个容易忽略的点：<strong>同一个事务里两类缓存可以同时存在</strong>。一个事务里既更新了 InnoDB 表，又写了 MyISAM 表，那么 InnoDB 部分在事务缓存里等到 COMMIT，MyISAM 部分在语句缓存里<strong>语句一结束就已经写出去了</strong>。</p>
+<hr>
+<h2 id="二、为什么非事务语句必须「立刻写」"><a href="#二、为什么非事务语句必须「立刻写」" class="headerlink" title="二、为什么非事务语句必须「立刻写」"></a>二、为什么非事务语句必须「立刻写」</h2><p>这是这个机制最核心、也是面试最爱问的一点。</p>
+<p>假设一个事务是这样：</p>
+<figure class="highlight sql"><table><tr><td class="gutter"><pre><span class="line">1</span><br><span class="line">2</span><br><span class="line">3</span><br><span class="line">4</span><br></pre></td><td class="code"><pre><span class="line"><span class="keyword">BEGIN</span>;</span><br><span class="line"><span class="keyword">INSERT INTO</span> t_innodb(id, v) <span class="keyword">VALUES</span> (<span class="number">1</span>, <span class="string">&#x27;a&#x27;</span>);   <span class="comment">-- InnoDB</span></span><br><span class="line"><span class="keyword">INSERT INTO</span> t_myisam(id, v) <span class="keyword">VALUES</span> (<span class="number">1</span>, <span class="string">&#x27;a&#x27;</span>);   <span class="comment">-- MyISAM</span></span><br><span class="line"><span class="keyword">ROLLBACK</span>;</span><br></pre></td></tr></table></figure>
+
+<p>如果 MyISAM 这条也攒到 COMMIT&#x2F;ROLLBACK 时才处理，会发生什么？</p>
+<ol>
+<li>语句执行完，MyISAM 表上的数据<strong>已经物理落盘</strong>了，它没有 undo，回滚不了；</li>
+<li>此时如果实例 crash，或者事务最后 <code>ROLLBACK</code>；</li>
+<li>事务缓存里的 InnoDB 事件被丢弃（正确），但 MyISAM 的写入<strong>已经在主库生效</strong>；</li>
+<li>如果 binlog 里也没有这条 MyISAM 事件，从库里就缺了这条数据——主从<strong>永久不一致</strong>，而且没有任何报错。</li>
+</ol>
+<p>所以 MySQL 的规则是：<strong>非事务语句的 binlog 事件，语句结束就必须写进 binlog 文件</strong>（严格说：写进 binlog 的写入路径，不再等提交决定去留）。这样即使事务回滚，主库上 MyISAM 的改动也已经在 binlog 里、会被复制到从库，与主库保持一致。</p>
+<p>代价也很直接：</p>
+<blockquote>
+<p>binlog 里会出现「半截事务」——事务部分回滚掉了，但其中的非事务语句仍在。从库回放时看到的就是「一个事务块里混着若干非事务事件」，顺序由主库写入顺序保证。</p>
+</blockquote>
+<p>这解释了两类线上怪现象：</p>
+<ul>
+<li>明明事务 <code>ROLLBACK</code> 了，从库里怎么多了一条数据？（去查是不是有非事务表被混写了）</li>
+<li>从库延迟上不来也下不去，<code>tmp</code> 盘疯狂写？（语句缓存装不下，每次都在往临时文件里倒）</li>
+</ul>
+<hr>
+<h2 id="三、装不下会怎样：临时文件与四个计数器"><a href="#三、装不下会怎样：临时文件与四个计数器" class="headerlink" title="三、装不下会怎样：临时文件与四个计数器"></a>三、装不下会怎样：临时文件与四个计数器</h2><p>缓存装不下时，MySQL 会把缓存内容<strong>溢写到临时文件</strong>（在 <code>tmpdir</code> 下，名字与 binlog 文件序列相近，容易和真正的 binlog 混淆），等提交&#x2F;语句结束时再从临时文件搬运到真正的 binlog。</p>
+<p>这就是 <code>Binlog_cache_disk_use</code> &#x2F; <code>Binlog_stmt_cache_disk_use</code> 的含义：<strong>因为缓存溢出而不得不使用临时文件的事务&#x2F;语句次数</strong>。注意它们是<strong>累计值</strong>（自实例启动），不是当前值。</p>
+<p>一个很实用的判读方式：</p>
+<figure class="highlight sql"><table><tr><td class="gutter"><pre><span class="line">1</span><br><span class="line">2</span><br><span class="line">3</span><br></pre></td><td class="code"><pre><span class="line"><span class="keyword">SHOW</span> <span class="keyword">GLOBAL</span> STATUS <span class="keyword">WHERE</span> Variable_name <span class="keyword">IN</span> (</span><br><span class="line">  <span class="string">&#x27;Binlog_cache_use&#x27;</span>,<span class="string">&#x27;Binlog_cache_disk_use&#x27;</span>,</span><br><span class="line">  <span class="string">&#x27;Binlog_stmt_cache_use&#x27;</span>,<span class="string">&#x27;Binlog_stmt_cache_disk_use&#x27;</span>);</span><br></pre></td></tr></table></figure>
+
+<ul>
+<li><code>disk_use / use</code> 接近 0：缓存够用；</li>
+<li>比值 &gt; 10%：说明有持续的、超过 <code>binlog_*_cache_size</code> 的语句&#x2F;事务在跑；</li>
+<li>比值接近 1：几乎每条都落盘，说明 <code>binlog_stmt_cache_size</code>（或 <code>binlog_cache_size</code>）远小于典型语句体积，或者存在「单条语句就是几万行」的写法。</li>
+</ul>
+<p>⚠️ 这里有个反直觉的点：<strong>这两个计数器变大，并不代表 binlog 整体变大</strong>。临时文件只是中转，最终 binlog 里的事件总量不变。它代表的是 <strong>IO 放大与延迟</strong>：一次写入变成「写临时文件 → 读出来 → 写 binlog」，而且临时文件通常是 buffered write + fsync，量大时直接打满 <code>tmpdir</code> 所在盘。</p>
+<p>还有两个常被忽视的边界：</p>
+<ul>
+<li><code>max_binlog_cache_size</code> &#x2F; <code>max_binlog_stmt_cache_size</code> 是<strong>单个连接</strong>的上限。超过会报 <code>Multi-statement transaction required more than &#39;max_binlog_cache_size&#39; bytes of storage</code>（错误 1197），事务直接失败。它是保护机制，别为了「不落盘」把它调到几百 G。</li>
+<li>8.0 之后默认 <code>binlog_format=ROW</code>，行事件本身比语句事件大得多，一条 <code>UPDATE</code> 改 10 万行，行事件的体积可能是几十 MB —— 这恰好解释了为什么 ROW 格式下 <code>Binlog_cache_disk_use</code> 更容易涨。</li>
+</ul>
+<hr>
+<h2 id="四、五个常见误解与坑"><a href="#四、五个常见误解与坑" class="headerlink" title="四、五个常见误解与坑"></a>四、五个常见误解与坑</h2><p><strong>误解 1：「把 <code>binlog_stmt_cache_size</code> 调到 1G 就不落盘了」。</strong><br>错在两点：一是每连接懒分配，<code>max_connections</code> 大时内存不可控；二是语句本身不会因为缓存变大而变小，一条 200MB 的行事件照样超。正确方向是<strong>限制单条语句改行数</strong>，而不是喂大缓存。</p>
+<p><strong>误解 2：「开了事务，MyISAM 那部分也能回滚」。</strong><br>不能。事务只是让 InnoDB 部分可回滚；非事务表的改动已经生效，这也正是它必须立刻写 binlog 的原因。</p>
+<p><strong>误解 3：「临时表（MEMORY 引擎）在事务里也是事务性的」。</strong><br><code>CREATE TEMPORARY TABLE</code> 本身有特殊复制语义；MEMORY 引擎表的写入属于非事务路径，会走语句缓存。如果你的业务在大事务里反复写 MEMORY 表（缓存表、中间结果表），语句缓存会持续溢出，<code>tmp</code> 盘压力明显。</p>
+<p><strong>误解 4：「<code>Binlog_stmt_cache_disk_use</code> 高只影响性能，不影响正确性」。</strong><br>影响正确性的地方在<strong>溢出文件写满磁盘</strong>：<code>tmpdir</code> 满了会让事务失败、从库 SQL 线程中断。另外，如果溢出文件依赖 <code>tmpdir</code> 而 <code>tmpdir</code> 在 tmpfs 上，还会占用内存。</p>
+<p><strong>误解 5：「主库开了 <code>binlog_row_image=FULL</code>，就没有语句缓存的事了」。</strong><br><code>binlog_row_image</code> 只影响行事件的列数，不影响「非事务语句要先写」这条规则。混合引擎场景下语句缓存照旧工作。</p>
+<hr>
+<h2 id="五、观测：SQL-Micrometer"><a href="#五、观测：SQL-Micrometer" class="headerlink" title="五、观测：SQL + Micrometer"></a>五、观测：SQL + Micrometer</h2><p>除了上面四个计数器，最有用的是<strong>按会话&#x2F;按语句定位</strong>。MySQL 没有「每个连接用了多少 binlog cache」的现成视图，但可以从两个方向逼近：</p>
+<ol>
+<li><strong><code>performance_schema</code> 的等待事件</strong>：溢出写临时文件时，会话会落在 <code>wait/io/file/sql/binlog</code> 或 <code>wait/io/file/sql/tmp</code> 上；用 <code>events_waits_history_long</code> 按线程聚合，能抓到「哪个会话在大量写 binlog 临时文件」。</li>
+<li><strong><code>SHOW PROCESSLIST</code> + 慢日志</strong>：把 <code>long_query_time</code> 调低到 1 秒，溢出的大语句基本都会进慢日志（<code>Rows_examined</code>&#x2F;<code>Rows_sent</code> 很大）。</li>
+</ol>
+<p>把四个计数器做成 Micrometer gauge 的写法（Spring Boot）：</p>
+<figure class="highlight java"><table><tr><td class="gutter"><pre><span class="line">1</span><br><span class="line">2</span><br><span class="line">3</span><br><span class="line">4</span><br><span class="line">5</span><br><span class="line">6</span><br><span class="line">7</span><br><span class="line">8</span><br><span class="line">9</span><br><span class="line">10</span><br><span class="line">11</span><br><span class="line">12</span><br><span class="line">13</span><br><span class="line">14</span><br><span class="line">15</span><br><span class="line">16</span><br><span class="line">17</span><br><span class="line">18</span><br><span class="line">19</span><br><span class="line">20</span><br><span class="line">21</span><br><span class="line">22</span><br><span class="line">23</span><br><span class="line">24</span><br><span class="line">25</span><br><span class="line">26</span><br><span class="line">27</span><br><span class="line">28</span><br><span class="line">29</span><br><span class="line">30</span><br><span class="line">31</span><br></pre></td><td class="code"><pre><span class="line"><span class="meta">@Component</span></span><br><span class="line"><span class="keyword">public</span> <span class="keyword">class</span> <span class="title class_">BinlogCacheMetrics</span> &#123;</span><br><span class="line"></span><br><span class="line">    <span class="keyword">private</span> <span class="keyword">final</span> JdbcTemplate jdbc;</span><br><span class="line">    <span class="keyword">private</span> <span class="keyword">final</span> Map&lt;String, AtomicLong&gt; gauges = <span class="keyword">new</span> <span class="title class_">ConcurrentHashMap</span>&lt;&gt;();</span><br><span class="line"></span><br><span class="line">    <span class="keyword">public</span> <span class="title function_">BinlogCacheMetrics</span><span class="params">(JdbcTemplate jdbc, MeterRegistry registry)</span> &#123;</span><br><span class="line">        <span class="built_in">this</span>.jdbc = jdbc;</span><br><span class="line">        <span class="keyword">for</span> (String name : List.of(<span class="string">&quot;Binlog_cache_use&quot;</span>, <span class="string">&quot;Binlog_cache_disk_use&quot;</span>,</span><br><span class="line">                                   <span class="string">&quot;Binlog_stmt_cache_use&quot;</span>, <span class="string">&quot;Binlog_stmt_cache_disk_use&quot;</span>)) &#123;</span><br><span class="line">            <span class="type">AtomicLong</span> <span class="variable">holder</span> <span class="operator">=</span> <span class="keyword">new</span> <span class="title class_">AtomicLong</span>();</span><br><span class="line">            gauges.put(name, holder);</span><br><span class="line">            Gauge.builder(<span class="string">&quot;mysql.binlog.cache&quot;</span>, holder, AtomicLong::get)</span><br><span class="line">                 .tag(<span class="string">&quot;metric&quot;</span>, name)</span><br><span class="line">                 .description(<span class="string">&quot;SHOW GLOBAL STATUS 的 binlog cache 计数（累计值）&quot;</span>)</span><br><span class="line">                 .register(registry);</span><br><span class="line">        &#125;</span><br><span class="line">    &#125;</span><br><span class="line"></span><br><span class="line">    <span class="meta">@Scheduled(fixedDelay = 30_000)</span></span><br><span class="line">    <span class="keyword">public</span> <span class="keyword">void</span> <span class="title function_">poll</span><span class="params">()</span> &#123;</span><br><span class="line">        jdbc.query(<span class="string">&quot;SHOW GLOBAL STATUS&quot;</span>, rs -&gt; &#123;</span><br><span class="line">            <span class="type">String</span> <span class="variable">name</span> <span class="operator">=</span> rs.getString(<span class="number">1</span>);</span><br><span class="line">            <span class="type">AtomicLong</span> <span class="variable">holder</span> <span class="operator">=</span> gauges.get(name);</span><br><span class="line">            <span class="keyword">if</span> (holder != <span class="literal">null</span>) &#123;</span><br><span class="line">                holder.set(rs.getLong(<span class="number">2</span>));</span><br><span class="line">            &#125;</span><br><span class="line">        &#125;);</span><br><span class="line">        <span class="comment">// 告警建议用「5 分钟增量」做分母，避免累计值把绝对值看糊涂</span></span><br><span class="line">    &#125;</span><br><span class="line">&#125;</span><br></pre></td></tr></table></figure>
+
+<blockquote>
+<p>实践建议：累计值适合画趋势，告警要基于<strong>窗口增量</strong>。<code>disk_use</code> 在 5 分钟内增长超过 N 次、且 <code>stmt_cache_disk/use &gt; 0.1</code>，才值得叫人。</p>
+</blockquote>
+<hr>
+<h2 id="六、Java-侧治理：把大语句拆开"><a href="#六、Java-侧治理：把大语句拆开" class="headerlink" title="六、Java 侧治理：把大语句拆开"></a>六、Java 侧治理：把大语句拆开</h2><p>根因既然在「单条语句改太多行」，Java 侧最有效的动作就是<strong>拆批</strong>，并且尽量把非事务表迁到 InnoDB（治本）。</p>
+<h3 id="6-1-按估算字节拆批"><a href="#6-1-按估算字节拆批" class="headerlink" title="6.1 按估算字节拆批"></a>6.1 按估算字节拆批</h3><p>ROW 格式下，一条 <code>UPDATE</code> 改 N 行，行事件大小 ≈ N × (行数据字节数 × (1 + 位图与头开销))，再加 <code>TABLE_MAP</code> 和事务头。工程上不必抠精确值，用保守估算即可：</p>
+<figure class="highlight java"><table><tr><td class="gutter"><pre><span class="line">1</span><br><span class="line">2</span><br><span class="line">3</span><br><span class="line">4</span><br><span class="line">5</span><br><span class="line">6</span><br><span class="line">7</span><br><span class="line">8</span><br><span class="line">9</span><br><span class="line">10</span><br><span class="line">11</span><br><span class="line">12</span><br><span class="line">13</span><br><span class="line">14</span><br><span class="line">15</span><br><span class="line">16</span><br><span class="line">17</span><br><span class="line">18</span><br><span class="line">19</span><br><span class="line">20</span><br></pre></td><td class="code"><pre><span class="line"><span class="keyword">public</span> <span class="keyword">final</span> <span class="keyword">class</span> <span class="title class_">BinlogBatchSplitter</span> &#123;</span><br><span class="line">    <span class="comment">/** 单批目标字节数：留足余量，避免顶到 binlog_stmt_cache_size（默认 32KB） */</span></span><br><span class="line">    <span class="keyword">private</span> <span class="keyword">static</span> <span class="keyword">final</span> <span class="type">long</span> <span class="variable">TARGET_BYTES</span> <span class="operator">=</span> <span class="number">4</span> * <span class="number">1024</span> * <span class="number">1024</span>;</span><br><span class="line">    <span class="keyword">private</span> <span class="keyword">static</span> <span class="keyword">final</span> <span class="type">long</span> <span class="variable">ROW_OVERHEAD</span> <span class="operator">=</span> <span class="number">64</span>; <span class="comment">// 事件头、行头、位图等</span></span><br><span class="line"></span><br><span class="line">    <span class="comment">/** 估算单行 binlog 行事件体积：所有列长度之和 + 固定开销，再乘一个保守系数 */</span></span><br><span class="line">    <span class="keyword">public</span> <span class="keyword">static</span> <span class="type">long</span> <span class="title function_">estimateRowBytes</span><span class="params">(<span class="type">int</span> columnBytesSum)</span> &#123;</span><br><span class="line">        <span class="keyword">return</span> (<span class="type">long</span>) ((columnBytesSum + ROW_OVERHEAD) * <span class="number">1.2</span>);</span><br><span class="line">    &#125;</span><br><span class="line"></span><br><span class="line">    <span class="keyword">public</span> <span class="keyword">static</span> &lt;T&gt; List&lt;List&lt;T&gt;&gt; <span class="title function_">split</span><span class="params">(List&lt;T&gt; rows, <span class="type">int</span> columnBytesSum)</span> &#123;</span><br><span class="line">        <span class="type">long</span> <span class="variable">per</span> <span class="operator">=</span> estimateRowBytes(columnBytesSum);</span><br><span class="line">        <span class="type">int</span> <span class="variable">batch</span> <span class="operator">=</span> (<span class="type">int</span>) Math.max(<span class="number">1</span>, TARGET_BYTES / per);</span><br><span class="line">        List&lt;List&lt;T&gt;&gt; out = <span class="keyword">new</span> <span class="title class_">ArrayList</span>&lt;&gt;();</span><br><span class="line">        <span class="keyword">for</span> (<span class="type">int</span> <span class="variable">i</span> <span class="operator">=</span> <span class="number">0</span>; i &lt; rows.size(); i += batch) &#123;</span><br><span class="line">            out.add(rows.subList(i, Math.min(rows.size(), i + batch)));</span><br><span class="line">        &#125;</span><br><span class="line">        <span class="keyword">return</span> out;</span><br><span class="line">    &#125;</span><br><span class="line">&#125;</span><br></pre></td></tr></table></figure>
+
+<p>注意 <code>TARGET_BYTES</code> 取 4MB 不是因为 4MB 是硬限制，而是：<strong>拆得足够小，才能让 <code>Binlog_cache_disk_use</code> 掉下来，同时把主从复制延迟的尖峰削平</strong>。如果你把 <code>binlog_cache_size</code> 设在 32KB（默认），任何超过 32KB 的事务都会落盘——这时要么接受「每事务一次临时文件」，要么把缓存调到 4~8MB 并接受内存账，两者取其一，别装作不存在。</p>
+<h3 id="6-2-别把「非事务」混进大事务"><a href="#6-2-别把「非事务」混进大事务" class="headerlink" title="6.2 别把「非事务」混进大事务"></a>6.2 别把「非事务」混进大事务</h3><figure class="highlight java"><table><tr><td class="gutter"><pre><span class="line">1</span><br><span class="line">2</span><br><span class="line">3</span><br><span class="line">4</span><br><span class="line">5</span><br></pre></td><td class="code"><pre><span class="line"><span class="meta">@Transactional</span></span><br><span class="line"><span class="keyword">public</span> <span class="keyword">void</span> <span class="title function_">importAll</span><span class="params">(List&lt;Row&gt; rows)</span> &#123;</span><br><span class="line">    jdbc.batchUpdate(<span class="string">&quot;INSERT INTO t_innodb ...&quot;</span>, rows);   <span class="comment">// 可回滚，走事务缓存</span></span><br><span class="line">    myisamDao.insert(rows);                               <span class="comment">// 非事务，走语句缓存且立刻写</span></span><br><span class="line">&#125;</span><br></pre></td></tr></table></figure>
+
+<p>这种写法在混合引擎下是「双缓存同时膨胀」。治理顺序：</p>
+<ol>
+<li><strong>先治本</strong>：MyISAM&#x2F;MEMORY 表迁 InnoDB，或者把临时中间结果放 Redis&#x2F;本地内存，不进 SQL；</li>
+<li><strong>再拆批</strong>：即使都是 InnoDB，也把 10 万行的批量操作拆成 500~2000 行一批，用循环 + 独立事务；</li>
+<li><strong>最后才考虑调缓存</strong>：把 <code>binlog_cache_size</code>&#x2F;<code>binlog_stmt_cache_size</code> 调到 4~8MB，并同步核算 <code>max_connections × 单连接缓存</code> 的内存上限；</li>
+<li><strong>监控兜底</strong>：<code>Binlog_stmt_cache_disk_use</code> 窗口增量告警。</li>
+</ol>
+<h3 id="6-3-一个必须知道的「不可回滚」语义"><a href="#6-3-一个必须知道的「不可回滚」语义" class="headerlink" title="6.3 一个必须知道的「不可回滚」语义"></a>6.3 一个必须知道的「不可回滚」语义</h3><p>Java 侧如果用 <code>@Transactional</code> 包着一个「InnoDB + MyISAM」的混合写，一旦后面抛异常回滚：</p>
+<ul>
+<li>InnoDB 的改动回滚了；</li>
+<li>MyISAM 的改动<strong>不会回滚</strong>，且 binlog 里已经有它。</li>
+</ul>
+<p>所以<strong>混合引擎的写操作绝对不要放在同一个业务事务里</strong>，哪怕「看起来都在一个 <code>@Transactional</code> 方法里」。这条在代码评审里比任何缓存参数都值钱。</p>
+<hr>
+<h2 id="七、面试追问"><a href="#七、面试追问" class="headerlink" title="七、面试追问"></a>七、面试追问</h2><p><strong>Q1：binlog 为什么要两个缓存，一个不行吗？</strong><br>A：因为语句是否可回滚决定了事件何时必须写。可回滚的事务可以等 COMMIT 统一写；不可回滚的必须语句结束就写，否则 crash&#x2F;回滚会造成主从不一致。两套缓存对应两条写入时机，也对应两组上限与计数。</p>
+<p><strong>Q2：<code>Binlog_stmt_cache_disk_use</code> 很大，说明什么？</strong><br>A：说明非事务语句的 binlog 事件经常超过 <code>binlog_stmt_cache_size</code> 而溢写到临时文件。表现为 tmpdir 写放大、复制延迟尖峰，但不改变 binlog 总量。根因通常是单条语句改行数太多，或大事务里混写非事务表。</p>
+<p><strong>Q3：能不能直接把 <code>binlog_stmt_cache_size</code> 调成 1G？</strong><br>A：不能这么干。缓存是按连接懒分配的，1G × 几千连接的潜在内存不可接受；而且单条语句可能远超 1G。正确做法是限制单条语句的体量，把缓存当缓冲而不是当仓库。</p>
+<p><strong>Q4：临时文件会不会影响从库？</strong><br>A：临时文件本身只在主库，用于中转；影响从库的是两件事：一是主库因为临时文件 IO 慢导致 binlog 输出慢、从库延迟；二是溢出把 <code>tmpdir</code> 写满会让主库事务失败，从库随即断流。</p>
+<p><strong>Q5：ROW 格式下还会有语句缓存问题吗？</strong><br>A：会。是否走语句缓存取决于<strong>表的引擎是否支持事务</strong>，与 binlog_format 无关。只是 ROW 格式下行事件更大，更容易触发溢出。</p>
+<hr>
+<h2 id="小结"><a href="#小结" class="headerlink" title="小结"></a>小结</h2><ul>
+<li>binlog 有<strong>两套</strong>按连接懒分配的缓存：事务缓存 <code>binlog_cache_size</code>、语句缓存 <code>binlog_stmt_cache_size</code>；</li>
+<li>非事务语句（MyISAM&#x2F;MEMORY 等）的 binlog 事件<strong>语句结束即写</strong>，因为不可回滚，必须保证主从一致——代价是 binlog 里可能出现「半截事务」；</li>
+<li>溢出会写 <code>tmpdir</code> 临时文件，四个 <code>Binlog_*cache*</code> 计数器 + <code>performance_schema</code> 等待事件是主要观测手段；</li>
+<li>Java 侧治理顺序：<strong>混合引擎根治 → 按字节拆批 → 缓存参数核算 → 增量告警</strong>；</li>
+<li>记住一句话：<strong><code>binlog_stmt_cache</code> 的容量问题，永远是「语句太大」而不是「缓存太小」</strong>。</li>
+</ul>
+<p>下一篇我们聊 InnoDB 缓冲池的重启预热（<code>ib_buffer_pool</code> dump&#x2F;load）——同一个「重启之后慢半小时」的现象，那里是另一套账。</p>
+</article><div class="post-copyright"><div class="post-copyright__author"><span class="post-copyright-meta"><i class="fas fa-circle-user fa-fw"></i>文章作者: </span><span class="post-copyright-info"><a href="https://jiweidong.github.io">东哥</a></span></div><div class="post-copyright__type"><span class="post-copyright-meta"><i class="fas fa-square-arrow-up-right fa-fw"></i>文章链接: </span><span class="post-copyright-info"><a href="https://jiweidong.github.io/2026/12/30/mysql-binlog-stmt-cache-large-statement-deep-dive/">https://jiweidong.github.io/2026/12/30/mysql-binlog-stmt-cache-large-statement-deep-dive/</a></span></div><div class="post-copyright__notice"><span class="post-copyright-meta"><i class="fas fa-circle-exclamation fa-fw"></i>版权声明: </span><span class="post-copyright-info">本博客所有文章除特别声明外，均采用 <a href="https://creativecommons.org/licenses/by-nc-sa/4.0/" target="_blank">CC BY-NC-SA 4.0</a> 许可协议。转载请注明来源 <a href="https://jiweidong.github.io" target="_blank">东哥的技术博客</a>！</span></div></div><div class="tag_share"><div class="post-meta__tag-list"><a class="post-meta__tags" href="/tags/Java/">Java</a><a class="post-meta__tags" href="/tags/MySQL/">MySQL</a><a class="post-meta__tags" href="/tags/binlog/">binlog</a><a class="post-meta__tags" href="/tags/%E5%A4%8D%E5%88%B6/">复制</a><a class="post-meta__tags" href="/tags/binlog-stmt-cache/">binlog_stmt_cache</a><a class="post-meta__tags" href="/tags/%E5%A4%A7%E4%BA%8B%E5%8A%A1/">大事务</a></div><div class="post-share"><div class="social-share" data-image="/img/butterfly-icon.png" data-sites="facebook,x,wechat,weibo,qq"></div><link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/butterfly-extsrc@1.1.6/sharejs/dist/css/share.min.css" media="print" onload="this.media='all'"><script src="https://cdn.jsdelivr.net/npm/butterfly-extsrc@1.1.6/sharejs/dist/js/social-share.min.js" defer></script></div></div><nav class="pagination-post" id="pagination"><a class="pagination-related" href="/2026/12/30/mysql-innodb-buffer-pool-dump-load-warmup-deep-dive/" title="【MySQL 运维】InnoDB 缓冲池预热与 dump/load 深度实战：重启之后那半小时慢查询从哪来"><div class="cover" style="background: var(--default-bg-color)"></div><div class="info"><div class="info-1"><div class="info-item-1">上一篇</div><div class="info-item-2">【MySQL 运维】InnoDB 缓冲池预热与 dump/load 深度实战：重启之后那半小时慢查询从哪来</div></div><div class="info-2"><div class="info-item-1">【MySQL 运维】InnoDB 缓冲池预热与 dump&#x2F;load 深度实战：重启之后那半小时慢查询从哪来前言：重启 3 分钟，恢复 3 小时一条很经典的故障曲线： 1234T+0     主库重启（升级/改参数/宿主机维护）T+1m    实例起来了，监控全绿，QPS 正常T+2m    P99 从 12ms 涨到 380ms，慢日志每分钟几百条T+40m   P99 慢慢回落  监控上唯一明显的变化是：Innodb_buffer_pool_reads（物理读）在重启瞬间起了一个陡峭的尖峰，而 Innodb_buffer_pool_read_requests（逻辑读）几乎没变。 原因很朴素：InnoDB 的缓冲池是内存里的，重启就没了。一个 100GB 的缓冲池，重启后全部是空的，业务要读的每一页都得从表空间文件重新读上来。这就是「冷启动」——不是 JVM 的那种冷启动，而是存储引擎的。 麻烦的是，这件事监控上不报错、实例也不慢得离谱，只是 P99 悄悄变差 20 倍、磁盘 IO 打满、从库开始延迟。业务侧体感就是「发版后半小时特别卡」。 InnoDB 其实内置了应对...</div></div></div></a><a class="pagination-related" href="/2026/12/29/mysql-document-store-x-protocol-java-deep-practice/" title="【MySQL 9】Document Store 与 X Protocol 深度实战：文档模型、X DevAPI Java 与 33060 端口治理"><div class="cover" style="background: var(--default-bg-color)"></div><div class="info text-right"><div class="info-1"><div class="info-item-1">下一篇</div><div class="info-item-2">【MySQL 9】Document Store 与 X Protocol 深度实战：文档模型、X DevAPI Java 与 33060 端口治理</div></div><div class="info-2"><div class="info-item-1">【MySQL 9】Document Store 与 X Protocol 深度实战前言如果你在 MySQL 上做「半结构化数据」的存储，大概率会面临同一个选择：  用 JSON 列 + 应用层拼 SQL； 引入 MongoDB； 用 MySQL 8 之后自带的 Document Store（文档存储），通过 X Protocol（33060 端口） 读写。  第三条路经常被忽略，原因很实在：mysqlsh 用得少、X Protocol 的资料少、网上教程全是 db.collection.find() 三行 demo。但它在两种场景下确实有价值：  不想为一个模块引入 MongoDB，希望 JSON 文档和现有关系表在同一个实例、同一个备份、同一套权限体系里； 已经装了 MySQL Shell（很多 DBA 用它做 util.checkForServerUpgrade()、dba.createCluster()），那么 33060 端口其实已经开着了——只是没人管。  本文讲清楚四件事：  Document Store 的存储真相（它就是表，而且是特定的表结构）； X Protoc...</div></div></div></a></nav><div class="relatedPosts"><div class="headline"><i class="fas fa-thumbs-up fa-fw"></i><span>相关推荐</span></div><div class="relatedPosts-list"><a class="pagination-related" href="/2026/12/10/mysql-binlog-row-image-minimal-noblob-full-deep-dive/" title="【MySQL 底层】binlog_row_image 深度解析：MINIMAL、NOBLOB 与 FULL 如何悄悄改变复制与 CDC"><div class="cover" style="background: var(--default-bg-color)"></div><div class="info text-center"><div class="info-1"><div class="info-item-1"><i class="far fa-calendar-alt fa-fw"></i> 2026-12-10</div><div class="info-item-2">【MySQL 底层】binlog_row_image 深度解析：MINIMAL、NOBLOB 与 FULL 如何悄悄改变复制与 CDC</div></div><div class="info-2"><div class="info-item-1">【MySQL 底层】binlog_row_image 深度解析前言大多数团队对 binlog 的认知停在「ROW 格式比 STATEMENT 安全」这一层，于是把 binlog_format=ROW 当成终点。但 ROW 格式内部还有一个更细的开关：binlog_row_image，它决定了一条 ROW event 里到底携带哪些列。 这个参数默认值是 FULL，所以很多人从没注意过它。可一旦有人为了「省 binlog 空间、省跨机房带宽」把它改成 MINIMAL，事故往往在几周后才浮现：Canal 同步到 Elasticsearch 的文档字段莫名变空、下游缓存被半行数据覆盖、Debezium 抛 NullPointerException、从库回放报 1032 Can&#39;t find record。 这篇文章把 binlog_row_image 拆到底：它写什么、为什么这么写、改了会破坏谁、以及 Java 侧怎么防。  一、先看清楚一条 UPDATE 在 binlog 里长什么样ROW 格式下，一条 UPDATE t SET b=2 WHERE id=1 会写成三个 ev...</div></div></div></a><a class="pagination-related" href="/2026/12/14/mysql-binlog-commit-order-dependency-deep-dive/" title="【MySQL 底层】提交顺序与从库回放依赖：last_committed 是怎么决定并行度的"><div class="cover" style="background: var(--default-bg-color)"></div><div class="info text-center"><div class="info-1"><div class="info-item-1"><i class="far fa-calendar-alt fa-fw"></i> 2026-12-14</div><div class="info-item-2">【MySQL 底层】提交顺序与从库回放依赖：last_committed 是怎么决定并行度的</div></div><div class="info-2"><div class="info-item-1">【MySQL 底层】提交顺序与从库回放依赖：last_committed 是怎么决定并行度的前言「从库延迟高，把 replica_parallel_workers 从 4 调到 16」——这是最常见的错误优化。很多团队调完之后发现延迟没降，CPU 反而上去了。原因是：从库的并行度不是由 worker 数量决定的，而是由主库 binlog 里写的依赖关系决定的。worker 再多，如果每个事务的 last_committed 都等于前一个事务的 sequence_number，那它们只能串行。 这篇拆开讲：last_committed &#x2F; sequence_number 到底是什么、主库用哪种策略算它、WRITESET 为什么能提升并行度、以及为什么你的库永远「并行不起来」。 一、两个数字：写在 GTID event 里的依赖MySQL 5.7 之后，每个事务的 GTID_LOG_EVENT 里带两个字段：    字段 含义    sequence_number 该事务在 binlog 中的逻辑序号，单调递增，从 1 开始   last_committed 该事务依赖的「...</div></div></div></a><a class="pagination-related" href="/2026/12/26/mysql-parallel-scan-ddl-replication-deep-dive/" title="【MySQL 底层】MySQL 的四种「并行」深度解析：并行复制、并行扫描、并行 DDL，以及它没有的并行查询"><div class="cover" style="background: var(--default-bg-color)"></div><div class="info text-center"><div class="info-1"><div class="info-item-1"><i class="far fa-calendar-alt fa-fw"></i> 2026-12-26</div><div class="info-item-2">【MySQL 底层】MySQL 的四种「并行」深度解析：并行复制、并行扫描、并行 DDL，以及它没有的并行查询</div></div><div class="info-2"><div class="info-item-1">【MySQL 底层】MySQL 的四种「并行」深度解析前言面试里问「MySQL 支持并行查询吗？」，答案经常在两个极端之间摇摆：有人说「8.0 支持并行」，有人说「MySQL 单线程，没有并行」。两种说法都不完整。 MySQL 社区版的「并行」是按场景切开的四块，能力边界各不相同：    并行形态 相关参数 并行对象 社区版是否有    并行复制 replica_parallel_workers、replica_parallel_type 从库回放 binlog 事务 ✅   并行扫描 innodb_parallel_read_threads COUNT(*)（无 WHERE）、CHECK TABLE ✅   并行 DDL innodb_ddl_threads、innodb_ddl_buffer_size 二级索引构建的扫描&#x2F;排序阶段 ✅（8.0.27+）   并行查询执行 max_parallel_workers_per_gather 之类 单条 SQL 的算子级并行 ❌   最后一行是关键：PostgreSQL 有 Gather 节点、有并行哈希连接、并行聚合；My...</div></div></div></a><a class="pagination-related" href="/2026/12/11/mysql-binlog-event-binary-format-parser-deep-dive/" title="【MySQL 底层】binlog 事件二进制格式深度解析：19 字节头、TABLE_MAP、行事件位图与自研解析器"><div class="cover" style="background: var(--default-bg-color)"></div><div class="info text-center"><div class="info-1"><div class="info-item-1"><i class="far fa-calendar-alt fa-fw"></i> 2026-12-11</div><div class="info-item-2">【MySQL 底层】binlog 事件二进制格式深度解析：19 字节头、TABLE_MAP、行事件位图与自研解析器</div></div><div class="info-2"><div class="info-item-1">【MySQL 底层】binlog 事件二进制格式深度解析前言用 Canal、Debezium 的人很多，能说清 binlog 里一个字节代表什么的人很少。平时这没关系，直到有一天：  CDC 任务把某个 DECIMAL(18,4) 解析成了 1234.56780001，对账差了 0.003%； 一个 UPDATE 只带主键和变更列，下游把其余字段覆盖成了 NULL（这就是 binlog_row_image=MINIMAL 的经典事故）； 明明显式开了 binlog_checksum=CRC32，自研解析器读出来的每个字段都偏移 4 个字节。  这三个问题的根因都在同一层：你以为了解 binlog 的语义，其实你只知道它的名字。这篇文章从字节开始，把 binlog 的事件格式拆一遍，最后给一个能跑的 Java 解析骨架。 一句话先给结论：binlog 是小端整数 + 大端时间位域 + 两种位图 + 一套 packed 变长整数拼起来的事件流，任何一个细节错位，后面全错。  一、文件级结构：只有四件事一个 binlog 文件长这样： 1234┌────────────┬───────...</div></div></div></a><a class="pagination-related" href="/2026/11/16/mysql-relay-log-parallel-replay-deep-dive/" title="【MySQL 底层】中继日志与并行回放深度解析：MTS、WRITESET 与复制延迟治理"><div class="cover" style="background: var(--default-bg-color)"></div><div class="info text-center"><div class="info-1"><div class="info-item-1"><i class="far fa-calendar-alt fa-fw"></i> 2026-11-16</div><div class="info-item-2">【MySQL 底层】中继日志与并行回放深度解析：MTS、WRITESET 与复制延迟治理</div></div><div class="info-2"><div class="info-item-1">【MySQL 底层】中继日志与并行回放深度解析一、前言主从延迟是 Java 后端最熟悉的故障之一：下单成功、立刻查订单查不到；缓存刚删、从库又读回旧值。大多数人第一反应是「加 replica_parallel_workers」，但调完发现延迟没降，甚至更严重——因为没搞清并行回放的边界在哪。 replica_parallel_workers=8 不等于 8 倍吞吐。能不能并行，取决于主库写 binlog 时有没有把「事务之间的依赖关系」标出来；从库只是按标记执行。而 relay log 的落盘、coordinator 的分发、worker 的提交顺序，又各自有独立的瓶颈。 本文按「主库怎么标 → 从库怎么落 → coordinator 怎么分 → worker 怎么放」这条链路拆开讲，最后给出延迟归因方法与 Java 侧治理代码。   二、复制链路全景123456主库  ├─ 事务提交 → binlog（含 last_committed / sequence_number）  └─ dump thread ──网络──▶ 从库                           ...</div></div></div></a><a class="pagination-related" href="/2026/11/20/mysql-binlog-transaction-compression-deep-dive/" title="【MySQL 底层】binlog 事务压缩深度解析：Transaction_payload 事件、压缩比与 CDC 断链风险"><div class="cover" style="background: var(--default-bg-color)"></div><div class="info text-center"><div class="info-1"><div class="info-item-1"><i class="far fa-calendar-alt fa-fw"></i> 2026-11-20</div><div class="info-item-2">【MySQL 底层】binlog 事务压缩深度解析：Transaction_payload 事件、压缩比与 CDC 断链风险</div></div><div class="info-2"><div class="info-item-1">【MySQL 底层】binlog 事务压缩深度解析前言MySQL 8.0.20 引入了一个很容易被忽略、但在大规模写入场景下收益极高的特性：binary log transaction compression（二进制日志事务压缩）。 它解决的是一个非常具体的问题：一条 UPDATE 改 1 万行，binlog 里就要写 1 万个 row event；一个大事务动辄几百 MB。这些字节要落盘、要跨机房传输、要被从库重放、要被 CDC 消费。压缩能把这部分成本直接砍掉一半以上。 但它的代价也很实在：CPU 要压缩和解压、CDC 工具可能直接读不懂、大事务在复制链路上会变成一个”黑盒事件”。这篇文章从事件结构讲到生产落地，最后给出 Java 侧的观测和验证代码。 一、压缩到底压的是什么1.1 压缩单位是「事务」，不是「事件」这一点是理解全部行为的前提。开启 binlog_transaction_compression=ON 之后，MySQL 在事务提交、把 binlog cache 写入 binlog 文件时，会把这个事务内除 GTID 之外的绝大多数事件打包、压缩，然后写成一个单独的...</div></div></div></a></div></div></div><div class="aside-content" id="aside-content"><div class="card-widget card-info text-center"><div class="avatar-img"><img src="/img/butterfly-icon.png" onerror="this.onerror=null;this.src='/img/friend_404.gif'" alt="avatar"/></div><div class="author-info-name">东哥</div><div class="author-info-description">Java、SpringBoot、后端技术分享</div><div class="site-data"><a href="/archives/"><div class="headline">文章</div><div class="length-num">1152</div></a><a href="/tags/"><div class="headline">标签</div><div class="length-num">1286</div></a><a href="/categories/"><div class="headline">分类</div><div class="length-num">280</div></a></div><a id="card-info-btn" target="_blank" rel="noopener" href="https://github.com/jiweidong"><i class="fab fa-github"></i><span>关注我</span></a><div class="card-info-social-icons"><a class="social-icon" href="https://github.com/jiweidong" target="_blank" title="GitHub"><i class="fab fa-github" style="color: #24292e;"></i></a></div></div><div class="card-widget card-announcement"><div class="item-headline"><i class="fas fa-bullhorn fa-shake"></i><span>公告</span></div><div class="announcement_content">欢迎来到我的博客！分享技术和生活。</div></div><div class="sticky_layout"><div class="card-widget" id="card-toc"><div class="item-headline"><i class="fas fa-stream"></i><span>目录</span><span class="toc-percentage"></span></div><div class="toc-content"><ol class="toc"><li class="toc-item toc-level-1"><a class="toc-link" href="#%E3%80%90MySQL-%E5%BA%95%E5%B1%82%E3%80%91binlog-stmt-cache-%E6%B7%B1%E5%BA%A6%E8%A7%A3%E6%9E%90%EF%BC%9A%E9%9D%9E%E4%BA%8B%E5%8A%A1%E8%AF%AD%E5%8F%A5%E7%9A%84%E8%AF%AD%E5%8F%A5%E7%BA%A7%E7%BC%93%E5%AD%98%E3%80%81%E4%B8%B4%E6%97%B6%E6%96%87%E4%BB%B6%E8%90%BD%E7%9B%98%E4%B8%8E%E5%A4%A7%E8%AF%AD%E5%8F%A5%E6%8B%86%E6%89%B9"><span class="toc-number">1.</span> <span class="toc-text">【MySQL 底层】binlog_stmt_cache 深度解析：非事务语句的语句级缓存、临时文件落盘与大语句拆批</span></a><ol class="toc-child"><li class="toc-item toc-level-2"><a class="toc-link" href="#%E5%89%8D%E8%A8%80%EF%BC%9A%E4%B8%80%E5%8F%B0%E4%BB%8E%E5%BA%93%E5%BB%B6%E8%BF%9F-40-%E5%88%86%E9%92%9F%EF%BC%8C%E6%9C%80%E5%90%8E%E6%9F%A5%E5%88%B0%E4%BA%86%E4%B8%80%E5%BC%A0-MyISAM-%E8%A1%A8"><span class="toc-number">1.1.</span> <span class="toc-text">前言：一台从库延迟 40 分钟，最后查到了一张 MyISAM 表</span></a></li><li class="toc-item toc-level-2"><a class="toc-link" href="#%E4%B8%80%E3%80%81%E5%85%88%E5%88%86%E6%B8%85%EF%BC%9Abinlog-%E7%9A%84%E4%B8%A4%E5%A5%97%E7%BC%93%E5%AD%98"><span class="toc-number">1.2.</span> <span class="toc-text">一、先分清：binlog 的两套缓存</span></a></li><li class="toc-item toc-level-2"><a class="toc-link" href="#%E4%BA%8C%E3%80%81%E4%B8%BA%E4%BB%80%E4%B9%88%E9%9D%9E%E4%BA%8B%E5%8A%A1%E8%AF%AD%E5%8F%A5%E5%BF%85%E9%A1%BB%E3%80%8C%E7%AB%8B%E5%88%BB%E5%86%99%E3%80%8D"><span class="toc-number">1.3.</span> <span class="toc-text">二、为什么非事务语句必须「立刻写」</span></a></li><li class="toc-item toc-level-2"><a class="toc-link" href="#%E4%B8%89%E3%80%81%E8%A3%85%E4%B8%8D%E4%B8%8B%E4%BC%9A%E6%80%8E%E6%A0%B7%EF%BC%9A%E4%B8%B4%E6%97%B6%E6%96%87%E4%BB%B6%E4%B8%8E%E5%9B%9B%E4%B8%AA%E8%AE%A1%E6%95%B0%E5%99%A8"><span class="toc-number">1.4.</span> <span class="toc-text">三、装不下会怎样：临时文件与四个计数器</span></a></li><li class="toc-item toc-level-2"><a class="toc-link" href="#%E5%9B%9B%E3%80%81%E4%BA%94%E4%B8%AA%E5%B8%B8%E8%A7%81%E8%AF%AF%E8%A7%A3%E4%B8%8E%E5%9D%91"><span class="toc-number">1.5.</span> <span class="toc-text">四、五个常见误解与坑</span></a></li><li class="toc-item toc-level-2"><a class="toc-link" href="#%E4%BA%94%E3%80%81%E8%A7%82%E6%B5%8B%EF%BC%9ASQL-Micrometer"><span class="toc-number">1.6.</span> <span class="toc-text">五、观测：SQL + Micrometer</span></a></li><li class="toc-item toc-level-2"><a class="toc-link" href="#%E5%85%AD%E3%80%81Java-%E4%BE%A7%E6%B2%BB%E7%90%86%EF%BC%9A%E6%8A%8A%E5%A4%A7%E8%AF%AD%E5%8F%A5%E6%8B%86%E5%BC%80"><span class="toc-number">1.7.</span> <span class="toc-text">六、Java 侧治理：把大语句拆开</span></a><ol class="toc-child"><li class="toc-item toc-level-3"><a class="toc-link" href="#6-1-%E6%8C%89%E4%BC%B0%E7%AE%97%E5%AD%97%E8%8A%82%E6%8B%86%E6%89%B9"><span class="toc-number">1.7.1.</span> <span class="toc-text">6.1 按估算字节拆批</span></a></li><li class="toc-item toc-level-3"><a class="toc-link" href="#6-2-%E5%88%AB%E6%8A%8A%E3%80%8C%E9%9D%9E%E4%BA%8B%E5%8A%A1%E3%80%8D%E6%B7%B7%E8%BF%9B%E5%A4%A7%E4%BA%8B%E5%8A%A1"><span class="toc-number">1.7.2.</span> <span class="toc-text">6.2 别把「非事务」混进大事务</span></a></li><li class="toc-item toc-level-3"><a class="toc-link" href="#6-3-%E4%B8%80%E4%B8%AA%E5%BF%85%E9%A1%BB%E7%9F%A5%E9%81%93%E7%9A%84%E3%80%8C%E4%B8%8D%E5%8F%AF%E5%9B%9E%E6%BB%9A%E3%80%8D%E8%AF%AD%E4%B9%89"><span class="toc-number">1.7.3.</span> <span class="toc-text">6.3 一个必须知道的「不可回滚」语义</span></a></li></ol></li><li class="toc-item toc-level-2"><a class="toc-link" href="#%E4%B8%83%E3%80%81%E9%9D%A2%E8%AF%95%E8%BF%BD%E9%97%AE"><span class="toc-number">1.8.</span> <span class="toc-text">七、面试追问</span></a></li><li class="toc-item toc-level-2"><a class="toc-link" href="#%E5%B0%8F%E7%BB%93"><span class="toc-number">1.9.</span> <span class="toc-text">小结</span></a></li></ol></li></ol></div></div><div class="card-widget card-recent-post"><div class="item-headline"><i class="fas fa-history"></i><span>最新文章</span></div><div class="aside-list"><div class="aside-list-item no-cover"><div class="content"><a class="title" href="/2026/12/30/llm-inference-cold-start-elastic-scaling-deep-dive/" title="【AI 体系】LLM 推理冷启动与弹性缩容深度解析：权重加载、GPU 预热与 scale-to-zero 的成本账">【AI 体系】LLM 推理冷启动与弹性缩容深度解析：权重加载、GPU 预热与 scale-to-zero 的成本账</a><time datetime="2026-12-30T00:40:00.000Z" title="发表于 2026-12-30 08:40:00">2026-12-30</time></div></div><div class="aside-list-item no-cover"><div class="content"><a class="title" href="/2026/12/30/java-llm-prompt-compression-llmlingua-deep-practice/" title="【Java AI】Prompt 压缩深度实战：LLMLingua 类 token 级压缩、信息损失评测与 Java 落地">【Java AI】Prompt 压缩深度实战：LLMLingua 类 token 级压缩、信息损失评测与 Java 落地</a><time datetime="2026-12-30T00:30:00.000Z" title="发表于 2026-12-30 08:30:00">2026-12-30</time></div></div><div class="aside-list-item no-cover"><div class="content"><a class="title" href="/2026/12/30/jvm-lambdaform-methodhandle-runtime-compile-deep-dive/" title="【JVM 底层】LambdaForm 深度解析：方法句柄背后的运行时字节码、hidden class 与 CodeCache 账本">【JVM 底层】LambdaForm 深度解析：方法句柄背后的运行时字节码、hidden class 与 CodeCache 账本</a><time datetime="2026-12-30T00:20:00.000Z" title="发表于 2026-12-30 08:20:00">2026-12-30</time></div></div><div class="aside-list-item no-cover"><div class="content"><a class="title" href="/2026/12/30/mysql-innodb-buffer-pool-dump-load-warmup-deep-dive/" title="【MySQL 运维】InnoDB 缓冲池预热与 dump/load 深度实战：重启之后那半小时慢查询从哪来">【MySQL 运维】InnoDB 缓冲池预热与 dump/load 深度实战：重启之后那半小时慢查询从哪来</a><time datetime="2026-12-30T00:10:00.000Z" title="发表于 2026-12-30 08:10:00">2026-12-30</time></div></div><div class="aside-list-item no-cover"><div class="content"><a class="title" href="/2026/12/30/mysql-binlog-stmt-cache-large-statement-deep-dive/" title="【MySQL 底层】binlog_stmt_cache 深度解析：非事务语句的语句级缓存、临时文件落盘与大语句拆批">【MySQL 底层】binlog_stmt_cache 深度解析：非事务语句的语句级缓存、临时文件落盘与大语句拆批</a><time datetime="2026-12-30T00:00:00.000Z" title="发表于 2026-12-30 08:00:00">2026-12-30</time></div></div></div></div></div></div></main><footer id="footer"><div class="footer-other"><div class="footer-copyright"><span class="copyright">&copy;&nbsp;2025 - 2026 By 东哥</span></div><div class="footer_custom_text"><div style="line-height: 1.8;">
+  <span>❤️ 分享Java、SpringBoot、后端技术</span><br>
+  <span><a href="https://github.com/jiweidong/" target="_blank" rel="noopener">京ICP备2026000001号</a></span><br>
+  <span><a href="https://github.com/jiweidong" target="_blank" rel="noopener">GitHub</a> | 
+  <a href="/sitemap.xml" target="_blank">站点地图</a></span>
+</div>
+</div></div></footer></div><div id="rightside"><div id="rightside-config-hide"><button id="readmode" type="button" title="阅读模式"><i class="fas fa-book-open"></i></button><button id="darkmode" type="button" title="日间和夜间模式切换"><i class="fas fa-adjust"></i></button><button id="hide-aside-btn" type="button" title="单栏和双栏切换"><i class="fas fa-arrows-alt-h"></i></button></div><div id="rightside-config-show"><button id="rightside-config" type="button" title="设置"><i class="fas fa-cog fa-spin"></i></button><button class="close" id="mobile-toc-button" type="button" title="目录"><i class="fas fa-list-ul"></i></button><button id="go-up" type="button" title="回到顶部"><span class="scroll-percent"></span><i class="fas fa-arrow-up"></i></button></div></div><div><script src="/js/utils.js?v=5.6.1"></script><script src="/js/main.js?v=5.6.1"></script><div class="js-pjax"></div><script async data-pjax src="//busuanzi.ibruce.info/busuanzi/2.3/busuanzi.pure.mini.js"></script></div></body></html>
