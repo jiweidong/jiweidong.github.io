@@ -1,0 +1,411 @@
+<!DOCTYPE html><html lang="zh-CN" data-theme="light"><head><meta charset="UTF-8"><meta http-equiv="X-UA-Compatible" content="IE=edge"><meta name="viewport" content="width=device-width, initial-scale=1.0,viewport-fit=cover"><title>【JVM 底层】HotSpot 自动向量化深度解析：SuperWord、循环展开与那些「写了也白写」的循环 | 东哥的技术博客</title><meta name="author" content="东哥"><meta name="copyright" content="东哥"><meta name="format-detection" content="telephone=no"><meta name="theme-color" content="#ffffff"><meta name="description" content="【JVM 底层】HotSpot 自动向量化深度解析前言先说一个反直觉的现象：同一个数组求和，用 Vector API 显式写能跑得很快；但你把循环写成”最标准的样子”，有时却一点没变快——C2 压根没有生成向量指令。 Compile 日志里显示方法被 C2 编译了、内联了、循环也展开了，可 PrintAssembly 出来的还是 add&#x2F;mov 一条一条地走。原因就在 SuperWord">
+<meta property="og:type" content="article">
+<meta property="og:title" content="【JVM 底层】HotSpot 自动向量化深度解析：SuperWord、循环展开与那些「写了也白写」的循环">
+<meta property="og:url" content="https://jiweidong.github.io/2026/12/31/jvm-superword-auto-vectorization-loop-unroll-deep-dive/index.html">
+<meta property="og:site_name" content="东哥的技术博客">
+<meta property="og:description" content="【JVM 底层】HotSpot 自动向量化深度解析前言先说一个反直觉的现象：同一个数组求和，用 Vector API 显式写能跑得很快；但你把循环写成”最标准的样子”，有时却一点没变快——C2 压根没有生成向量指令。 Compile 日志里显示方法被 C2 编译了、内联了、循环也展开了，可 PrintAssembly 出来的还是 add&#x2F;mov 一条一条地走。原因就在 SuperWord">
+<meta property="og:locale" content="zh_CN">
+<meta property="og:image" content="https://jiweidong.github.io/img/butterfly-icon.png">
+<meta property="article:published_time" content="2026-12-31T00:00:00.000Z">
+<meta property="article:modified_time" content="2026-12-31T00:06:42.765Z">
+<meta property="article:author" content="东哥">
+<meta property="article:tag" content="JIT">
+<meta property="article:tag" content="JVM">
+<meta property="article:tag" content="Java">
+<meta property="article:tag" content="性能调优">
+<meta name="twitter:card" content="summary">
+<meta name="twitter:image" content="https://jiweidong.github.io/img/butterfly-icon.png"><script type="application/ld+json">{
+  "@context": "https://schema.org",
+  "@type": "BlogPosting",
+  "headline": "【JVM 底层】HotSpot 自动向量化深度解析：SuperWord、循环展开与那些「写了也白写」的循环",
+  "url": "https://jiweidong.github.io/2026/12/31/jvm-superword-auto-vectorization-loop-unroll-deep-dive/",
+  "image": "https://jiweidong.github.io/img/butterfly-icon.png",
+  "datePublished": "2026-12-31T00:00:00.000Z",
+  "dateModified": "2026-12-31T00:06:42.765Z",
+  "author": [
+    {
+      "@type": "Person",
+      "name": "东哥",
+      "url": "https://jiweidong.github.io"
+    }
+  ]
+}</script><link rel="shortcut icon" href="/img/favicon.png"><link rel="canonical" href="https://jiweidong.github.io/2026/12/31/jvm-superword-auto-vectorization-loop-unroll-deep-dive/index.html"><link rel="preconnect" href="//cdn.jsdelivr.net"/><link rel="preconnect" href="//busuanzi.ibruce.info"/><link rel="stylesheet" href="/css/index.css?v=5.6.1"><link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/@fortawesome/fontawesome-free@7.3.1/css/all.min.css"><script>
+    (() => {
+      
+    const saveToLocal = {
+      set: (key, value, ttl) => {
+        const data = { value }
+
+        if (ttl != null) {
+          data.expiry = Date.now() + ttl * 86400000
+        }
+
+        localStorage.setItem(key, JSON.stringify(data))
+      },
+      get: key => {
+        const itemStr = localStorage.getItem(key)
+        if (!itemStr) return
+
+        try {
+          const data = JSON.parse(itemStr)
+
+          if (data.expiry && Date.now() > data.expiry) {
+            localStorage.removeItem(key)
+            return
+          }
+
+          return data.value
+        } catch {
+          localStorage.removeItem(key)
+        }
+      }
+    }
+
+    const scriptCache = new Map()
+    const cssCache = new Map()
+    window.btf = {
+      saveToLocal,
+      getScript: (url, attr = {}) => {
+        if (scriptCache.has(url)) {
+          return scriptCache.get(url)
+        }
+
+        const promise = new Promise((resolve, reject) => {
+          const script = document.createElement('script')
+
+          script.src = url
+          script.async = true
+
+          for (const key in attr) {
+            script.setAttribute(key, attr[key])
+          }
+
+          script.onload = resolve
+          script.onerror = reject
+
+          document.head.appendChild(script)
+        })
+
+        scriptCache.set(url, promise)
+
+        return promise
+      },
+      getCSS: (url, id) => {
+        if (cssCache.has(url)) {
+          return cssCache.get(url)
+        }
+
+        const promise = new Promise((resolve, reject) => {
+          const link = document.createElement('link')
+
+          link.rel = 'stylesheet'
+          link.href = url
+
+          if (id) {
+            link.id = id
+          }
+
+          link.onload = resolve
+          link.onerror = reject
+
+          document.head.appendChild(link)
+        })
+
+        cssCache.set(url, promise)
+
+        return promise
+      },
+      addGlobalFn: (key, fn, name = false, parent = window) => {
+        if (!false && key.startsWith('pjax')) return
+        const globalFn = parent.globalFn || {}
+        globalFn[key] = globalFn[key] || {}
+        globalFn[key][name || Object.keys(globalFn[key]).length] = fn
+        parent.globalFn = globalFn
+      }
+    }
+  
+      
+      const metaThemeColor = document.querySelector('meta[name="theme-color"]')
+      const activateDarkMode = () => {
+        document.documentElement.dataset.theme = 'dark'
+        if (metaThemeColor !== null) {
+          metaThemeColor.setAttribute('content', '#0d0d0d')
+        }
+      }
+      const activateLightMode = () => {
+        document.documentElement.dataset.theme = 'light'
+        if (metaThemeColor !== null) {
+          metaThemeColor.setAttribute('content', '#ffffff')
+        }
+      }
+
+      btf.activateDarkMode = activateDarkMode
+      btf.activateLightMode = activateLightMode
+
+      const theme = saveToLocal.get('theme')
+    
+          theme === 'dark' ? activateDarkMode() : theme === 'light' ? activateLightMode() : null
+        
+      
+      const asideStatus = saveToLocal.get('aside-status')
+      if (asideStatus !== undefined) {
+        document.documentElement.classList.toggle('hide-aside', asideStatus === 'hide')
+      }
+    
+      
+    const detectApple = () => {
+      if (/iPad|iPhone|iPod|Macintosh/.test(navigator.userAgent)) {
+        document.documentElement.classList.add('apple')
+      }
+    }
+    detectApple()
+  
+    })()
+  </script><script>const GLOBAL_CONFIG = {
+  root: '/',
+  algolia: undefined,
+  localSearch: undefined,
+  translate: undefined,
+  highlight: {"plugin":"highlight.js","highlightCopy":true,"highlightLang":true,"highlightHeightLimit":false,"highlightFullpage":false,"highlightMacStyle":false},
+  copy: {
+    success: '复制成功',
+    error: '复制失败',
+    noSupport: '浏览器不支持'
+  },
+  relativeDate: {
+    homepage: false,
+    post: false
+  },
+  runtime: '',
+  dateSuffix: {
+    just: '刚刚',
+    min: '分钟前',
+    hour: '小时前',
+    day: '天前',
+    month: '个月前'
+  },
+  copyright: undefined,
+  lightbox: 'null',
+  Snackbar: undefined,
+  infinitegrid: {
+    js: 'https://cdn.jsdelivr.net/npm/@egjs/infinitegrid@4.13.0/dist/infinitegrid.min.js',
+    buttonText: '加载更多'
+  },
+  isPhotoFigcaption: false,
+  islazyloadPlugin: false,
+  isAnchor: false,
+  percent: {
+    toc: true,
+    rightside: false,
+  },
+  autoDarkmode: false
+}</script><script id="config-diff">var GLOBAL_CONFIG_SITE = {
+  title: '【JVM 底层】HotSpot 自动向量化深度解析：SuperWord、循环展开与那些「写了也白写」的循环',
+  isHighlightShrink: false,
+  isToc: true,
+  pageType: 'post'
+}</script><link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/font-awesome/6.0.0-beta3/css/all.min.css"><meta name="generator" content="Hexo 8.1.2"></head><body><div id="sidebar"><div id="menu-mask"></div><div id="sidebar-menus"><div class="avatar-img text-center"><img src="/img/butterfly-icon.png" onerror="this.onerror=null;this.src='/img/friend_404.gif'" alt="avatar"/></div><div class="site-data text-center"><a href="/archives/"><div class="headline">文章</div><div class="length-num">1157</div></a><a href="/tags/"><div class="headline">标签</div><div class="length-num">1287</div></a><a href="/categories/"><div class="headline">分类</div><div class="length-num">280</div></a></div><div class="menus_items"><div class="menus_item"><a class="site-page" href="/"><i class="fa-fw fas fa-home"></i><span> 首页</span></a></div><div class="menus_item"><a class="site-page" href="/archives/"><i class="fa-fw fas fa-archive"></i><span> 归档</span></a></div><div class="menus_item"><a class="site-page" href="/categories/"><i class="fa-fw fas fa-folder-open"></i><span> 分类</span></a></div><div class="menus_item"><a class="site-page" href="/tags/"><i class="fa-fw fas fa-tags"></i><span> 标签</span></a></div><div class="menus_item"><a class="site-page" href="/about/"><i class="fa-fw fas fa-heart"></i><span> 关于</span></a></div></div></div></div><div class="post" id="body-wrap"><header class="post-bg" id="page-header"><nav id="nav"><span id="blog-info"><a class="nav-site-title" href="/"><span class="site-name">东哥的技术博客</span></a><a class="nav-page-title" href="/"><span class="site-name">【JVM 底层】HotSpot 自动向量化深度解析：SuperWord、循环展开与那些「写了也白写」的循环</span><span class="site-name"><i class="fa-solid fa-circle-arrow-left"></i><span>  返回首页</span></span></a></span><div id="menus"><div class="menus_items"><div class="menus_item"><a class="site-page" href="/"><i class="fa-fw fas fa-home"></i><span> 首页</span></a></div><div class="menus_item"><a class="site-page" href="/archives/"><i class="fa-fw fas fa-archive"></i><span> 归档</span></a></div><div class="menus_item"><a class="site-page" href="/categories/"><i class="fa-fw fas fa-folder-open"></i><span> 分类</span></a></div><div class="menus_item"><a class="site-page" href="/tags/"><i class="fa-fw fas fa-tags"></i><span> 标签</span></a></div><div class="menus_item"><a class="site-page" href="/about/"><i class="fa-fw fas fa-heart"></i><span> 关于</span></a></div></div><div id="toggle-menu"><span class="site-page"><i class="fas fa-bars fa-fw"></i></span></div></div></nav><div id="post-info"><h1 class="post-title">【JVM 底层】HotSpot 自动向量化深度解析：SuperWord、循环展开与那些「写了也白写」的循环</h1><div id="post-meta"><div class="meta-firstline"><span class="post-meta-date"><i class="far fa-calendar-alt fa-fw post-meta-icon"></i><span class="post-meta-label">发表于</span><time class="post-meta-date-created" datetime="2026-12-31T00:00:00.000Z" title="发表于 2026-12-31 08:00:00">2026-12-31</time><span class="post-meta-separator">|</span><i class="fas fa-history fa-fw post-meta-icon"></i><span class="post-meta-label">更新于</span><time class="post-meta-date-updated" datetime="2026-12-31T00:06:42.765Z" title="更新于 2026-12-31 08:06:42">2026-12-31</time></span><span class="post-meta-categories"><span class="post-meta-separator">|</span><i class="fas fa-inbox fa-fw post-meta-icon"></i><a class="post-meta-categories" href="/categories/JVM/">JVM</a></span></div><div class="meta-secondline"><span class="post-meta-separator">|</span><span class="post-meta-pv-cv" id="" data-flag-title=""><i class="far fa-eye fa-fw post-meta-icon"></i><span class="post-meta-label">浏览量:</span><span id="busuanzi_value_page_pv"><i class="fa-solid fa-spinner fa-spin"></i></span></span></div></div></div></header><main class="layout" id="content-inner"><div id="post"><article class="container post-content" id="article-container"><h1 id="【JVM-底层】HotSpot-自动向量化深度解析"><a href="#【JVM-底层】HotSpot-自动向量化深度解析" class="headerlink" title="【JVM 底层】HotSpot 自动向量化深度解析"></a>【JVM 底层】HotSpot 自动向量化深度解析</h1><h2 id="前言"><a href="#前言" class="headerlink" title="前言"></a>前言</h2><p>先说一个反直觉的现象：同一个数组求和，用 <strong>Vector API</strong> 显式写能跑得很快；但你把循环写成”最标准的样子”，有时却一点没变快——C2 压根没有生成向量指令。</p>
+<p>Compile 日志里显示方法被 C2 编译了、内联了、循环也展开了，可 <code>PrintAssembly</code> 出来的还是 <code>add</code>&#x2F;<code>mov</code> 一条一条地走。原因就在 <strong>SuperWord</strong>：HotSpot 的自动向量化不是”看到循环就向量化”，它有一串相当具体的门槛，踩中任意一条就放弃，而且<strong>放弃是静默的</strong>。</p>
+<p>这篇讲清楚四件事：C2 的循环优化流水线、SuperWord 的打包机制、不向量化的高频原因表、以及怎么验证到底有没有向量化。最后给一份”什么时候该上 Vector API”的判断。</p>
+<blockquote>
+<p>分工说明：<code>java-vector-api-simd-deep-dive.md</code> 讲的是<strong>显式</strong>向量（<code>jdk.incubator.vector</code> 的 API 与用法）；本篇讲的是<strong>隐式</strong>向量（C2 自己干），两者是”手动 vs 自动”的关系。</p>
+</blockquote>
+<h2 id="一、C2-里循环被处理的顺序"><a href="#一、C2-里循环被处理的顺序" class="headerlink" title="一、C2 里循环被处理的顺序"></a>一、C2 里循环被处理的顺序</h2><p>一个热点循环进来，C2 大致按这个顺序动手：</p>
+<figure class="highlight plaintext"><table><tr><td class="gutter"><pre><span class="line">1</span><br><span class="line">2</span><br></pre></td><td class="code"><pre><span class="line">解析 → 内联（关键）→ 循环识别（CountedLoop）→ 循环展开（unrolling）</span><br><span class="line">     → 范围检查消除（RCE）→ SuperWord 向量化 → 指令选择（x86_64.ad）→ 寄存器分配</span><br></pre></td></tr></table></figure>
+
+<p>几个要点：</p>
+<ol>
+<li><strong>循环必须先是”计数循环”（CountedLoop）</strong>。C2 靠 <code>PhaseIdealLoop</code> 识别形如 <code>for (int i = a; i &lt; b; i += c)</code> 的循环，并抽出 <code>TripCountNode</code>。<code>while (true) { if (cond) break; }</code>、<code>i</code> 在循环体里被改写、<code>long</code> 与 <code>int</code> 混用的边界判断，都可能让它认不出计数循环，后面的展开与向量化就都无从谈起。</li>
+<li><strong>展开在向量化之前</strong>。SuperWord 的做法是”先把标量循环展开成 k 份，再把 k 份里同型的操作打包成一个向量节点”。所以展开因子与向量宽度是同一件事的两面。</li>
+<li><strong>范围检查消除（RCE）是前置条件</strong>。如果每次迭代的数组下标都要单独做边界检查，SuperWord 要么放弃、要么退化成标量。经典的 <code>for (int i = 0; i &lt; a.length; i++)</code> 之所以友好，是因为 C2 能证明 <code>i &lt; a.length</code>，把检查提到循环外。</li>
+<li>最后才轮到平台指令：<code>AddVI</code> → <code>vpaddd</code>、<code>MulVF</code> → <code>vmulps</code>，宽度取决于 <code>UseAVX</code> 与 <code>MaxVectorSize</code>。</li>
+</ol>
+<h2 id="二、SuperWord-是怎么打包的"><a href="#二、SuperWord-是怎么打包的" class="headerlink" title="二、SuperWord 是怎么打包的"></a>二、SuperWord 是怎么打包的</h2><p>以 <code>int[]</code> 加法 <code>c[i] = a[i] + b[i]</code> 为例：</p>
+<ol>
+<li>循环展开成 8 份（AVX2 一个 256 位寄存器装 8 个 int）；</li>
+<li>把 8 个独立的 <code>LoadI</code> 节点合并成一个 <code>LoadVector</code>，8 个 <code>AddI</code> 合并成 <code>AddVI</code>，8 个 <code>StoreI</code> 合并成 <code>StoreVector</code>；</li>
+<li>这要求这 8 份之间<strong>没有依赖</strong>（不能是 <code>a[i] = a[i-1]</code> 这种跨迭代依赖），且 <code>a</code>、<code>b</code> 与 <code>c</code> 之间<strong>不能证明可能别名</strong>（写 <code>c</code> 会不会影响读 <code>a</code>）；</li>
+<li>归约（reduction）是特殊路径：<code>sum += a[i]</code> 这种”纵向变横向”的操作，需要 <code>SuperWordReductions</code>（默认开）支持，且只对整数加法&#x2F;乘法、min&#x2F;max 类成立。</li>
+</ol>
+<p>关于宽度，有两个 flag 值得知道：</p>
+<ul>
+<li><code>-XX:+UseSuperWord</code>（默认开）：关掉就只能靠内联与手工向量化；</li>
+<li><code>-XX:MaxVectorSize</code>：C2 允许的最大向量字节数。x86 上的默认值是 16（SSE 宽度），想用满 AVX2 的 256 位通常要显式设 <code>-XX:MaxVectorSize=32</code>，同时确认 <code>-XX:UseAVX</code> 是 3（AVX2）。<strong>不要照抄别人的参数</strong>，用 <code>-XX:+PrintFlagsFinal | grep -E &#39;MaxVectorSize|UseAVX&#39;</code> 看你这个 JDK 发行版的实际值——不同发行版、不同 JDK 版本默认值不一样。</li>
+<li><code>-XX:LoopUnrollLimit</code>（默认 60）：循环体节点数低于这个阈值才展开。循环体一复杂（比如里面塞了两次方法调用又没内联），就直接不展开了，自然也就没有向量化。</li>
+</ul>
+<h2 id="三、不向量化的高频原因（对照排查）"><a href="#三、不向量化的高频原因（对照排查）" class="headerlink" title="三、不向量化的高频原因（对照排查）"></a>三、不向量化的高频原因（对照排查）</h2><p>这张表是实战里最常用的，按命中率排序：</p>
+<table>
+<thead>
+<tr>
+<th>#</th>
+<th>原因</th>
+<th>代码特征</th>
+<th>处理方式</th>
+</tr>
+</thead>
+<tbody><tr>
+<td>1</td>
+<td>循环内有未内联的方法调用</td>
+<td>循环体调 <code>helper(i)</code>，helper 太大&#x2F;太热未内联</td>
+<td>让方法足够小、避免虚调用；用 <code>-XX:+PrintInlining</code> 确认</td>
+</tr>
+<tr>
+<td>2</td>
+<td>跨迭代依赖</td>
+<td><code>a[i] = a[i-1] + 1</code>、前缀和</td>
+<td>算法级改写（分块&#x2F;两趟），或显式 Vector API</td>
+</tr>
+<tr>
+<td>3</td>
+<td>可能别名</td>
+<td>两个数组参数 <code>void f(int[] a, int[] b)</code>，写 <code>a[i]</code> 读 <code>b[i]</code></td>
+<td>局部化（先把引用拷到 final 局部变量）、用 <code>System.arraycopy</code>、或改签名为不重叠语义</td>
+</tr>
+<tr>
+<td>4</td>
+<td>边界检查消不掉</td>
+<td><code>for (int i = 0; i &lt; n - 1; i++)</code> 访问 <code>a[i+1]</code>；<code>i</code> 类型混用</td>
+<td>上界直接用 <code>a.length</code>、保持 int 索引、必要时 <code>Objects.checkIndex</code> 提示范围</td>
+</tr>
+<tr>
+<td>5</td>
+<td>循环体有分支</td>
+<td>循环内 <code>if (a[i] &gt; 0)</code></td>
+<td>拆成两趟（过滤 + 计算）或显式掩码向量</td>
+</tr>
+<tr>
+<td>6</td>
+<td>浮点归约</td>
+<td><code>double sum = 0; sum += a[i]</code></td>
+<td><strong>不会向量化</strong>（浮点加法不满足结合律），除非用 min&#x2F;max 或显式 API</td>
+</tr>
+<tr>
+<td>7</td>
+<td>非计数循环</td>
+<td><code>while (it.hasNext())</code>、增强 for 遍历集合</td>
+<td>换成索引循环；集合遍历本来就不走这条路</td>
+</tr>
+<tr>
+<td>8</td>
+<td>对象&#x2F;装箱&#x2F;泛型</td>
+<td><code>List&lt;Integer&gt;</code>、<code>Optional</code>、<code>Stream</code></td>
+<td>原始类型数组</td>
+</tr>
+<tr>
+<td>9</td>
+<td>循环体过大</td>
+<td>超过 <code>LoopUnrollLimit</code> 的节点预算</td>
+<td>拆小循环体、提取不变式</td>
+</tr>
+<tr>
+<td>10</td>
+<td>内存语义访问</td>
+<td><code>ByteBuffer</code>、<code>Unsafe</code>、<code>MemorySegment</code>、跨步访问</td>
+<td>一般不走 SuperWord，考虑 <code>VarHandle</code>&#x2F;显式向量或布局调整</td>
+</tr>
+<tr>
+<td>11</td>
+<td>未编译&#x2F;去优化</td>
+<td>方法还在解释执行，或刚被去优化重编译</td>
+<td><code>-XX:+PrintCompilation</code> 看 <code>made not entrant</code></td>
+</tr>
+</tbody></table>
+<p>第 6 条值得单独强调：<strong>“浮点数组求和”是最容易以为被优化、实际没有的场景</strong>。原因不是 JIT 偷懒，而是 Java 语义要求 <code>(a+b)+c == a+(b+c)</code> 之外的结果不允许出现——向量化归约会改变加法顺序，因此默认被禁。要快就得自己承担重排精度：分块累加（lane 内累加再合并），结果与标量可能有末位差异。</p>
+<p>第 3 条也很常见：写一个工具方法 <code>static void add(int[] a, int[] b, int[] c)</code>，如果调用方可能传 <code>a == c</code>，C2 不能假设不重叠，向量化就没了。把 <code>a</code>、<code>b</code> 先赋给 <code>final</code> 局部变量有时能帮助别名分析（C2 对 final 局部引用的处理更”死”），但根治还是<strong>让调用方保证不重叠</strong>或者换成显式向量（显式向量的语义本身就声明了按元素独立）。</p>
+<h2 id="四、怎么验证：别猜，看汇编"><a href="#四、怎么验证：别猜，看汇编" class="headerlink" title="四、怎么验证：别猜，看汇编"></a>四、怎么验证：别猜，看汇编</h2><p>三层手段，从粗到细：</p>
+<ol>
+<li><strong><code>-XX:+PrintCompilation</code></strong>：确认目标方法被 C2（<code>4</code> 层）编译，且没有反复 <code>made not entrant</code>（说明在去优化，可能是 profile 变化或 uncommon trap）。</li>
+<li><strong><code>-XX:+PrintInlining</code></strong>：确认循环体里的调用真的内联了。没内联，后面全免谈。</li>
+<li><strong><code>-XX:+UnlockDiagnosticVMOptions -XX:+PrintAssembly</code></strong>（需要 hsdis 插件），或者更省事地用 <strong>JITWatch</strong> 看编译产物。搜这些指令判定有没有向量化：</li>
+</ol>
+<figure class="highlight plaintext"><table><tr><td class="gutter"><pre><span class="line">1</span><br><span class="line">2</span><br><span class="line">3</span><br><span class="line">4</span><br></pre></td><td class="code"><pre><span class="line">vpaddd  %ymm1,%ymm2,%ymm3      ; 8 × int32 加法</span><br><span class="line">vpmulld %ymm0,%ymm1,%ymm2      ; 8 × int32 乘法</span><br><span class="line">vaddps  %ymm1,%ymm2,%ymm3      ; 8 × float 加法</span><br><span class="line">vfmadd213ps ...                ; FMA</span><br></pre></td></tr></table></figure>
+
+<p>看到 <code>add</code>&#x2F;<code>mov</code> 一条条、没有 <code>v</code> 前缀的 256 位寄存器（<code>%ymm</code>），就是没向量化。看到 <code>%ymm</code> 但也别高兴太早，还得看循环是否正确（<code>-XX:+PrintAssembly</code> 里配合 <code>-XX:+PrintCompilation</code> 的方法名定位）。</p>
+<p>调试用的 <code>TraceSuperWord</code> 这类 flag 属于 develop 级别，<strong>只有 fastdebug 构建的 JDK 才有</strong>，生产环境的 product JDK 上大概率报 <code>Unrecognized VM option</code>。别把”我在网上看到这个参数”当成事实。</p>
+<h2 id="五、一个可复现的对比实验"><a href="#五、一个可复现的对比实验" class="headerlink" title="五、一个可复现的对比实验"></a>五、一个可复现的对比实验</h2><p>三个版本，同一个算法（数组点积，<code>int</code> 与 <code>float</code> 各一份）：</p>
+<figure class="highlight java"><table><tr><td class="gutter"><pre><span class="line">1</span><br><span class="line">2</span><br><span class="line">3</span><br><span class="line">4</span><br><span class="line">5</span><br><span class="line">6</span><br><span class="line">7</span><br><span class="line">8</span><br><span class="line">9</span><br><span class="line">10</span><br><span class="line">11</span><br><span class="line">12</span><br><span class="line">13</span><br><span class="line">14</span><br><span class="line">15</span><br><span class="line">16</span><br><span class="line">17</span><br><span class="line">18</span><br><span class="line">19</span><br><span class="line">20</span><br><span class="line">21</span><br><span class="line">22</span><br><span class="line">23</span><br><span class="line">24</span><br><span class="line">25</span><br><span class="line">26</span><br><span class="line">27</span><br></pre></td><td class="code"><pre><span class="line"><span class="comment">// 1) 标量，C2 可向量化</span></span><br><span class="line"><span class="keyword">static</span> <span class="type">int</span> <span class="title function_">dotScalar</span><span class="params">(<span class="type">int</span>[] a, <span class="type">int</span>[] b)</span> &#123;</span><br><span class="line">    <span class="type">int</span> <span class="variable">s</span> <span class="operator">=</span> <span class="number">0</span>;</span><br><span class="line">    <span class="keyword">for</span> (<span class="type">int</span> <span class="variable">i</span> <span class="operator">=</span> <span class="number">0</span>; i &lt; a.length; i++) s += a[i] * b[i];</span><br><span class="line">    <span class="keyword">return</span> s;</span><br><span class="line">&#125;</span><br><span class="line"></span><br><span class="line"><span class="comment">// 2) 浮点归约：语义上不允许重排，通常不会自动向量化</span></span><br><span class="line"><span class="keyword">static</span> <span class="type">double</span> <span class="title function_">sumFloat</span><span class="params">(<span class="type">float</span>[] a)</span> &#123;</span><br><span class="line">    <span class="type">double</span> <span class="variable">s</span> <span class="operator">=</span> <span class="number">0</span>;</span><br><span class="line">    <span class="keyword">for</span> (<span class="type">float</span> v : a) s += v;   <span class="comment">// 增强 for 之上还有 float→double 提升</span></span><br><span class="line">    <span class="keyword">return</span> s;</span><br><span class="line">&#125;</span><br><span class="line"></span><br><span class="line"><span class="comment">// 3) 显式向量（JDK 25 仍为 incubator，需要 --add-modules jdk.incubator.vector）</span></span><br><span class="line"><span class="keyword">static</span> <span class="type">int</span> <span class="title function_">dotVector</span><span class="params">(<span class="type">int</span>[] a, <span class="type">int</span>[] b)</span> &#123;</span><br><span class="line">    <span class="type">var</span> <span class="variable">sp</span> <span class="operator">=</span> IntVector.SPECIES_PREFERRED;</span><br><span class="line">    <span class="type">var</span> <span class="variable">sum</span> <span class="operator">=</span> IntVector.zero(sp);</span><br><span class="line">    <span class="type">int</span> <span class="variable">i</span> <span class="operator">=</span> <span class="number">0</span>;</span><br><span class="line">    <span class="keyword">for</span> (; i + sp.length() &lt;= a.length; i += sp.length()) &#123;</span><br><span class="line">        sum = sum.add(IntVector.fromArray(sp, a, i)</span><br><span class="line">                         .mul(IntVector.fromArray(sp, b, i)));</span><br><span class="line">    &#125;</span><br><span class="line">    <span class="type">int</span> <span class="variable">s</span> <span class="operator">=</span> sum.reduceLanes(VectorOperators.ADD);</span><br><span class="line">    <span class="keyword">for</span> (; i &lt; a.length; i++) s += a[i] * b[i];</span><br><span class="line">    <span class="keyword">return</span> s;</span><br><span class="line">&#125;</span><br></pre></td></tr></table></figure>
+
+<p>量级上的经验（数组长度 1000 万、预热充分、x86 AVX2、<code>MaxVectorSize=32</code>）：</p>
+<table>
+<thead>
+<tr>
+<th>版本</th>
+<th>相对标量</th>
+<th>说明</th>
+</tr>
+</thead>
+<tbody><tr>
+<td>标量 <code>dotScalar</code></td>
+<td>1.0×</td>
+<td>受制于每周期 1 条整数乘加与 L1 带宽</td>
+</tr>
+<tr>
+<td>自动向量化（满足全部条件）</td>
+<td>2× ~ 4×</td>
+<td>主要收益来自访存合并；整数性能提升有限</td>
+</tr>
+<tr>
+<td>显式 Vector API</td>
+<td>3× ~ 6×</td>
+<td>可控制分块、对齐、多累加器，避免依赖链</td>
+</tr>
+<tr>
+<td><code>sumFloat</code> 浮点归约</td>
+<td>接近 1.0×</td>
+<td>不向量化，且 float→double 提升是额外成本</td>
+</tr>
+</tbody></table>
+<p>说明：这是<strong>量级示意</strong>，不是承诺。具体倍数强依赖 JDK 版本、CPU、内存带宽与 JIT 版本；要写进结论必须在本机 JMH 复现。真正稳定的结论是趋势：<strong>整数垂直运算自动向量化收益尚可，浮点归约基本没有；显式向量在能控制分块时更快。</strong></p>
+<p>一个实用小技巧：标量点积的依赖链（<code>s += a[i]*b[i]</code>）是性能杀手，即使不向量化，把它拆成四个局部累加器（<code>s0..s3</code>）也常能提速 2 倍以上，因为打破了串行的加法依赖。这类”算法级”的改写往往比等 JIT 更划算。</p>
+<h2 id="六、什么时候该动-Vector-API"><a href="#六、什么时候该动-Vector-API" class="headerlink" title="六、什么时候该动 Vector API"></a>六、什么时候该动 Vector API</h2><p>判断表：</p>
+<table>
+<thead>
+<tr>
+<th>场景</th>
+<th>建议</th>
+</tr>
+</thead>
+<tbody><tr>
+<td>热点循环是纯数组算术、边界简单、无分支</td>
+<td>先让 C2 自动做，用 PrintAssembly 验证；不够再上显式</td>
+</tr>
+<tr>
+<td>有跨步&#x2F;掩码&#x2F;条件选择（如按 bitset 过滤）</td>
+<td>显式向量（掩码 <code>VectorMask</code>），自动向量化基本不会生成</td>
+</tr>
+<tr>
+<td>浮点求和&#x2F;精度敏感</td>
+<td>不要指望自动；要么显式分块接受重排，要么保持标量</td>
+</tr>
+<tr>
+<td>一次性的业务循环、非热点</td>
+<td>什么都别做，JIT 已经够了</td>
+</tr>
+<tr>
+<td>项目对 incubator 模块有合规限制</td>
+<td>用 <code>Arrays</code>&#x2F;<code>System.arraycopy</code>&#x2F;BLAS 库，别引 <code>jdk.incubator.vector</code></td>
+</tr>
+</tbody></table>
+<p>注意 Vector API 到 JDK 25 仍是 incubator（需要 <code>--add-modules jdk.incubator.vector</code>），升级 JDK 时 API 可能变；这也是很多团队”知道它快但不敢上生产”的真实原因。生产上的替代路径是：把重计算下沉到成熟的本地库（BLAS&#x2F;onnxruntime）或者用 <code>Math.fma</code>&#x2F;<code>Arrays.parallelPrefix</code> 这类被内在化的 API。</p>
+<h2 id="七、常见误判与踩坑"><a href="#七、常见误判与踩坑" class="headerlink" title="七、常见误判与踩坑"></a>七、常见误判与踩坑</h2><ol>
+<li><strong>“我打开了 <code>-XX:+UseSuperWord</code> 就该向量化”</strong> —— 默认就是开的；门槛在循环形状，不在开关。</li>
+<li><strong>“加了 <code>-XX:MaxVectorSize=32</code> 就变快”</strong> —— 若循环没被向量化，或者内存带宽已经是瓶颈，改了没收益；而且在某些 CPU 上 256 位反而因为降频持平。必须 JMH 前后对比。</li>
+<li><strong>用 <code>-XX:UseAVX=4</code> 期待 AVX-512</strong> —— 较新的 HotSpot 已经移除了 x86 AVX-512 支持，主流上限是 AVX2（<code>UseAVX=3</code>），别照抄老文章。</li>
+<li><strong>在 JMH 里用 <code>@Setup</code> 之外的共享数组</strong> —— 别名分析&#x2F;逃逸分析结论被破坏，测出来的往往是”混合了别的优化”的结果。</li>
+<li><strong>忘记关掉 <code>-XX:-TieredCompilation</code> 的干扰</strong> —— 正常分层的预热曲线很重要，否则测的是 C1 的代码。</li>
+<li><strong>以为 Stream 也能自动向量化</strong> —— <code>IntStream.range().map().sum()</code> 走的是另一套路径（循环内联后仍可能被优化，但可预测性差得多），热点部分直接用索引循环更稳。</li>
+</ol>
+<h2 id="八、面试追问"><a href="#八、面试追问" class="headerlink" title="八、面试追问"></a>八、面试追问</h2><p><strong>Q：SuperWord 的输入输出分别是什么？</strong><br>A：输入是循环展开后的 Ideal Graph（含 <code>AddI</code>&#x2F;<code>LoadI</code> 这类标量节点），输出是把同型节点合并成的向量节点（<code>AddVI</code>&#x2F;<code>LoadVector</code>），再由 <code>.ad</code> 文件匹配到机器指令。它依赖计数循环、无跨迭代依赖、无别名、边界检查已消除这几个前提。</p>
+<p><strong>Q：为什么浮点求和不会被自动向量化？</strong><br>A：向量归约会按 lane 重排加法顺序，而 Java 语言规范要求浮点运算结果确定（不允许编译期假设结合律）。除非用 <code>strictfp</code> 之下的显式 API 或自己分块，否则 C2 不会做。<code>min/max</code> 这类满足结合律与交换律的操作可以。</p>
+<p><strong>Q：<code>MaxVectorSize</code> 默认 16 是不是意味着永远用不了 AVX2？</strong><br>A：不必然，取决于发行版与 CPU 特性探测；但很多情况下 256 位需要显式打开。判断方式是 <code>PrintFlagsFinal</code> 看实际值 + <code>PrintAssembly</code> 看有没有 <code>%ymm</code>。这也是”同样的代码在别人机器上快一倍”的常见原因。</p>
+<p><strong>Q：怎么判断一个循环到底有没有向量化？</strong><br>A：三步：<code>PrintCompilation</code> 确认 C2 编译且未去优化；<code>PrintInlining</code> 确认循环体内调用已内联；<code>PrintAssembly</code>&#x2F;JITWatch 看是否出现 <code>vpaddd</code>&#x2F;<code>vfmadd</code> 类指令与 <code>%ymm</code> 寄存器。</p>
+<p><strong>Q：自动向量化和 Vector API 该怎么选？</strong><br>A：先自动、后显式。只要循环形状干净（计数循环、无分支、无别名、边界可证），自动向量化是零成本的；一旦需要掩码、跨步、多累加器、浮点重排，自动路径就无能为力，这时才值得承担 incubator 的升级风险。另外”算法级改写”（拆分累加器、分块、把分支提出来）常常比换向量 API 更划算。</p>
+<h2 id="九、小结"><a href="#九、小结" class="headerlink" title="九、小结"></a>九、小结</h2><p>SuperWord 是一个”门槛型”优化：条件满足就给足收益，条件不满足静默放弃。所以正确的工作方式是<strong>先建立可见性</strong>（PrintCompilation &#x2F; PrintInlining &#x2F; PrintAssembly），再决定是改循环形状、改算法，还是上显式向量。</p>
+<p>三句话收尾：<strong>循环形状决定能不能向量化，别名与边界检查决定敢不敢，浮点语义决定愿不愿。</strong></p>
+</article><div class="post-copyright"><div class="post-copyright__author"><span class="post-copyright-meta"><i class="fas fa-circle-user fa-fw"></i>文章作者: </span><span class="post-copyright-info"><a href="https://jiweidong.github.io">东哥</a></span></div><div class="post-copyright__type"><span class="post-copyright-meta"><i class="fas fa-square-arrow-up-right fa-fw"></i>文章链接: </span><span class="post-copyright-info"><a href="https://jiweidong.github.io/2026/12/31/jvm-superword-auto-vectorization-loop-unroll-deep-dive/">https://jiweidong.github.io/2026/12/31/jvm-superword-auto-vectorization-loop-unroll-deep-dive/</a></span></div><div class="post-copyright__notice"><span class="post-copyright-meta"><i class="fas fa-circle-exclamation fa-fw"></i>版权声明: </span><span class="post-copyright-info">本博客所有文章除特别声明外，均采用 <a href="https://creativecommons.org/licenses/by-nc-sa/4.0/" target="_blank">CC BY-NC-SA 4.0</a> 许可协议。转载请注明来源 <a href="https://jiweidong.github.io" target="_blank">东哥的技术博客</a>！</span></div></div><div class="tag_share"><div class="post-meta__tag-list"><a class="post-meta__tags" href="/tags/Java/">Java</a><a class="post-meta__tags" href="/tags/JVM/">JVM</a><a class="post-meta__tags" href="/tags/%E6%80%A7%E8%83%BD%E8%B0%83%E4%BC%98/">性能调优</a><a class="post-meta__tags" href="/tags/JIT/">JIT</a></div><div class="post-share"><div class="social-share" data-image="/img/butterfly-icon.png" data-sites="facebook,x,wechat,weibo,qq"></div><link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/butterfly-extsrc@1.1.6/sharejs/dist/css/share.min.css" media="print" onload="this.media='all'"><script src="https://cdn.jsdelivr.net/npm/butterfly-extsrc@1.1.6/sharejs/dist/js/social-share.min.js" defer></script></div></div><nav class="pagination-post" id="pagination"><a class="pagination-related" href="/2026/12/31/mysql-set-persist-persisted-variables-config-drift-deep-practice/" title="【MySQL 运维】SET PERSIST 与 mysqld-auto.cnf 深度实战：那些「看不见的配置文件」和参数漂移"><div class="cover" style="background: var(--default-bg-color)"></div><div class="info"><div class="info-1"><div class="info-item-1">上一篇</div><div class="info-item-2">【MySQL 运维】SET PERSIST 与 mysqld-auto.cnf 深度实战：那些「看不见的配置文件」和参数漂移</div></div><div class="info-2"><div class="info-item-1">【MySQL 运维】SET PERSIST 与 mysqld-auto.cnf 深度实战前言线上有个经典的扯皮场面：  「这个参数谁改的？」「我没动 my.cnf。」「那为什么重启之后它还是生效了？」  答案往往就藏在数据目录里那个大多数人不看的文件：mysqld-auto.cnf。 MySQL 8.0 之后，动态参数有三条写入路径：SET GLOBAL（内存生效、重启丢弃）、改 my.cnf（重启生效、需要动文件）、SET PERSIST（内存生效 + 写 mysqld-auto.cnf + 重启保留）。第三条最方便，也最容易制造配置漂移：文件不在配置管理里、变更不进 Git、不停留在工单里，但它在重启后会真实生效，并且在主从切换时会给新主库带来一个”不属于它”的参数集合。 这篇把 SET PERSIST 这套机制讲透：文件长什么样、优先级怎么排、怎么观测来源、有哪些会咬人的坑，以及 Java 侧怎么做配置漂移巡检。 一、三条写入路径的差别   路径 立即生效 重启保留 写文件 需要改 my.cnf 典型误用    SET GLOBAL 是（会话级变量不影响已有会话） 否 否 ...</div></div></div></a><a class="pagination-related" href="/2026/12/31/java-rag-contextual-retrieval-late-chunking-deep-practice/" title="【Java AI】Contextual Retrieval 与 Late Chunking 深度实战：给每个 chunk 补上下文，以及「先编码再切块」"><div class="cover" style="background: var(--default-bg-color)"></div><div class="info text-right"><div class="info-1"><div class="info-item-1">下一篇</div><div class="info-item-2">【Java AI】Contextual Retrieval 与 Late Chunking 深度实战：给每个 chunk 补上下文，以及「先编码再切块」</div></div><div class="info-2"><div class="info-item-1">【Java AI】Contextual Retrieval 与 Late Chunking 深度实战前言RAG 的召回质量，很多时候不是”向量模型不够好”，而是切块把信息切断了。 一份季度财报里有这样一段：  「本季度营收同比增长 12%，主要来自云业务。」  切出来就是这个样子，没有”哪家公司”、没有”2024 Q3”、没有”单位”。用户的 query 是”某某公司 2024 年第三季度营收增速”，向量相似度能算、BM25 也可能命中”营收”和”同比增长”，但这段文本和 query 之间的语义桥是靠猜的；一旦库里有几十家公司、每个季度一段，召回就变成了掷骰子。 工业界为此派出了两条路线：  Contextual Retrieval（Anthropic 提出）：用 LLM 给每个 chunk 生成 1~2 句”上下文说明”，拼在 chunk 前面，然后 embedding + BM25 都索引这个增强文本； Late Chunking（Jina 提出）：换个方向——先不切块，用长上下文 embedding 模型把整篇文档编码成 token 级向量，再按 chunk 边界对 tok...</div></div></div></a></nav><div class="relatedPosts"><div class="headline"><i class="fas fa-thumbs-up fa-fw"></i><span>相关推荐</span></div><div class="relatedPosts-list"><a class="pagination-related" href="/2026/12/06/jvm-compiler-control-directives-deep-dive/" title="【JVM 底层】Compiler Control 深度解析：用指令文件精确控制 JIT 编译、内联与排除"><div class="cover" style="background: var(--default-bg-color)"></div><div class="info text-center"><div class="info-1"><div class="info-item-1"><i class="far fa-calendar-alt fa-fw"></i> 2026-12-06</div><div class="info-item-2">【JVM 底层】Compiler Control 深度解析：用指令文件精确控制 JIT 编译、内联与排除</div></div><div class="info-2"><div class="info-item-1">【JVM 底层】Compiler Control 深度解析：用指令文件精确控制 JIT 编译、内联与排除前言线上遇到一个诡异问题：某个方法在压测环境跑得好好的，一到生产就慢 3 倍；或者某个 JMH 微基准里，加了日志就快、去掉日志就慢。你怀疑是 JIT 内联决策变了，但 -XX:+PrintCompilation 只能告诉你“编译了什么”，没法告诉你“为什么没内联”，更没法在不改代码、不重启的前提下做对照实验。 JDK 9 引入的 Compiler Control（JEP 165） 就是为这类场景设计的。它允许你用一份声明式指令文件，精确控制 HotSpot 的 JIT 行为：  排除某个方法，禁止它被 C1&#x2F;C2 编译； 强制某个方法内联，或者禁止内联； 只编译指定方法，其余全部走解释执行（做隔离实验）； 为某个方法单独打开 PrintAssembly、PrintInlining、Log； 在运行时通过 jcmd 动态加载&#x2F;清除指令。  这篇文章从语法、加载方式、真实案例讲到生产坑，最后给一份可以直接抄的指令模板。  一、为什么需要 Compiler Co...</div></div></div></a><a class="pagination-related" href="/2026/12/08/jvm-jit-compilation-log-analysis-deep-dive/" title="【JVM 底层】JIT 编译日志分析实战：PrintCompilation 字段读法、LogCompilation 与编译线程归因"><div class="cover" style="background: var(--default-bg-color)"></div><div class="info text-center"><div class="info-1"><div class="info-item-1"><i class="far fa-calendar-alt fa-fw"></i> 2026-12-08</div><div class="info-item-2">【JVM 底层】JIT 编译日志分析实战：PrintCompilation 字段读法、LogCompilation 与编译线程归因</div></div><div class="info-2"><div class="info-item-1">【JVM 底层】JIT 编译日志分析实战前言线上有一个很典型的场景：服务刚发布时 P99 是 80ms，跑了十分钟变成 25ms；或者反过来，一个接口平时 3ms，业务低峰期偶尔飙到 60ms。看 CPU 不高、GC 正常、慢 SQL 没有，最后只能归因为「机器抖动」。 这类问题的答案，很多时候就藏在 JIT 的编译日志里。 JIT 相关的文章不少，但大多在讲原理（内联、逃逸分析、分层编译）和参数（Code Cache 大小、编译阈值）。真正做线上归因时，缺的是第三块：日志怎么开、每一列什么意思、看到某种模式该怀疑什么。 这篇就专门讲这块：  -XX:+PrintCompilation 的输出到底怎么逐字段读，%、s、!、b、n、made not entrant、made zombie 分别意味着什么； LogCompilation 的 XML 结构、&lt;task&gt; &#x2F; &lt;nmethod&gt; &#x2F; &lt;inline_success&gt; &#x2F; &lt;uncommon_trap&gt; 怎么用，以及为什么它不能长期开着； 编译线...</div></div></div></a><a class="pagination-related" href="/2026/12/29/java-application-warmup-jit-readiness-deep-practice/" title="【Java 生产】JVM 预热与流量接入深度实战：分层编译、去优化与就绪探针"><div class="cover" style="background: var(--default-bg-color)"></div><div class="info text-center"><div class="info-1"><div class="info-item-1"><i class="far fa-calendar-alt fa-fw"></i> 2026-12-29</div><div class="info-item-2">【Java 生产】JVM 预热与流量接入深度实战：分层编译、去优化与就绪探针</div></div><div class="info-2"><div class="info-item-1">【Java 生产】JVM 预热与流量接入深度实战前言先看一个几乎所有 Java 团队都经历过的场景。 晚上十点发布，滚动更新开始，新 Pod 一个个起来。readinessProbe 通过，流量打进来，然后监控上出现一条很漂亮的曲线：P99 在 3 分钟内从 90ms 爬到 1.2s，再慢慢回落到 80ms。5xx 不多，但超时告警响了几次。值班同学看一眼：CPU 没满、GC 正常、数据库正常、下游正常。第二天复盘，结论是四个字——「冷启动慢」。 这里有个很容易混淆的概念：启动慢和预热慢是两件相反的事。  启动优化（CDS&#x2F;AppCDS、AOT、Leyden、减少 Bean、延迟初始化）追求的是「进程多久能开始接流量」； 预热（warmup）追求的是「开始接流量之后，多久能达到稳定性能」。  本文只讲第二件事，也就是从第一个请求到第一万个请求之间发生了什么，以及 Kubernetes&#x2F;Spring Boot 侧该怎么把流量接入的时机卡对。文中会区分清楚它和 Code Cache、JIT 调优、启动优化那几篇文章的边界：那些文章讲「编译器怎么工作」，本文讲「一个...</div></div></div></a><a class="pagination-related" href="/2026/12/15/jvm-codecache-sweeper-nmethod-reclaim-deep-dive/" title="【JVM 底层】CodeCache 回收机制深度解析：Sweeper、nmethod 状态机与分段缓存碎片"><div class="cover" style="background: var(--default-bg-color)"></div><div class="info text-center"><div class="info-1"><div class="info-item-1"><i class="far fa-calendar-alt fa-fw"></i> 2026-12-15</div><div class="info-item-2">【JVM 底层】CodeCache 回收机制深度解析：Sweeper、nmethod 状态机与分段缓存碎片</div></div><div class="info-2"><div class="info-item-1">【JVM 底层】CodeCache 回收机制深度解析：Sweeper、nmethod 状态机与分段缓存碎片前言CodeCache is full. Compiler has been disabled 这句话，很多同学只在面试八股里见过，真在生产日志里看到时往往第一反应是「加机器」。但实际上 CodeCache 满的后半段故事更值得搞清楚：满了以后 JVM 会先试着回收，回收不动才会禁用编译器；而「回收不动」的原因，八成不是容量不够，而是碎片和僵尸 nmethod 释放不掉。 CodeCache 的基础结构（三段式 CodeHeap、分层编译、ReservedCodeCacheSize）在《JVM 实战】Code Cache 代码缓存深度解析》里已经讲过，这篇不重复，专门讲回收：nmethod 的生命周期、Sweeper 线程什么时候干活、为什么 compilation: enabled 却再也编译不出新方法、以及怎么观测。 一、先纠正一个直觉：nmethod 不是「编译完就一直躺着」nmethod 是 HotSpot 里对「一块已编译代码 + 元数据」的封装。它的状态机大致是：...</div></div></div></a><a class="pagination-related" href="/2026/09/18/jvm-code-cache-jit-tuning-deep-dive/" title="【JVM 实战】Code Cache 代码缓存深度解析：分层编译、缓存耗尽与 ReservedCodeCacheSize 调优"><div class="cover" style="background: var(--default-bg-color)"></div><div class="info text-center"><div class="info-1"><div class="info-item-1"><i class="far fa-calendar-alt fa-fw"></i> 2026-09-18</div><div class="info-item-2">【JVM 实战】Code Cache 代码缓存深度解析：分层编译、缓存耗尽与 ReservedCodeCacheSize 调优</div></div><div class="info-2"><div class="info-item-1">【JVM 实战】Code Cache 代码缓存深度解析：分层编译、缓存耗尽与 ReservedCodeCacheSize 调优面试官：你见过日志里出现 CodeCache is full. Compiler has been disabled 吗？这句话是 JIT 的求救信号。它出现在 stdout &#x2F; GC 日志里时，意味着 JVM 已经不再编译新代码，所有热点方法退化为解释执行。表面上看服务「没挂」，但 RT 会毫无征兆地翻倍甚至翻十倍。 很多同学对 Code Cache 的印象停留在「JIT 编译后的代码放哪」，真要问「它多大、怎么分区域、满了会怎样、怎么监控」，就答不上来了。这篇把它讲透。  一、Code Cache 是什么，为什么必须有它Java 是解释 + 编译混合执行的：  解释器（interpreter）：启动快、执行慢； JIT 编译器（C1&#x2F;C2）：执行快、编译有成本，编译产物必须存在某个可执行内存区。  这块可执行内存就是 Code Cache（代码缓存），属于 非堆内存（Non-Heap），位于 JVM 的 Native Memory ...</div></div></div></a><a class="pagination-related" href="/2026/09/19/jvm-crash-hs-err-core-dump-jhsdb-deep-practice/" title="【JVM 实战】JVM 崩溃现场分析：hs_err_pid 日志、core dump 与 jhsdb 深度实战"><div class="cover" style="background: var(--default-bg-color)"></div><div class="info text-center"><div class="info-1"><div class="info-item-1"><i class="far fa-calendar-alt fa-fw"></i> 2026-09-19</div><div class="info-item-2">【JVM 实战】JVM 崩溃现场分析：hs_err_pid 日志、core dump 与 jhsdb 深度实战</div></div><div class="info-2"><div class="info-item-1">【JVM 实战】JVM 崩溃现场分析：hs_err_pid 日志、core dump 与 jhsdb 深度实战面试官：服务进程突然没了，日志里什么都没有，你怎么查？这是线上最让人绝望的场景：没有任何业务异常日志，docker ps 里容器不见了，K8s 显示 OOMKilled 或者 Exit Code 137。大多数人第一反应是”重启一下试试”——然后同样的事故在一周后再次发生。 真正会排查的人，第一时间去找两样东西：hs_err_pid 日志 和 core dump 文件。前者是 JVM 自己写下的”临终遗言”，后者是整个进程内存的”遗体”。这篇文章把 JVM 崩溃分析的完整链路讲透，包括文件在哪、怎么读、怎么定位到代码。 一、JVM 崩溃的分类：先分清”谁杀了谁”排查第一步是判断死亡类型，不同类型证据链完全不同：    类型 现象 关键证据    JVM 内部致命错误（SIGSEGV&#x2F;SIGBUS） 进程消失，产生 hs_err_pid&lt;n&gt;.log hs_err 里的 Problematic frame   JVM 主动退出 日志有明确错误，退出码 ...</div></div></div></a></div></div></div><div class="aside-content" id="aside-content"><div class="card-widget card-info text-center"><div class="avatar-img"><img src="/img/butterfly-icon.png" onerror="this.onerror=null;this.src='/img/friend_404.gif'" alt="avatar"/></div><div class="author-info-name">东哥</div><div class="author-info-description">Java、SpringBoot、后端技术分享</div><div class="site-data"><a href="/archives/"><div class="headline">文章</div><div class="length-num">1157</div></a><a href="/tags/"><div class="headline">标签</div><div class="length-num">1287</div></a><a href="/categories/"><div class="headline">分类</div><div class="length-num">280</div></a></div><a id="card-info-btn" target="_blank" rel="noopener" href="https://github.com/jiweidong"><i class="fab fa-github"></i><span>关注我</span></a><div class="card-info-social-icons"><a class="social-icon" href="https://github.com/jiweidong" target="_blank" title="GitHub"><i class="fab fa-github" style="color: #24292e;"></i></a></div></div><div class="card-widget card-announcement"><div class="item-headline"><i class="fas fa-bullhorn fa-shake"></i><span>公告</span></div><div class="announcement_content">欢迎来到我的博客！分享技术和生活。</div></div><div class="sticky_layout"><div class="card-widget" id="card-toc"><div class="item-headline"><i class="fas fa-stream"></i><span>目录</span><span class="toc-percentage"></span></div><div class="toc-content"><ol class="toc"><li class="toc-item toc-level-1"><a class="toc-link" href="#%E3%80%90JVM-%E5%BA%95%E5%B1%82%E3%80%91HotSpot-%E8%87%AA%E5%8A%A8%E5%90%91%E9%87%8F%E5%8C%96%E6%B7%B1%E5%BA%A6%E8%A7%A3%E6%9E%90"><span class="toc-number">1.</span> <span class="toc-text">【JVM 底层】HotSpot 自动向量化深度解析</span></a><ol class="toc-child"><li class="toc-item toc-level-2"><a class="toc-link" href="#%E5%89%8D%E8%A8%80"><span class="toc-number">1.1.</span> <span class="toc-text">前言</span></a></li><li class="toc-item toc-level-2"><a class="toc-link" href="#%E4%B8%80%E3%80%81C2-%E9%87%8C%E5%BE%AA%E7%8E%AF%E8%A2%AB%E5%A4%84%E7%90%86%E7%9A%84%E9%A1%BA%E5%BA%8F"><span class="toc-number">1.2.</span> <span class="toc-text">一、C2 里循环被处理的顺序</span></a></li><li class="toc-item toc-level-2"><a class="toc-link" href="#%E4%BA%8C%E3%80%81SuperWord-%E6%98%AF%E6%80%8E%E4%B9%88%E6%89%93%E5%8C%85%E7%9A%84"><span class="toc-number">1.3.</span> <span class="toc-text">二、SuperWord 是怎么打包的</span></a></li><li class="toc-item toc-level-2"><a class="toc-link" href="#%E4%B8%89%E3%80%81%E4%B8%8D%E5%90%91%E9%87%8F%E5%8C%96%E7%9A%84%E9%AB%98%E9%A2%91%E5%8E%9F%E5%9B%A0%EF%BC%88%E5%AF%B9%E7%85%A7%E6%8E%92%E6%9F%A5%EF%BC%89"><span class="toc-number">1.4.</span> <span class="toc-text">三、不向量化的高频原因（对照排查）</span></a></li><li class="toc-item toc-level-2"><a class="toc-link" href="#%E5%9B%9B%E3%80%81%E6%80%8E%E4%B9%88%E9%AA%8C%E8%AF%81%EF%BC%9A%E5%88%AB%E7%8C%9C%EF%BC%8C%E7%9C%8B%E6%B1%87%E7%BC%96"><span class="toc-number">1.5.</span> <span class="toc-text">四、怎么验证：别猜，看汇编</span></a></li><li class="toc-item toc-level-2"><a class="toc-link" href="#%E4%BA%94%E3%80%81%E4%B8%80%E4%B8%AA%E5%8F%AF%E5%A4%8D%E7%8E%B0%E7%9A%84%E5%AF%B9%E6%AF%94%E5%AE%9E%E9%AA%8C"><span class="toc-number">1.6.</span> <span class="toc-text">五、一个可复现的对比实验</span></a></li><li class="toc-item toc-level-2"><a class="toc-link" href="#%E5%85%AD%E3%80%81%E4%BB%80%E4%B9%88%E6%97%B6%E5%80%99%E8%AF%A5%E5%8A%A8-Vector-API"><span class="toc-number">1.7.</span> <span class="toc-text">六、什么时候该动 Vector API</span></a></li><li class="toc-item toc-level-2"><a class="toc-link" href="#%E4%B8%83%E3%80%81%E5%B8%B8%E8%A7%81%E8%AF%AF%E5%88%A4%E4%B8%8E%E8%B8%A9%E5%9D%91"><span class="toc-number">1.8.</span> <span class="toc-text">七、常见误判与踩坑</span></a></li><li class="toc-item toc-level-2"><a class="toc-link" href="#%E5%85%AB%E3%80%81%E9%9D%A2%E8%AF%95%E8%BF%BD%E9%97%AE"><span class="toc-number">1.9.</span> <span class="toc-text">八、面试追问</span></a></li><li class="toc-item toc-level-2"><a class="toc-link" href="#%E4%B9%9D%E3%80%81%E5%B0%8F%E7%BB%93"><span class="toc-number">1.10.</span> <span class="toc-text">九、小结</span></a></li></ol></li></ol></div></div><div class="card-widget card-recent-post"><div class="item-headline"><i class="fas fa-history"></i><span>最新文章</span></div><div class="aside-list"><div class="aside-list-item no-cover"><div class="content"><a class="title" href="/2026/12/31/ai-agent-subagent-context-isolation-orchestration-deep-dive/" title="【AI Agent】子智能体（Subagent）编排深度解析：上下文隔离、委派契约与并发预算">【AI Agent】子智能体（Subagent）编排深度解析：上下文隔离、委派契约与并发预算</a><time datetime="2026-12-31T00:00:00.000Z" title="发表于 2026-12-31 08:00:00">2026-12-31</time></div></div><div class="aside-list-item no-cover"><div class="content"><a class="title" href="/2026/12/31/java-rag-contextual-retrieval-late-chunking-deep-practice/" title="【Java AI】Contextual Retrieval 与 Late Chunking 深度实战：给每个 chunk 补上下文，以及「先编码再切块」">【Java AI】Contextual Retrieval 与 Late Chunking 深度实战：给每个 chunk 补上下文，以及「先编码再切块」</a><time datetime="2026-12-31T00:00:00.000Z" title="发表于 2026-12-31 08:00:00">2026-12-31</time></div></div><div class="aside-list-item no-cover"><div class="content"><a class="title" href="/2026/12/31/jvm-superword-auto-vectorization-loop-unroll-deep-dive/" title="【JVM 底层】HotSpot 自动向量化深度解析：SuperWord、循环展开与那些「写了也白写」的循环">【JVM 底层】HotSpot 自动向量化深度解析：SuperWord、循环展开与那些「写了也白写」的循环</a><time datetime="2026-12-31T00:00:00.000Z" title="发表于 2026-12-31 08:00:00">2026-12-31</time></div></div><div class="aside-list-item no-cover"><div class="content"><a class="title" href="/2026/12/31/mysql-set-persist-persisted-variables-config-drift-deep-practice/" title="【MySQL 运维】SET PERSIST 与 mysqld-auto.cnf 深度实战：那些「看不见的配置文件」和参数漂移">【MySQL 运维】SET PERSIST 与 mysqld-auto.cnf 深度实战：那些「看不见的配置文件」和参数漂移</a><time datetime="2026-12-31T00:00:00.000Z" title="发表于 2026-12-31 08:00:00">2026-12-31</time></div></div><div class="aside-list-item no-cover"><div class="content"><a class="title" href="/2026/12/31/nginx-shared-memory-zone-slab-allocator-deep-practice/" title="【Nginx 实战】共享内存与 slab 分配器深度实战：zone 该设多大，以及「could not allocate node」到底在说什么">【Nginx 实战】共享内存与 slab 分配器深度实战：zone 该设多大，以及「could not allocate node」到底在说什么</a><time datetime="2026-12-31T00:00:00.000Z" title="发表于 2026-12-31 08:00:00">2026-12-31</time></div></div></div></div></div></div></main><footer id="footer"><div class="footer-other"><div class="footer-copyright"><span class="copyright">&copy;&nbsp;2025 - 2026 By 东哥</span></div><div class="footer_custom_text"><div style="line-height: 1.8;">
+  <span>❤️ 分享Java、SpringBoot、后端技术</span><br>
+  <span><a href="https://github.com/jiweidong/" target="_blank" rel="noopener">京ICP备2026000001号</a></span><br>
+  <span><a href="https://github.com/jiweidong" target="_blank" rel="noopener">GitHub</a> | 
+  <a href="/sitemap.xml" target="_blank">站点地图</a></span>
+</div>
+</div></div></footer></div><div id="rightside"><div id="rightside-config-hide"><button id="readmode" type="button" title="阅读模式"><i class="fas fa-book-open"></i></button><button id="darkmode" type="button" title="日间和夜间模式切换"><i class="fas fa-adjust"></i></button><button id="hide-aside-btn" type="button" title="单栏和双栏切换"><i class="fas fa-arrows-alt-h"></i></button></div><div id="rightside-config-show"><button id="rightside-config" type="button" title="设置"><i class="fas fa-cog fa-spin"></i></button><button class="close" id="mobile-toc-button" type="button" title="目录"><i class="fas fa-list-ul"></i></button><button id="go-up" type="button" title="回到顶部"><span class="scroll-percent"></span><i class="fas fa-arrow-up"></i></button></div></div><div><script src="/js/utils.js?v=5.6.1"></script><script src="/js/main.js?v=5.6.1"></script><div class="js-pjax"></div><script async data-pjax src="//busuanzi.ibruce.info/busuanzi/2.3/busuanzi.pure.mini.js"></script></div></body></html>
