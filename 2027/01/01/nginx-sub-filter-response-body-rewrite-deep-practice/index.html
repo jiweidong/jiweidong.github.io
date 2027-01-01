@@ -1,0 +1,438 @@
+<!DOCTYPE html><html lang="zh-CN" data-theme="light"><head><meta charset="UTF-8"><meta http-equiv="X-UA-Compatible" content="IE=edge"><meta name="viewport" content="width=device-width, initial-scale=1.0,viewport-fit=cover"><title>【Nginx 实战】响应体重写 sub_filter 深度实战：替换语义、缓冲陷阱与 CSP nonce 落地 | 东哥的技术博客</title><meta name="author" content="东哥"><meta name="copyright" content="东哥"><meta name="format-detection" content="telephone=no"><meta name="theme-color" content="#ffffff"><meta name="description" content="【Nginx 实战】响应体重写 sub_filter 深度实战前言有些需求，绕一圈还是会回到网关层：  全站 HTML 注入 CSP nonce，但又不想改 5 个前端工程的构建； 老页面里硬编码了 http:&#x2F;&#x2F;cdn.old.com，要统一切到 https:&#x2F;&#x2F;cdn.new.com； 要在 &lt;head&gt; 里插一段灰度探针脚本，只有 1% 的流量带； 要去掉某个已下线的第三方统计脚">
+<meta property="og:type" content="article">
+<meta property="og:title" content="【Nginx 实战】响应体重写 sub_filter 深度实战：替换语义、缓冲陷阱与 CSP nonce 落地">
+<meta property="og:url" content="https://jiweidong.github.io/2027/01/01/nginx-sub-filter-response-body-rewrite-deep-practice/index.html">
+<meta property="og:site_name" content="东哥的技术博客">
+<meta property="og:description" content="【Nginx 实战】响应体重写 sub_filter 深度实战前言有些需求，绕一圈还是会回到网关层：  全站 HTML 注入 CSP nonce，但又不想改 5 个前端工程的构建； 老页面里硬编码了 http:&#x2F;&#x2F;cdn.old.com，要统一切到 https:&#x2F;&#x2F;cdn.new.com； 要在 &lt;head&gt; 里插一段灰度探针脚本，只有 1% 的流量带； 要去掉某个已下线的第三方统计脚">
+<meta property="og:locale" content="zh_CN">
+<meta property="og:image" content="https://jiweidong.github.io/img/butterfly-icon.png">
+<meta property="article:published_time" content="2027-01-01T00:00:00.000Z">
+<meta property="article:modified_time" content="2027-01-01T00:06:14.422Z">
+<meta property="article:author" content="东哥">
+<meta property="article:tag" content="Java">
+<meta property="article:tag" content="Nginx">
+<meta property="article:tag" content="安全">
+<meta property="article:tag" content="实战">
+<meta name="twitter:card" content="summary">
+<meta name="twitter:image" content="https://jiweidong.github.io/img/butterfly-icon.png"><script type="application/ld+json">{
+  "@context": "https://schema.org",
+  "@type": "BlogPosting",
+  "headline": "【Nginx 实战】响应体重写 sub_filter 深度实战：替换语义、缓冲陷阱与 CSP nonce 落地",
+  "url": "https://jiweidong.github.io/2027/01/01/nginx-sub-filter-response-body-rewrite-deep-practice/",
+  "image": "https://jiweidong.github.io/img/butterfly-icon.png",
+  "datePublished": "2027-01-01T00:00:00.000Z",
+  "dateModified": "2027-01-01T00:06:14.422Z",
+  "author": [
+    {
+      "@type": "Person",
+      "name": "东哥",
+      "url": "https://jiweidong.github.io"
+    }
+  ]
+}</script><link rel="shortcut icon" href="/img/favicon.png"><link rel="canonical" href="https://jiweidong.github.io/2027/01/01/nginx-sub-filter-response-body-rewrite-deep-practice/index.html"><link rel="preconnect" href="//cdn.jsdelivr.net"/><link rel="preconnect" href="//busuanzi.ibruce.info"/><link rel="stylesheet" href="/css/index.css?v=5.6.1"><link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/@fortawesome/fontawesome-free@7.3.1/css/all.min.css"><script>
+    (() => {
+      
+    const saveToLocal = {
+      set: (key, value, ttl) => {
+        const data = { value }
+
+        if (ttl != null) {
+          data.expiry = Date.now() + ttl * 86400000
+        }
+
+        localStorage.setItem(key, JSON.stringify(data))
+      },
+      get: key => {
+        const itemStr = localStorage.getItem(key)
+        if (!itemStr) return
+
+        try {
+          const data = JSON.parse(itemStr)
+
+          if (data.expiry && Date.now() > data.expiry) {
+            localStorage.removeItem(key)
+            return
+          }
+
+          return data.value
+        } catch {
+          localStorage.removeItem(key)
+        }
+      }
+    }
+
+    const scriptCache = new Map()
+    const cssCache = new Map()
+    window.btf = {
+      saveToLocal,
+      getScript: (url, attr = {}) => {
+        if (scriptCache.has(url)) {
+          return scriptCache.get(url)
+        }
+
+        const promise = new Promise((resolve, reject) => {
+          const script = document.createElement('script')
+
+          script.src = url
+          script.async = true
+
+          for (const key in attr) {
+            script.setAttribute(key, attr[key])
+          }
+
+          script.onload = resolve
+          script.onerror = reject
+
+          document.head.appendChild(script)
+        })
+
+        scriptCache.set(url, promise)
+
+        return promise
+      },
+      getCSS: (url, id) => {
+        if (cssCache.has(url)) {
+          return cssCache.get(url)
+        }
+
+        const promise = new Promise((resolve, reject) => {
+          const link = document.createElement('link')
+
+          link.rel = 'stylesheet'
+          link.href = url
+
+          if (id) {
+            link.id = id
+          }
+
+          link.onload = resolve
+          link.onerror = reject
+
+          document.head.appendChild(link)
+        })
+
+        cssCache.set(url, promise)
+
+        return promise
+      },
+      addGlobalFn: (key, fn, name = false, parent = window) => {
+        if (!false && key.startsWith('pjax')) return
+        const globalFn = parent.globalFn || {}
+        globalFn[key] = globalFn[key] || {}
+        globalFn[key][name || Object.keys(globalFn[key]).length] = fn
+        parent.globalFn = globalFn
+      }
+    }
+  
+      
+      const metaThemeColor = document.querySelector('meta[name="theme-color"]')
+      const activateDarkMode = () => {
+        document.documentElement.dataset.theme = 'dark'
+        if (metaThemeColor !== null) {
+          metaThemeColor.setAttribute('content', '#0d0d0d')
+        }
+      }
+      const activateLightMode = () => {
+        document.documentElement.dataset.theme = 'light'
+        if (metaThemeColor !== null) {
+          metaThemeColor.setAttribute('content', '#ffffff')
+        }
+      }
+
+      btf.activateDarkMode = activateDarkMode
+      btf.activateLightMode = activateLightMode
+
+      const theme = saveToLocal.get('theme')
+    
+          theme === 'dark' ? activateDarkMode() : theme === 'light' ? activateLightMode() : null
+        
+      
+      const asideStatus = saveToLocal.get('aside-status')
+      if (asideStatus !== undefined) {
+        document.documentElement.classList.toggle('hide-aside', asideStatus === 'hide')
+      }
+    
+      
+    const detectApple = () => {
+      if (/iPad|iPhone|iPod|Macintosh/.test(navigator.userAgent)) {
+        document.documentElement.classList.add('apple')
+      }
+    }
+    detectApple()
+  
+    })()
+  </script><script>const GLOBAL_CONFIG = {
+  root: '/',
+  algolia: undefined,
+  localSearch: undefined,
+  translate: undefined,
+  highlight: {"plugin":"highlight.js","highlightCopy":true,"highlightLang":true,"highlightHeightLimit":false,"highlightFullpage":false,"highlightMacStyle":false},
+  copy: {
+    success: '复制成功',
+    error: '复制失败',
+    noSupport: '浏览器不支持'
+  },
+  relativeDate: {
+    homepage: false,
+    post: false
+  },
+  runtime: '',
+  dateSuffix: {
+    just: '刚刚',
+    min: '分钟前',
+    hour: '小时前',
+    day: '天前',
+    month: '个月前'
+  },
+  copyright: undefined,
+  lightbox: 'null',
+  Snackbar: undefined,
+  infinitegrid: {
+    js: 'https://cdn.jsdelivr.net/npm/@egjs/infinitegrid@4.13.0/dist/infinitegrid.min.js',
+    buttonText: '加载更多'
+  },
+  isPhotoFigcaption: false,
+  islazyloadPlugin: false,
+  isAnchor: false,
+  percent: {
+    toc: true,
+    rightside: false,
+  },
+  autoDarkmode: false
+}</script><script id="config-diff">var GLOBAL_CONFIG_SITE = {
+  title: '【Nginx 实战】响应体重写 sub_filter 深度实战：替换语义、缓冲陷阱与 CSP nonce 落地',
+  isHighlightShrink: false,
+  isToc: true,
+  pageType: 'post'
+}</script><link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/font-awesome/6.0.0-beta3/css/all.min.css"><meta name="generator" content="Hexo 8.1.2"></head><body><div id="sidebar"><div id="menu-mask"></div><div id="sidebar-menus"><div class="avatar-img text-center"><img src="/img/butterfly-icon.png" onerror="this.onerror=null;this.src='/img/friend_404.gif'" alt="avatar"/></div><div class="site-data text-center"><a href="/archives/"><div class="headline">文章</div><div class="length-num">1162</div></a><a href="/tags/"><div class="headline">标签</div><div class="length-num">1288</div></a><a href="/categories/"><div class="headline">分类</div><div class="length-num">280</div></a></div><div class="menus_items"><div class="menus_item"><a class="site-page" href="/"><i class="fa-fw fas fa-home"></i><span> 首页</span></a></div><div class="menus_item"><a class="site-page" href="/archives/"><i class="fa-fw fas fa-archive"></i><span> 归档</span></a></div><div class="menus_item"><a class="site-page" href="/categories/"><i class="fa-fw fas fa-folder-open"></i><span> 分类</span></a></div><div class="menus_item"><a class="site-page" href="/tags/"><i class="fa-fw fas fa-tags"></i><span> 标签</span></a></div><div class="menus_item"><a class="site-page" href="/about/"><i class="fa-fw fas fa-heart"></i><span> 关于</span></a></div></div></div></div><div class="post" id="body-wrap"><header class="post-bg" id="page-header"><nav id="nav"><span id="blog-info"><a class="nav-site-title" href="/"><span class="site-name">东哥的技术博客</span></a><a class="nav-page-title" href="/"><span class="site-name">【Nginx 实战】响应体重写 sub_filter 深度实战：替换语义、缓冲陷阱与 CSP nonce 落地</span><span class="site-name"><i class="fa-solid fa-circle-arrow-left"></i><span>  返回首页</span></span></a></span><div id="menus"><div class="menus_items"><div class="menus_item"><a class="site-page" href="/"><i class="fa-fw fas fa-home"></i><span> 首页</span></a></div><div class="menus_item"><a class="site-page" href="/archives/"><i class="fa-fw fas fa-archive"></i><span> 归档</span></a></div><div class="menus_item"><a class="site-page" href="/categories/"><i class="fa-fw fas fa-folder-open"></i><span> 分类</span></a></div><div class="menus_item"><a class="site-page" href="/tags/"><i class="fa-fw fas fa-tags"></i><span> 标签</span></a></div><div class="menus_item"><a class="site-page" href="/about/"><i class="fa-fw fas fa-heart"></i><span> 关于</span></a></div></div><div id="toggle-menu"><span class="site-page"><i class="fas fa-bars fa-fw"></i></span></div></div></nav><div id="post-info"><h1 class="post-title">【Nginx 实战】响应体重写 sub_filter 深度实战：替换语义、缓冲陷阱与 CSP nonce 落地</h1><div id="post-meta"><div class="meta-firstline"><span class="post-meta-date"><i class="far fa-calendar-alt fa-fw post-meta-icon"></i><span class="post-meta-label">发表于</span><time class="post-meta-date-created" datetime="2027-01-01T00:00:00.000Z" title="发表于 2027-01-01 08:00:00">2027-01-01</time><span class="post-meta-separator">|</span><i class="fas fa-history fa-fw post-meta-icon"></i><span class="post-meta-label">更新于</span><time class="post-meta-date-updated" datetime="2027-01-01T00:06:14.422Z" title="更新于 2027-01-01 08:06:14">2027-01-01</time></span><span class="post-meta-categories"><span class="post-meta-separator">|</span><i class="fas fa-inbox fa-fw post-meta-icon"></i><a class="post-meta-categories" href="/categories/Nginx/">Nginx</a></span></div><div class="meta-secondline"><span class="post-meta-separator">|</span><span class="post-meta-pv-cv" id="" data-flag-title=""><i class="far fa-eye fa-fw post-meta-icon"></i><span class="post-meta-label">浏览量:</span><span id="busuanzi_value_page_pv"><i class="fa-solid fa-spinner fa-spin"></i></span></span></div></div></div></header><main class="layout" id="content-inner"><div id="post"><article class="container post-content" id="article-container"><h1 id="【Nginx-实战】响应体重写-sub-filter-深度实战"><a href="#【Nginx-实战】响应体重写-sub-filter-深度实战" class="headerlink" title="【Nginx 实战】响应体重写 sub_filter 深度实战"></a>【Nginx 实战】响应体重写 sub_filter 深度实战</h1><h2 id="前言"><a href="#前言" class="headerlink" title="前言"></a>前言</h2><p>有些需求，绕一圈还是会回到网关层：</p>
+<ul>
+<li>全站 HTML 注入 CSP nonce，但又不想改 5 个前端工程的构建；</li>
+<li>老页面里硬编码了 <code>http://cdn.old.com</code>，要统一切到 <code>https://cdn.new.com</code>；</li>
+<li>要在 <code>&lt;head&gt;</code> 里插一段灰度探针脚本，只有 1% 的流量带；</li>
+<li>要去掉某个已下线的第三方统计脚本。</li>
+</ul>
+<p>这些都属于”<strong>改响应体</strong>“。Nginx 自带的 <code>ngx_http_sub_module</code> 就是干这个的 —— 它足够简单，也足够多坑：上游一开 gzip 就失效、流式响应被拖慢、<code>Content-Length</code> 对不上、替换串里的 <code>$</code> 被当变量、缓存头变了却没人发现。</p>
+<p>这篇把 <code>sub_filter</code> 的语义、过滤器链位置、缓冲行为、性能与替代方案讲清楚，最后给一个能直接抄的 CSP nonce 落地配置。</p>
+<blockquote>
+<p>分工说明：<code>nginx-proxy-buffering-streaming-response-deep-practice.md</code> 讲的是 <code>proxy_buffering</code> 对<strong>流式透传</strong>的影响；本篇讲的是<strong>响应体被改写</strong>这件事本身的语义与代价。两者会在”为什么 SSE 不能用 sub_filter”这一点上交汇。</p>
+</blockquote>
+<h2 id="一、能力清单：它能做什么，不能做什么"><a href="#一、能力清单：它能做什么，不能做什么" class="headerlink" title="一、能力清单：它能做什么，不能做什么"></a>一、能力清单：它能做什么，不能做什么</h2><table>
+<thead>
+<tr>
+<th>能力</th>
+<th>支持</th>
+<th>说明</th>
+</tr>
+</thead>
+<tbody><tr>
+<td>字符串替换</td>
+<td>✅</td>
+<td>大小写不敏感的字面量匹配</td>
+</tr>
+<tr>
+<td>正则替换</td>
+<td>❌</td>
+<td>要正则请用 njs &#x2F; OpenResty &#x2F; 应用层</td>
+</tr>
+<tr>
+<td>替换响应头</td>
+<td>❌</td>
+<td>用 <code>headers-more</code> 模块或 <code>add_header</code></td>
+</tr>
+<tr>
+<td>替换响应状态码</td>
+<td>❌</td>
+<td>用 <code>proxy_intercept_errors</code> + <code>error_page</code></td>
+</tr>
+<tr>
+<td>改 <code>Content-Length</code></td>
+<td>✅ 自动</td>
+<td>长度变化时改为 chunked</td>
+</tr>
+<tr>
+<td>处理上游 gzip</td>
+<td>❌</td>
+<td>必须先让上游别压缩，或编译 gunzip 模块</td>
+</tr>
+<tr>
+<td>只替换第一处 &#x2F; 全部</td>
+<td>✅</td>
+<td>&#96;sub_filter_once on</td>
+</tr>
+<tr>
+<td>按 MIME 类型启用</td>
+<td>✅</td>
+<td><code>sub_filter_types</code></td>
+</tr>
+<tr>
+<td>替换串带变量</td>
+<td>✅</td>
+<td>如 <code>$request_id</code>，注意 <code>$</code> 转义问题</td>
+</tr>
+<tr>
+<td>流式（SSE）安全</td>
+<td>⚠️</td>
+<td>不建议，见第五节</td>
+</tr>
+</tbody></table>
+<p>模块默认编译进主线包（<code>--without-http_sub_module</code> 才去掉），所以绝大多数环境 <code>nginx -V</code> 里能看到它。</p>
+<h2 id="二、四个指令，每个都有坑"><a href="#二、四个指令，每个都有坑" class="headerlink" title="二、四个指令，每个都有坑"></a>二、四个指令，每个都有坑</h2><h3 id="2-1-sub-filter"><a href="#2-1-sub-filter" class="headerlink" title="2.1 sub_filter"></a>2.1 <code>sub_filter</code></h3><figure class="highlight nginx"><table><tr><td class="gutter"><pre><span class="line">1</span><br><span class="line">2</span><br></pre></td><td class="code"><pre><span class="line"><span class="attribute">sub_filter</span> <span class="string">&#x27;http://cdn.old.com&#x27;</span> <span class="string">&#x27;https://cdn.new.com&#x27;</span>;</span><br><span class="line"><span class="attribute">sub_filter</span> <span class="string">&#x27;&lt;/head&gt;&#x27;</span> <span class="string">&#x27;&lt;script src=&quot;/probe.js&quot;&gt;&lt;/script&gt;&lt;/head&gt;&#x27;</span>;</span><br></pre></td></tr></table></figure>
+
+<ul>
+<li>匹配<strong>大小写不敏感</strong>（内部做了 lowercase 比较），但替换串按你写的原样输出；</li>
+<li>支持变量：<code>sub_filter &#39;__NONCE__&#39; $request_id;</code></li>
+<li>上下文：<code>http</code>、<code>server</code>、<code>location</code>；</li>
+<li>同一个 location 里可以写多条，但<strong>不要指望链式替换</strong>（A→B，B 再被 C 替掉）：模块在一次扫描里按配置顺序匹配，结果具有实现相关性，需要链式逻辑就用 njs。</li>
+</ul>
+<h3 id="2-2-sub-filter-types"><a href="#2-2-sub-filter-types" class="headerlink" title="2.2 sub_filter_types"></a>2.2 <code>sub_filter_types</code></h3><figure class="highlight nginx"><table><tr><td class="gutter"><pre><span class="line">1</span><br></pre></td><td class="code"><pre><span class="line"><span class="attribute">sub_filter_types</span> text/html text/css application/javascript;</span><br></pre></td></tr></table></figure>
+
+<p>默认只有 <code>text/html</code>。<strong>这是最常见的”配了没效果”原因</strong>：你想替换的是 JS 里的接口域名，但响应 <code>Content-Type</code> 是 <code>application/javascript</code>，规则根本没跑到。<code>text/html</code> 始终包含在默认集合里，不需要重复写（写了也无害）。</p>
+<p>反过来，别图省事写 <code>sub_filter_types *;</code> —— JSON、图片、字体都会被当作文本扫一遍，既浪费 CPU，又可能破坏二进制。</p>
+<h3 id="2-3-sub-filter-once"><a href="#2-3-sub-filter-once" class="headerlink" title="2.3 sub_filter_once"></a>2.3 <code>sub_filter_once</code></h3><p>默认 <code>on</code>：<strong>只替换第一处</strong>。</p>
+<ul>
+<li>替换 <code>&lt;/head&gt;</code>：一处就够，<code>on</code> 合适；</li>
+<li>替换 CDN 域名：页面上可能有几十处，必须 <code>off</code>。</li>
+</ul>
+<p>踩坑现场通常是”本地测的时候只有一个链接，上线发现有 20 个，只改了第一个”。</p>
+<h3 id="2-4-sub-filter-last-modified"><a href="#2-4-sub-filter-last-modified" class="headerlink" title="2.4 sub_filter_last_modified"></a>2.4 <code>sub_filter_last_modified</code></h3><p>默认 <code>off</code>。含义是：<strong>响应体被改了，所以 <code>Last-Modified</code> 不再可信，nginx 会把它去掉</strong>。</p>
+<figure class="highlight nginx"><table><tr><td class="gutter"><pre><span class="line">1</span><br></pre></td><td class="code"><pre><span class="line"><span class="attribute">sub_filter_last_modified</span> <span class="literal">on</span>;   <span class="comment"># 保留上游的 Last-Modified</span></span><br></pre></td></tr></table></figure>
+
+<p>什么时候该开？当你想让 CDN &#x2F; 浏览器继续用上游的缓存校验信息时。什么时候不能开？当改写是<strong>按请求变化</strong>的（比如注入 per-request nonce），此时同一个 URL 对不同请求返回不同内容，却带着同一个 <code>Last-Modified</code>，缓存就会串味。</p>
+<p>同样的道理适用于 <code>ETag</code>：nginx 不会自动帮你重算 ETag，<strong>建议显式处理</strong>：</p>
+<figure class="highlight nginx"><table><tr><td class="gutter"><pre><span class="line">1</span><br></pre></td><td class="code"><pre><span class="line"><span class="attribute">proxy_hide_header</span> ETag;</span><br></pre></td></tr></table></figure>
+
+<p>或者在 <code>add_header</code> 里按需重新生成弱 ETag。别让”内容变了、校验头没变”这种脏事留在生产里。</p>
+<h2 id="三、过滤器链：sub-filter-站在哪一层"><a href="#三、过滤器链：sub-filter-站在哪一层" class="headerlink" title="三、过滤器链：sub_filter 站在哪一层"></a>三、过滤器链：sub_filter 站在哪一层</h2><p>Nginx 的输出是<strong>过滤器链</strong>：上游返回的 buffer 从下往上依次经过 header filter、body filter。<code>sub_filter</code> 是一个 body filter，位置大致在：</p>
+<figure class="highlight plaintext"><table><tr><td class="gutter"><pre><span class="line">1</span><br><span class="line">2</span><br><span class="line">3</span><br><span class="line">4</span><br><span class="line">5</span><br><span class="line">6</span><br><span class="line">7</span><br><span class="line">8</span><br><span class="line">9</span><br></pre></td><td class="code"><pre><span class="line">上游 / 静态文件</span><br><span class="line">   ↓</span><br><span class="line">proxy 模块（缓冲 / 非缓冲）</span><br><span class="line">   ↓</span><br><span class="line">sub_filter（改写）   ← 需要看得到完整匹配片段</span><br><span class="line">   ↓</span><br><span class="line">gzip / gunzip（压缩）</span><br><span class="line">   ↓</span><br><span class="line">writev 发包</span><br></pre></td></tr></table></figure>
+
+<p>三条推论：</p>
+<p><strong>① 上游 gzip 会让 sub_filter 完全失效。</strong> 上游如果返回的是 gzip 二进制，sub_filter 扫到的是压缩字节，什么也匹配不到。而开源 Nginx 默认<strong>不会</strong>替上游解压（<code>ngx_http_gunzip_module</code> 需要显式编译，且在部分发行版没进包）。所以标准做法是：</p>
+<figure class="highlight nginx"><table><tr><td class="gutter"><pre><span class="line">1</span><br></pre></td><td class="code"><pre><span class="line"><span class="attribute">proxy_set_header</span> Accept-Encoding <span class="string">&quot;&quot;</span>;   <span class="comment"># 告诉上游：别压缩，我要改</span></span><br></pre></td></tr></table></figure>
+
+<p><strong>② 客户端 gzip 不受影响。</strong> 改写发生在压缩之前，客户端拿到的仍然是 gzip 响应。顺序对了，两边都满意。</p>
+<p><strong>③ 跨 buffer 匹配需要”留尾巴”。</strong> 如果你的 <code>&lt;/head&gt;</code> 恰好被上游分两次 flush 到两个 buffer 里，sub_filter 必须保留第一个 buffer 末尾的部分字节，等下一个 buffer 到来再比较。这就是它不能纯透传的原因。</p>
+<h2 id="四、缓冲、流式与-SSE：为什么”边生成边推”不能用它"><a href="#四、缓冲、流式与-SSE：为什么”边生成边推”不能用它" class="headerlink" title="四、缓冲、流式与 SSE：为什么”边生成边推”不能用它"></a>四、缓冲、流式与 SSE：为什么”边生成边推”不能用它</h2><p>理解了”留尾巴”，就能理解流式场景的坑：</p>
+<ul>
+<li>上游每 50ms flush 一小段 chunk；</li>
+<li>sub_filter 为了判断”这段末尾是不是某个匹配串的前缀”，必须<strong>按住这几十个字节</strong>；</li>
+<li>客户端于是收不到这段尾部字节，SSE 事件被切断、JSON 流式解析卡住、<code>data:</code> 不完整。</li>
+</ul>
+<p>更糟的是，如果你的匹配串压根不会出现在 SSE 里，那行为取决于 chunk 边界 —— <strong>时好时坏，最难排查</strong>。</p>
+<p>所以：</p>
+<blockquote>
+<p>对 <code>text/event-stream</code>、NDJSON 流式、gRPC-web、文件下载，<strong>不要挂 sub_filter</strong>。</p>
+</blockquote>
+<p>真要做流式改写，用 njs（<code>body_filter</code> 里可以自己控制 buffer 与 flush），或者回应用层（Java 侧 <code>ServerHttpResponse</code> 的 <code>writeWith</code> 包装）。<code>nginx-proxy-buffering-streaming-response-deep-practice.md</code> 里讲的那些”<code>proxy_buffering off</code> 才能流式”的结论，和这里是同一个约束的两面。</p>
+<h2 id="五、五个高频坑"><a href="#五、五个高频坑" class="headerlink" title="五、五个高频坑"></a>五、五个高频坑</h2><p><strong>坑 1：替换串里有 <code>$</code>。</strong><br>Nginx 配置里的字符串会做变量插值，替换成 jQuery 代码 <code>$(document).ready(...)</code> 时会被当成变量解析，轻则输出错乱，重则 <code>nginx -t</code> 报 “unknown variable”。<br>规避方式：把脚本片段放进静态文件 &#x2F; 用 njs 生成；确实必须在配置里出现 <code>$</code> 时，把它放进 <code>map</code> 的结果里再引用（<code>map</code> 的 <code>default</code> 值同样会插值，需按社区惯用写法处理），并务必 <code>nginx -t</code> + 实测。</p>
+<p><strong>坑 2：替换串把 HTML 结构改坏。</strong><br><code>sub_filter &#39;&lt;/head&gt;&#39;</code> 匹配到 <code>&lt;/header&gt;</code> 吗？不会 —— 但 <code>sub_filter_once on</code> 时若页面里先出现了字符串 <code>&#39;&lt;/head&gt;&#39;</code>（例如注释、脚本里的字符串），就会在那儿断掉，页面直接破版。<strong>规则越短，误伤概率越高</strong>。优先匹配足够独特的片段（带上 <code>&lt;/head&gt;\n</code> 或前端埋的占位符）。</p>
+<p><strong>坑 3：<code>Content-Type</code> 带参数。</strong><br>响应是 <code>text/html;charset=utf-8</code>，匹配是前缀匹配，没问题；但如果响应头是 <code>application/xhtml+xml</code>，需要单独加进 <code>sub_filter_types</code>。</p>
+<p><strong>坑 4：<code>if</code> 里写 sub_filter。</strong><br><code>sub_filter</code> 在 <code>if</code> 块里属于”配置合并”的灰色地带，行为不可靠。要按条件启用，用 <code>map</code> 生成变量当作替换串（不想要差异时替换成自身），或者拆 location。</p>
+<p><strong>坑 5：改完之后 CDN &#x2F; 浏览器缓存打架。</strong><br>只在网关改写、没动 <code>Last-Modified</code> &#x2F; <code>ETag</code>，CDN 上旧副本会继续命中；如果你把 <code>sub_filter</code> 用在灰度（只给 1% 流量注入探针），那几乎必然导致 CDN 缓存串味。灰度类改写应该走”独立的 location &#x2F; 独立域名”，而不是在同一个缓存键下做按比例注入。</p>
+<h2 id="六、性能：线性、廉价，但不是免费"><a href="#六、性能：线性、廉价，但不是免费" class="headerlink" title="六、性能：线性、廉价，但不是免费"></a>六、性能：线性、廉价，但不是免费</h2><p><code>sub_filter</code> 的匹配算法是”对每个规则做一次流式子串匹配”，复杂度大致与 <code>响应体积 × 规则条数</code> 线性相关。经验判断：</p>
+<ul>
+<li>单条规则、100KB HTML：开销在毫秒以下，可以忽略；</li>
+<li>20 条规则 + 1MB 响应 + 高 QPS：会开始出现在 CPU profile 里，和 SSL、gzip 一起成为网关热点；</li>
+<li>响应越大、规则越多，内存峰值越高（需要保留的尾部与拷贝的 buffer）。</li>
+</ul>
+<p>优化顺序：</p>
+<ol>
+<li><strong>能上游改就别在网关改</strong>（前端构建时的占位符替换是最便宜的）；</li>
+<li>规则合并，只留必要字段；</li>
+<li>缩小 scope：<code>sub_filter_types</code> 精确到具体类型，<code>sub_filter_once on</code> 尽量保留；</li>
+<li>用 <code>map</code> 提前算好”到底要不要改”，避免每次请求重复判断。</li>
+</ol>
+<p>另外注意：<code>sub_filter</code> 是 <strong>每个响应</strong> 执行的，有缓存命中的响应也会走（缓存的是上游原始体，改写在下游）。所以网关上加一条全局 <code>sub_filter</code>，等于给所有 HTML 请求加固定 CPU 成本 —— 这就是为什么大促前做容量评估时它值得单独记一笔。</p>
+<h2 id="七、实战：CSP-nonce-注入（可抄）"><a href="#七、实战：CSP-nonce-注入（可抄）" class="headerlink" title="七、实战：CSP nonce 注入（可抄）"></a>七、实战：CSP nonce 注入（可抄）</h2><p>目标：把 CSP 从 <code>&#39;unsafe-inline&#39;</code> 收紧到 nonce，且不改前端构建。做法是让页面里预留占位符（模板里加一次即可，比重写所有 <code>&lt;script&gt;</code> 简单得多）：</p>
+<figure class="highlight html"><table><tr><td class="gutter"><pre><span class="line">1</span><br><span class="line">2</span><br></pre></td><td class="code"><pre><span class="line"><span class="comment">&lt;!-- 上游渲染的 HTML：所有 script 标签写 nonce=&quot;__CSP_NONCE__&quot; --&gt;</span></span><br><span class="line"><span class="tag">&lt;<span class="name">script</span> <span class="attr">nonce</span>=<span class="string">&quot;__CSP_NONCE__&quot;</span> <span class="attr">src</span>=<span class="string">&quot;/app.js&quot;</span>&gt;</span><span class="tag">&lt;/<span class="name">script</span>&gt;</span></span><br></pre></td></tr></table></figure>
+
+<p>Nginx 侧：</p>
+<figure class="highlight nginx"><table><tr><td class="gutter"><pre><span class="line">1</span><br><span class="line">2</span><br><span class="line">3</span><br><span class="line">4</span><br><span class="line">5</span><br><span class="line">6</span><br><span class="line">7</span><br><span class="line">8</span><br><span class="line">9</span><br><span class="line">10</span><br><span class="line">11</span><br><span class="line">12</span><br><span class="line">13</span><br><span class="line">14</span><br><span class="line">15</span><br><span class="line">16</span><br><span class="line">17</span><br><span class="line">18</span><br><span class="line">19</span><br><span class="line">20</span><br><span class="line">21</span><br><span class="line">22</span><br><span class="line">23</span><br></pre></td><td class="code"><pre><span class="line"><span class="section">server</span> &#123;</span><br><span class="line">    <span class="attribute">listen</span> <span class="number">443</span> ssl;</span><br><span class="line">    <span class="attribute">server_name</span> www.example.com;</span><br><span class="line"></span><br><span class="line">    <span class="comment"># 1) 关掉上游压缩，否则匹配不到</span></span><br><span class="line">    <span class="attribute">proxy_set_header</span> Accept-Encoding <span class="string">&quot;&quot;</span>;</span><br><span class="line"></span><br><span class="line">    <span class="comment"># 2) 同一请求内 nonce 必须一致：$request_id 每个请求唯一</span></span><br><span class="line">    <span class="attribute">sub_filter_once</span> <span class="literal">off</span>;</span><br><span class="line">    <span class="attribute">sub_filter_types</span> text/html;</span><br><span class="line">    <span class="attribute">sub_filter</span> <span class="string">&#x27;__CSP_NONCE__&#x27;</span> <span class="variable">$request_id</span>;</span><br><span class="line"></span><br><span class="line">    <span class="comment"># 3) 响应头用同一个变量</span></span><br><span class="line">    <span class="attribute">add_header</span> Content-Security-Policy <span class="string">&quot;default-src &#x27;self&#x27;; script-src &#x27;self&#x27; &#x27;nonce-<span class="variable">$request_id</span>&#x27;; object-src &#x27;none&#x27;; base-uri &#x27;self&#x27;&quot;</span> always;</span><br><span class="line"></span><br><span class="line">    <span class="comment"># 4) 缓存一致性：按请求变化的内容不要带校验头</span></span><br><span class="line">    <span class="attribute">proxy_hide_header</span> ETag;</span><br><span class="line">    <span class="attribute">sub_filter_last_modified</span> <span class="literal">off</span>;</span><br><span class="line"></span><br><span class="line">    <span class="section">location</span> / &#123;</span><br><span class="line">        <span class="attribute">proxy_pass</span> http://app_backend;</span><br><span class="line">    &#125;</span><br><span class="line">&#125;</span><br></pre></td></tr></table></figure>
+
+<p>几个要点：</p>
+<ul>
+<li><code>$request_id</code> 是 Nginx 内置变量（16 字节随机数的十六进制串），<strong>每个请求唯一</strong>，正好当 nonce 用，不用自己造；</li>
+<li>nonce 必须是”每个响应都不同”，所以这条改写<strong>天然不可缓存</strong>（CDN 层要么 bypass，要么把 HTML 的 TTL 设为 0）；</li>
+<li><code>always</code> 保证 4xx&#x2F;5xx 也带 CSP 头；</li>
+<li>页面里的 <code>__CSP_NONCE__</code> 占位符由上游模板统一输出 —— 这一步是”改上游一次”，比在 Nginx 里做正则注入稳得多。</li>
+</ul>
+<p>如果确实需要”给所有 <code>&lt;script&gt;</code> 动态加 nonce”（不能改上游），<code>sub_filter</code> 做不到（无法属性替换），得上 njs：</p>
+<figure class="highlight nginx"><table><tr><td class="gutter"><pre><span class="line">1</span><br><span class="line">2</span><br><span class="line">3</span><br><span class="line">4</span><br><span class="line">5</span><br><span class="line">6</span><br><span class="line">7</span><br></pre></td><td class="code"><pre><span class="line"><span class="attribute">js_import</span> main from conf.d/nonce.js;</span><br><span class="line"><span class="attribute">js_set</span> <span class="variable">$nonce</span> main.genNonce;</span><br><span class="line"></span><br><span class="line"><span class="section">location</span> / &#123;</span><br><span class="line">    <span class="attribute">js_body_filter</span> main.addNonce;</span><br><span class="line">    <span class="attribute">proxy_pass</span> http://app_backend;</span><br><span class="line">&#125;</span><br></pre></td></tr></table></figure>
+
+<p><code>js_body_filter</code> 里你可以拿到 chunk、做正则、控制 flush —— 代价是引入了一层 njs 引擎（QPS 高时注意 <code>js_shared_dict</code> 与 worker 级 CPU）。</p>
+<h2 id="八、替代方案对比"><a href="#八、替代方案对比" class="headerlink" title="八、替代方案对比"></a>八、替代方案对比</h2><table>
+<thead>
+<tr>
+<th>方案</th>
+<th>能力</th>
+<th>性能</th>
+<th>维护成本</th>
+<th>适合</th>
+</tr>
+</thead>
+<tbody><tr>
+<td><code>sub_filter</code></td>
+<td>字面量替换</td>
+<td>极低</td>
+<td>低</td>
+<td>域名替换、占位符注入、简单标签改写</td>
+</tr>
+<tr>
+<td><code>njs</code> &#x2F; <code>js_body_filter</code></td>
+<td>正则、状态机</td>
+<td>中</td>
+<td>中</td>
+<td>属性注入、条件改写、复杂链路</td>
+</tr>
+<tr>
+<td>OpenResty Lua</td>
+<td>全功能</td>
+<td>中高</td>
+<td>中</td>
+<td>已有 OpenResty 栈</td>
+</tr>
+<tr>
+<td>Spring Cloud Gateway 过滤器</td>
+<td>全功能 + 可观测</td>
+<td>中</td>
+<td>中</td>
+<td>改写逻辑要跟业务配置联动</td>
+</tr>
+<tr>
+<td>Servlet <code>Filter</code> + ContentCachingResponseWrapper</td>
+<td>全功能</td>
+<td>中</td>
+<td>低</td>
+<td>单体应用、需要读 session &#x2F; DB</td>
+</tr>
+<tr>
+<td>前端构建时替换</td>
+<td>最精确</td>
+<td>零</td>
+<td>低</td>
+<td>能改前端工程时优先</td>
+</tr>
+</tbody></table>
+<p>一条经验：<strong>改写的逻辑离业务越近越好，离流量越近越要克制</strong>。网关层改写是”最后的兜底”，不是首选实现方式。</p>
+<h2 id="九、验证清单"><a href="#九、验证清单" class="headerlink" title="九、验证清单"></a>九、验证清单</h2><figure class="highlight bash"><table><tr><td class="gutter"><pre><span class="line">1</span><br><span class="line">2</span><br><span class="line">3</span><br><span class="line">4</span><br><span class="line">5</span><br><span class="line">6</span><br><span class="line">7</span><br><span class="line">8</span><br><span class="line">9</span><br><span class="line">10</span><br><span class="line">11</span><br><span class="line">12</span><br><span class="line">13</span><br></pre></td><td class="code"><pre><span class="line"><span class="comment"># 1) 看响应是否被改、是否变成 chunked（长度变了必然 chunked）</span></span><br><span class="line">curl -sI -H <span class="string">&#x27;Accept-Encoding: gzip&#x27;</span> https://www.example.com/ | grep -i <span class="string">&#x27;content-\|transfer-encoding&#x27;</span></span><br><span class="line"></span><br><span class="line"><span class="comment"># 2) 确认上游没压缩（对比直连上游）</span></span><br><span class="line">curl -s -H <span class="string">&#x27;Accept-Encoding: gzip&#x27;</span> http://backend:8080/ | file -</span><br><span class="line"></span><br><span class="line"><span class="comment"># 3) 看规则到底跑没跑（生产慎开，日志量大）</span></span><br><span class="line"><span class="comment"># 配置里临时加：error_log /var/log/nginx/sub_debug.log debug;</span></span><br><span class="line">grep -i <span class="string">&#x27;sub&#x27;</span> /var/log/nginx/sub_debug.log | <span class="built_in">head</span></span><br><span class="line"></span><br><span class="line"><span class="comment"># 4) 端到端校验（HTML 结构没坏 + 替换串出现次数符合预期）</span></span><br><span class="line">curl -s https://www.example.com/ | grep -c <span class="string">&#x27;__CSP_NONCE__&#x27;</span>   <span class="comment"># 应为 0</span></span><br><span class="line">curl -s https://www.example.com/ | grep -o <span class="string">&#x27;nonce=&quot;[^&quot;]*&quot;&#x27;</span> | <span class="built_in">sort</span> -u | <span class="built_in">wc</span> -l  <span class="comment"># 应为 1</span></span><br></pre></td></tr></table></figure>
+
+<p>第 4 步里”nonce 去重后应为 1”是最容易被忽略的验收：如果一个页面里出现了两个不同的 nonce，说明某条路径（缓存、静态文件、另一个 location）没被同一套规则覆盖，CSP 会在浏览器里直接报错。</p>
+<h2 id="十、面试追问"><a href="#十、面试追问" class="headerlink" title="十、面试追问"></a>十、面试追问</h2><p><strong>Q1：为什么上游开了 gzip，sub_filter 就不生效？</strong><br>因为 body filter 拿到的已经是压缩后的字节流，字面量匹配无从谈起。开源 Nginx 不会自动解压上游响应，常规做法是 <code>proxy_set_header Accept-Encoding &quot;&quot;</code> 让上游别压；客户端侧压缩由 Nginx 的 gzip 模块在改写之后做。</p>
+<p><strong>Q2：<code>proxy_buffering off</code> 能不能让 sub_filter 在流式下工作？</strong><br>能跑，但不安全。sub_filter 需要跨 buffer 保留尾部字节做匹配，关闭缓冲只会让 chunk 边界更碎，反而更容易出现”半个事件被按住”的情况。且 SSE 的 <code>data:</code> 完整性要求高，建议彻底放弃在流式响应上做改写。</p>
+<p><strong>Q3：为什么默认把 <code>Last-Modified</code> 去掉？</strong><br>内容变了，时间戳不再代表内容版本。去掉是为了避免 CDN &#x2F; 代理继续用旧副本做条件校验。要保留就显式 <code>sub_filter_last_modified on</code>，但要自己确保改写不按请求变化，否则缓存串味。</p>
+<p><strong>Q4：CSP nonce 为什么不能用固定的字符串？</strong><br>nonce 的语义是”这个响应里我明确信任的这段脚本”，固定值等于允许注入者复用同一值，安全模型失效。必须每响应唯一，且不可被响应缓存复用，所以带 nonce 的 HTML 不能进共享缓存。</p>
+<p><strong>Q5：同一个 location 写多条 sub_filter，能实现链式替换吗？</strong><br>不要依赖。模块在一次扫描里按配置顺序匹配，A→B 之后 B 是否还会被后续规则命中，属于实现细节。需要链式逻辑（比如先替换协议再替换域名）时，用 njs 写清楚步骤。</p>
+<h2 id="小结"><a href="#小结" class="headerlink" title="小结"></a>小结</h2><p><code>sub_filter</code> 是个”小工具、大用途”的模块，用好它只要记住四点：</p>
+<ol>
+<li><strong>语义</strong>：字面量、大小写不敏感、默认只替第一处、按 MIME 白名单启用；</li>
+<li><strong>位置</strong>：在压缩之前、在缓冲之后，所以怕上游 gzip、怕流式；</li>
+<li><strong>一致性</strong>：改了 body 就要处理 <code>Last-Modified</code> &#x2F; <code>ETag</code> &#x2F; CDN 缓存；</li>
+<li><strong>克制</strong>：能上游改就上游改，网关层只做兜底。</li>
+</ol>
+<p>配置能抄，但这四条认知抄不走 —— 线上最贵的从来不是那几行配置，而是”为什么这里不生效”。</p>
+</article><div class="post-copyright"><div class="post-copyright__author"><span class="post-copyright-meta"><i class="fas fa-circle-user fa-fw"></i>文章作者: </span><span class="post-copyright-info"><a href="https://jiweidong.github.io">东哥</a></span></div><div class="post-copyright__type"><span class="post-copyright-meta"><i class="fas fa-square-arrow-up-right fa-fw"></i>文章链接: </span><span class="post-copyright-info"><a href="https://jiweidong.github.io/2027/01/01/nginx-sub-filter-response-body-rewrite-deep-practice/">https://jiweidong.github.io/2027/01/01/nginx-sub-filter-response-body-rewrite-deep-practice/</a></span></div><div class="post-copyright__notice"><span class="post-copyright-meta"><i class="fas fa-circle-exclamation fa-fw"></i>版权声明: </span><span class="post-copyright-info">本博客所有文章除特别声明外，均采用 <a href="https://creativecommons.org/licenses/by-nc-sa/4.0/" target="_blank">CC BY-NC-SA 4.0</a> 许可协议。转载请注明来源 <a href="https://jiweidong.github.io" target="_blank">东哥的技术博客</a>！</span></div></div><div class="tag_share"><div class="post-meta__tag-list"><a class="post-meta__tags" href="/tags/Java/">Java</a><a class="post-meta__tags" href="/tags/%E5%AE%89%E5%85%A8/">安全</a><a class="post-meta__tags" href="/tags/%E5%AE%9E%E6%88%98/">实战</a><a class="post-meta__tags" href="/tags/Nginx/">Nginx</a></div><div class="post-share"><div class="social-share" data-image="/img/butterfly-icon.png" data-sites="facebook,x,wechat,weibo,qq"></div><link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/butterfly-extsrc@1.1.6/sharejs/dist/css/share.min.css" media="print" onload="this.media='all'"><script src="https://cdn.jsdelivr.net/npm/butterfly-extsrc@1.1.6/sharejs/dist/js/social-share.min.js" defer></script></div></div><nav class="pagination-post" id="pagination"><a class="pagination-related full-width" href="/2027/01/01/mysql-resource-group-thread-cpu-isolation-deep-practice/" title="【MySQL 治理】资源组（Resource Group）深度实战：线程级 CPU 隔离、优先级语义与 cgroup 的边界"><div class="cover" style="background: var(--default-bg-color)"></div><div class="info text-right"><div class="info-1"><div class="info-item-1">下一篇</div><div class="info-item-2">【MySQL 治理】资源组（Resource Group）深度实战：线程级 CPU 隔离、优先级语义与 cgroup 的边界</div></div><div class="info-2"><div class="info-item-1">【MySQL 治理】资源组（Resource Group）深度实战前言线上常见这样一个场景：凌晨两点跑批，报表 SQL 把 32 核跑满，白天正常交易的 RT 从 8ms 涨到 300ms。想解决它，你大概有三条路：  把报表库拆出去（成本最高，最彻底）； 用 cgroup 给 mysqld 整体限 CPU（但一个 mysqld 进程里，报表和交易是同一个进程下的两条线程，cgroup 分不开）； 用 MySQL 8.0 自带的资源组（Resource Group），把某条会话绑到指定 CPU 上、压低它的调度优先级。  第三条最便宜，也最容易被误用 —— 因为它不是配额，是亲和 + 优先级。很多人配了 VCPU = 0-3 以后发现 CPU 照样打满，于是得出结论”这功能没用”，其实是语义理解错了。  分工说明：本站 mysql-connection-memory-limit-per-thread-governance-deep-dive.md 讲的是单连接的三个维度（内存 connection_memory_limit、时间 max_execution_time、CPU 资源...</div></div></div></a></nav><div class="relatedPosts"><div class="headline"><i class="fas fa-thumbs-up fa-fw"></i><span>相关推荐</span></div><div class="relatedPosts-list"><a class="pagination-related" href="/2026/12/25/nginx-tls-ocsp-stapling-certificate-revocation-deep-practice/" title="【Java 网络】TLS 证书吊销与 OCSP Stapling 深度实战：Nginx 配置、JDK 校验开关与 Let&#39;s Encrypt 停服之后的方案"><div class="cover" style="background: var(--default-bg-color)"></div><div class="info text-center"><div class="info-1"><div class="info-item-1"><i class="far fa-calendar-alt fa-fw"></i> 2026-12-25</div><div class="info-item-2">【Java 网络】TLS 证书吊销与 OCSP Stapling 深度实战：Nginx 配置、JDK 校验开关与 Let&#39;s Encrypt 停服之后的方案</div></div><div class="info-2"><div class="info-item-1">【Java 网络】TLS 证书吊销与 OCSP Stapling 深度实战一、换个私钥，为什么全公司还在用被吊销的证书先讲一个每年都会发生在中小团队里的场景：  某台跳板机上的 .key 文件被打包带走了，或者私钥不小心 push 到了 Git（别笑，这在 2026 年依然高频）； 运维在 CA 控制台点了「吊销证书」，重新签发了一张新证书，替换上线； 所有人松了一口气。  但残酷的事实是：TLS 握手默认只验证「证书是否由受信任 CA 签发、是否在有效期内、域名是否匹配」，不验证「这张证书是否已被吊销」。 也就是说，攻击者手里那张被吊销的证书，在过期之前，对绝大多数 TLS 客户端（Java、OkHttp、Python requests、curl 默认配置）依然是「合法」的。攻击者只需要把公司域名解析劫持到自己的机器上，或者做一个中间人代理，就能拉起一个被信任的 HTTPS 站点。 证书吊销这件事之所以一直在「可用性」和「安全性」之间拧巴，核心矛盾是：吊销状态是一个需要在线查询的、随时可能变化的黑名单。查询它，就得引入一次额外的网络往返和依赖；不查，就等于吊销形同虚设。 这篇文...</div></div></div></a><a class="pagination-related" href="/2026/11/28/reverse-proxy-real-client-ip-xff-proxy-protocol-deep-practice/" title="【Java 网络】真实客户端 IP 深度实战：X-Forwarded-For 伪造、PROXY Protocol 与信任链建模"><div class="cover" style="background: var(--default-bg-color)"></div><div class="info text-center"><div class="info-1"><div class="info-item-1"><i class="far fa-calendar-alt fa-fw"></i> 2026-11-28</div><div class="info-item-2">【Java 网络】真实客户端 IP 深度实战：X-Forwarded-For 伪造、PROXY Protocol 与信任链建模</div></div><div class="info-2"><div class="info-item-1">【Java 网络】真实客户端 IP 深度实战前言一次安全评审，风控同学说：「我们的接口限流是按 IP 做的，但压测发现换个请求头就能绕过。」 打开代码： 12String ip = request.getHeader(&quot;X-Forwarded-For&quot;);if (ip == null) ip = request.getRemoteAddr();  问题一眼就出来了：X-Forwarded-For 是客户端可以自己带的请求头。攻击者随便写 X-Forwarded-For: 1.1.1.1，每次换一个，限流就形同虚设；更糟的是审计日志里全是伪造 IP，出了事根本追不到人。 另一个常见现象：日志里 remoteAddr 一律是 10.244.3.17。这不是 bug，而是流量经过了 Ingress &#x2F; Nginx &#x2F; 云 SLB，Java 进程看到的是最后一跳代理的地址，不是用户。 这篇把「真实客户端 IP」这件事讲透：四层与七层分别能看到什么、XFF 的正确解析方向、PROXY Protocol 的适用场景、Nginx 与 Spring Boo...</div></div></div></a><a class="pagination-related" href="/2026/11/21/nginx-stream-layer4-proxy-tls-passthrough-deep-practice/" title="【Nginx 实战】stream 四层代理深度实战：TCP&#x2F;UDP 转发、TLS 透传与 SNI 分流"><div class="cover" style="background: var(--default-bg-color)"></div><div class="info text-center"><div class="info-1"><div class="info-item-1"><i class="far fa-calendar-alt fa-fw"></i> 2026-11-21</div><div class="info-item-2">【Nginx 实战】stream 四层代理深度实战：TCP&#x2F;UDP 转发、TLS 透传与 SNI 分流</div></div><div class="info-2"><div class="info-item-1">【Nginx 实战】stream 四层代理深度实战前言提到 Nginx，绝大多数人想的是 location、proxy_pass、upstream —— 那是 http 模块，工作在第七层。但在真实系统里还有一类需求它解决不了：  数据库（MySQL&#x2F;PostgreSQL）要经过统一入口，做故障转移和内网收敛。 Redis 集群要给外部租户暴露，但不能让租户直连节点。 多租户 SaaS，每个客户用自己的域名和证书，需要按 SNI 分流但不在网关解密。 一套入口同时承载 HTTPS 和 MQTT&#x2F;自定义二进制协议。  这些都得用 stream 模块 —— Nginx 的四层（TCP&#x2F;UDP）代理。它不理解应用协议，只搬字节，所以能力边界和 http 模块完全不同。这篇文章把这个边界讲清楚。 一、stream 模块的定位：它不懂协议，这是优点也是限制   能力 http 模块 stream 模块    理解请求 ✅ 解析 HTTP 头&#x2F;体 ❌ 只搬字节流   路由依据 URI、Header、Cookie、方法 源 IP、端口、SNI、ALPN ...</div></div></div></a><a class="pagination-related" href="/2026/08/02/java-compression-zip-gzip-practice/" title="【Java实战】Java 压缩与解压深度实战：ZIP、GZIP、Deflater 原理与最佳实践"><div class="cover" style="background: var(--default-bg-color)"></div><div class="info text-center"><div class="info-1"><div class="info-item-1"><i class="far fa-calendar-alt fa-fw"></i> 2026-08-02</div><div class="info-item-2">【Java实战】Java 压缩与解压深度实战：ZIP、GZIP、Deflater 原理与最佳实践</div></div><div class="info-2"><div class="info-item-1">【Java实战】Java 压缩与解压深度实战：ZIP、GZIP、Deflater 原理与最佳实践面试官：HTTP 的 Content-Encoding: gzip 是怎么实现的？ZIP 和 GZIP 有什么区别？压缩会拖慢接口吗？压缩是 Java 开发中最常用却被最忽视的技术之一：接口响应 gzip、日志压缩归档、Excel&#x2F;CSV 导出压缩、大数据批量传输……处处都有它的身影。但很多开发者只会 new GZIPOutputStream(outputStream) 这一行，遇到”压缩后反而更大””CPU 被打满””大文件内存溢出”就抓瞎了。 本篇文章从 zlib 压缩原理讲起，覆盖 Java 压缩 API 全景、性能调优与生产避坑，一篇搞定。 一、压缩原理：Deflate 算法家族1. zlib &#x2F; Deflate 是什么？Java 的 java.util.zip 包底层封装的是 zlib 库，核心压缩算法是 DEFLATE（RFC 1951），由两部分组成：  LZ77 算法：用滑动窗口找重复数据，把重复串替换成”距离 + 长度”对（如 (back 4096...</div></div></div></a><a class="pagination-related" href="/2026/10/25/nginx-upstream-load-balancing-keepalive-deep-practice/" title="【Nginx 实战】upstream 负载均衡、长连接与被动健康检查深度实战"><div class="cover" style="background: var(--default-bg-color)"></div><div class="info text-center"><div class="info-1"><div class="info-item-1"><i class="far fa-calendar-alt fa-fw"></i> 2026-10-25</div><div class="info-item-2">【Nginx 实战】upstream 负载均衡、长连接与被动健康检查深度实战</div></div><div class="info-2"><div class="info-item-1">【Nginx 实战】upstream 负载均衡、长连接与被动健康检查深度实战前言一个很典型的生产事故：Java 服务扩到 8 个实例，QPS 上去了，但 P99 延迟反而从 40ms 涨到 300ms，netstat 一看 TIME_WAIT 上万，Nginx error.log 里零星出现： 1upstream prematurely closed connection while reading response header from upstream  排查半天发现三个配置问题叠在一起：upstream 没开 keepalive、proxy_http_version 还是 1.0、后端 Tomcat 的 keep-alive-timeout 比 Nginx 短。于是每次请求都是「新建 TCP → 后端已经准备关连接 → 撞上关闭窗口」的恶性组合。 这篇把 Nginx upstream 这一层从算法选型 → 长连接池 → 健康检查 → 故障排查串起来，重点讲清楚「配置项之间的相互制约」，而不是罗列指令。  一、负载均衡算法：不是选最花的，是选最匹配的1234567upstr...</div></div></div></a><a class="pagination-related" href="/2026/09/28/java-jndi-naming-directory-injection-defense-deep-dive/" title="【Java 安全】JNDI 深度解析：命名目录服务原理、RMI&#x2F;LDAP 查找与 JNDI 注入漏洞防御"><div class="cover" style="background: var(--default-bg-color)"></div><div class="info text-center"><div class="info-1"><div class="info-item-1"><i class="far fa-calendar-alt fa-fw"></i> 2026-09-28</div><div class="info-item-2">【Java 安全】JNDI 深度解析：命名目录服务原理、RMI&#x2F;LDAP 查找与 JNDI 注入漏洞防御</div></div><div class="info-2"><div class="info-item-1">【Java 安全】JNDI 深度解析：命名目录服务原理、RMI&#x2F;LDAP 查找与 JNDI 注入漏洞防御面试官：JNDI 是什么？为什么一个日志框架的漏洞能靠它实现远程代码执行？2021 年 12 月的 Log4Shell（CVE-2021-44228）让 JNDI 这个平时几乎没人主动提起的 JDK 老 API 一夜之间家喻户晓。很多人知道”${jndi:ldap://evil.com/a} 就能 RCE”，但未必说得清 JNDI 到底是什么、为什么 lookup 一个 URL 就能触发远程类加载、以及官方后来又做了哪些限制。 本文从 JNDI 的架构讲起，把 lookup 流程、Reference + ObjectFactory 的加载机制、Log4Shell 的完整攻击链、以及 JDK 各版本的修复与落地方案全部串起来。  二、JNDI 是什么：命名服务 + 目录服务JNDI &#x3D; Java Naming and Directory Interface，是 JDK 提供的一套 访问”命名与目录服务”的统一 API（注意：是 API&#x2F;SPI，不是具...</div></div></div></a></div></div></div><div class="aside-content" id="aside-content"><div class="card-widget card-info text-center"><div class="avatar-img"><img src="/img/butterfly-icon.png" onerror="this.onerror=null;this.src='/img/friend_404.gif'" alt="avatar"/></div><div class="author-info-name">东哥</div><div class="author-info-description">Java、SpringBoot、后端技术分享</div><div class="site-data"><a href="/archives/"><div class="headline">文章</div><div class="length-num">1162</div></a><a href="/tags/"><div class="headline">标签</div><div class="length-num">1288</div></a><a href="/categories/"><div class="headline">分类</div><div class="length-num">280</div></a></div><a id="card-info-btn" target="_blank" rel="noopener" href="https://github.com/jiweidong"><i class="fab fa-github"></i><span>关注我</span></a><div class="card-info-social-icons"><a class="social-icon" href="https://github.com/jiweidong" target="_blank" title="GitHub"><i class="fab fa-github" style="color: #24292e;"></i></a></div></div><div class="card-widget card-announcement"><div class="item-headline"><i class="fas fa-bullhorn fa-shake"></i><span>公告</span></div><div class="announcement_content">欢迎来到我的博客！分享技术和生活。</div></div><div class="sticky_layout"><div class="card-widget" id="card-toc"><div class="item-headline"><i class="fas fa-stream"></i><span>目录</span><span class="toc-percentage"></span></div><div class="toc-content"><ol class="toc"><li class="toc-item toc-level-1"><a class="toc-link" href="#%E3%80%90Nginx-%E5%AE%9E%E6%88%98%E3%80%91%E5%93%8D%E5%BA%94%E4%BD%93%E9%87%8D%E5%86%99-sub-filter-%E6%B7%B1%E5%BA%A6%E5%AE%9E%E6%88%98"><span class="toc-number">1.</span> <span class="toc-text">【Nginx 实战】响应体重写 sub_filter 深度实战</span></a><ol class="toc-child"><li class="toc-item toc-level-2"><a class="toc-link" href="#%E5%89%8D%E8%A8%80"><span class="toc-number">1.1.</span> <span class="toc-text">前言</span></a></li><li class="toc-item toc-level-2"><a class="toc-link" href="#%E4%B8%80%E3%80%81%E8%83%BD%E5%8A%9B%E6%B8%85%E5%8D%95%EF%BC%9A%E5%AE%83%E8%83%BD%E5%81%9A%E4%BB%80%E4%B9%88%EF%BC%8C%E4%B8%8D%E8%83%BD%E5%81%9A%E4%BB%80%E4%B9%88"><span class="toc-number">1.2.</span> <span class="toc-text">一、能力清单：它能做什么，不能做什么</span></a></li><li class="toc-item toc-level-2"><a class="toc-link" href="#%E4%BA%8C%E3%80%81%E5%9B%9B%E4%B8%AA%E6%8C%87%E4%BB%A4%EF%BC%8C%E6%AF%8F%E4%B8%AA%E9%83%BD%E6%9C%89%E5%9D%91"><span class="toc-number">1.3.</span> <span class="toc-text">二、四个指令，每个都有坑</span></a><ol class="toc-child"><li class="toc-item toc-level-3"><a class="toc-link" href="#2-1-sub-filter"><span class="toc-number">1.3.1.</span> <span class="toc-text">2.1 sub_filter</span></a></li><li class="toc-item toc-level-3"><a class="toc-link" href="#2-2-sub-filter-types"><span class="toc-number">1.3.2.</span> <span class="toc-text">2.2 sub_filter_types</span></a></li><li class="toc-item toc-level-3"><a class="toc-link" href="#2-3-sub-filter-once"><span class="toc-number">1.3.3.</span> <span class="toc-text">2.3 sub_filter_once</span></a></li><li class="toc-item toc-level-3"><a class="toc-link" href="#2-4-sub-filter-last-modified"><span class="toc-number">1.3.4.</span> <span class="toc-text">2.4 sub_filter_last_modified</span></a></li></ol></li><li class="toc-item toc-level-2"><a class="toc-link" href="#%E4%B8%89%E3%80%81%E8%BF%87%E6%BB%A4%E5%99%A8%E9%93%BE%EF%BC%9Asub-filter-%E7%AB%99%E5%9C%A8%E5%93%AA%E4%B8%80%E5%B1%82"><span class="toc-number">1.4.</span> <span class="toc-text">三、过滤器链：sub_filter 站在哪一层</span></a></li><li class="toc-item toc-level-2"><a class="toc-link" href="#%E5%9B%9B%E3%80%81%E7%BC%93%E5%86%B2%E3%80%81%E6%B5%81%E5%BC%8F%E4%B8%8E-SSE%EF%BC%9A%E4%B8%BA%E4%BB%80%E4%B9%88%E2%80%9D%E8%BE%B9%E7%94%9F%E6%88%90%E8%BE%B9%E6%8E%A8%E2%80%9D%E4%B8%8D%E8%83%BD%E7%94%A8%E5%AE%83"><span class="toc-number">1.5.</span> <span class="toc-text">四、缓冲、流式与 SSE：为什么”边生成边推”不能用它</span></a></li><li class="toc-item toc-level-2"><a class="toc-link" href="#%E4%BA%94%E3%80%81%E4%BA%94%E4%B8%AA%E9%AB%98%E9%A2%91%E5%9D%91"><span class="toc-number">1.6.</span> <span class="toc-text">五、五个高频坑</span></a></li><li class="toc-item toc-level-2"><a class="toc-link" href="#%E5%85%AD%E3%80%81%E6%80%A7%E8%83%BD%EF%BC%9A%E7%BA%BF%E6%80%A7%E3%80%81%E5%BB%89%E4%BB%B7%EF%BC%8C%E4%BD%86%E4%B8%8D%E6%98%AF%E5%85%8D%E8%B4%B9"><span class="toc-number">1.7.</span> <span class="toc-text">六、性能：线性、廉价，但不是免费</span></a></li><li class="toc-item toc-level-2"><a class="toc-link" href="#%E4%B8%83%E3%80%81%E5%AE%9E%E6%88%98%EF%BC%9ACSP-nonce-%E6%B3%A8%E5%85%A5%EF%BC%88%E5%8F%AF%E6%8A%84%EF%BC%89"><span class="toc-number">1.8.</span> <span class="toc-text">七、实战：CSP nonce 注入（可抄）</span></a></li><li class="toc-item toc-level-2"><a class="toc-link" href="#%E5%85%AB%E3%80%81%E6%9B%BF%E4%BB%A3%E6%96%B9%E6%A1%88%E5%AF%B9%E6%AF%94"><span class="toc-number">1.9.</span> <span class="toc-text">八、替代方案对比</span></a></li><li class="toc-item toc-level-2"><a class="toc-link" href="#%E4%B9%9D%E3%80%81%E9%AA%8C%E8%AF%81%E6%B8%85%E5%8D%95"><span class="toc-number">1.10.</span> <span class="toc-text">九、验证清单</span></a></li><li class="toc-item toc-level-2"><a class="toc-link" href="#%E5%8D%81%E3%80%81%E9%9D%A2%E8%AF%95%E8%BF%BD%E9%97%AE"><span class="toc-number">1.11.</span> <span class="toc-text">十、面试追问</span></a></li><li class="toc-item toc-level-2"><a class="toc-link" href="#%E5%B0%8F%E7%BB%93"><span class="toc-number">1.12.</span> <span class="toc-text">小结</span></a></li></ol></li></ol></div></div><div class="card-widget card-recent-post"><div class="item-headline"><i class="fas fa-history"></i><span>最新文章</span></div><div class="aside-list"><div class="aside-list-item no-cover"><div class="content"><a class="title" href="/2027/01/01/ai-agent-tool-selection-evaluation-description-deep-dive/" title="【AI Agent】工具选择评测与描述工程深度解析：混淆矩阵、干扰工具集与「选错工具」的归因">【AI Agent】工具选择评测与描述工程深度解析：混淆矩阵、干扰工具集与「选错工具」的归因</a><time datetime="2027-01-01T00:00:00.000Z" title="发表于 2027-01-01 08:00:00">2027-01-01</time></div></div><div class="aside-list-item no-cover"><div class="content"><a class="title" href="/2027/01/01/java-llm-streaming-resume-last-event-id-deep-practice/" title="【Java AI】可恢复的 LLM 流式输出深度实战：Last-Event-ID、事件日志与「断线不重算」">【Java AI】可恢复的 LLM 流式输出深度实战：Last-Event-ID、事件日志与「断线不重算」</a><time datetime="2027-01-01T00:00:00.000Z" title="发表于 2027-01-01 08:00:00">2027-01-01</time></div></div><div class="aside-list-item no-cover"><div class="content"><a class="title" href="/2027/01/01/mysql-handler-status-counters-access-path-deep-practice/" title="【MySQL 诊断】Handler_* 状态计数器深度解析：读懂访问路径，算出扫描放大倍数">【MySQL 诊断】Handler_* 状态计数器深度解析：读懂访问路径，算出扫描放大倍数</a><time datetime="2027-01-01T00:00:00.000Z" title="发表于 2027-01-01 08:00:00">2027-01-01</time></div></div><div class="aside-list-item no-cover"><div class="content"><a class="title" href="/2027/01/01/mysql-resource-group-thread-cpu-isolation-deep-practice/" title="【MySQL 治理】资源组（Resource Group）深度实战：线程级 CPU 隔离、优先级语义与 cgroup 的边界">【MySQL 治理】资源组（Resource Group）深度实战：线程级 CPU 隔离、优先级语义与 cgroup 的边界</a><time datetime="2027-01-01T00:00:00.000Z" title="发表于 2027-01-01 08:00:00">2027-01-01</time></div></div><div class="aside-list-item no-cover"><div class="content"><a class="title" href="/2027/01/01/nginx-sub-filter-response-body-rewrite-deep-practice/" title="【Nginx 实战】响应体重写 sub_filter 深度实战：替换语义、缓冲陷阱与 CSP nonce 落地">【Nginx 实战】响应体重写 sub_filter 深度实战：替换语义、缓冲陷阱与 CSP nonce 落地</a><time datetime="2027-01-01T00:00:00.000Z" title="发表于 2027-01-01 08:00:00">2027-01-01</time></div></div></div></div></div></div></main><footer id="footer"><div class="footer-other"><div class="footer-copyright"><span class="copyright">&copy;&nbsp;2025 - 2027 By 东哥</span></div><div class="footer_custom_text"><div style="line-height: 1.8;">
+  <span>❤️ 分享Java、SpringBoot、后端技术</span><br>
+  <span><a href="https://github.com/jiweidong/" target="_blank" rel="noopener">京ICP备2026000001号</a></span><br>
+  <span><a href="https://github.com/jiweidong" target="_blank" rel="noopener">GitHub</a> | 
+  <a href="/sitemap.xml" target="_blank">站点地图</a></span>
+</div>
+</div></div></footer></div><div id="rightside"><div id="rightside-config-hide"><button id="readmode" type="button" title="阅读模式"><i class="fas fa-book-open"></i></button><button id="darkmode" type="button" title="日间和夜间模式切换"><i class="fas fa-adjust"></i></button><button id="hide-aside-btn" type="button" title="单栏和双栏切换"><i class="fas fa-arrows-alt-h"></i></button></div><div id="rightside-config-show"><button id="rightside-config" type="button" title="设置"><i class="fas fa-cog fa-spin"></i></button><button class="close" id="mobile-toc-button" type="button" title="目录"><i class="fas fa-list-ul"></i></button><button id="go-up" type="button" title="回到顶部"><span class="scroll-percent"></span><i class="fas fa-arrow-up"></i></button></div></div><div><script src="/js/utils.js?v=5.6.1"></script><script src="/js/main.js?v=5.6.1"></script><div class="js-pjax"></div><script async data-pjax src="//busuanzi.ibruce.info/busuanzi/2.3/busuanzi.pure.mini.js"></script></div></body></html>
